@@ -15,6 +15,7 @@ use flotsync_data_types::{
         NullableBasicDataType,
         PrimitiveType,
         Schema,
+        SchemaBuildError,
         datamodel::{
             InMemoryFieldState,
             LinearLatestValueWinsState,
@@ -153,11 +154,10 @@ fn public_schema_transport_roundtrips_exhaustive_schema() {
         .metadata
         .insert("schema-meta".to_owned(), "present".to_owned());
     schema
-        .columns
-        .get_mut("linear_string")
-        .expect("exhaustive schema must contain linear_string")
-        .metadata
-        .insert("field-meta".to_owned(), "present".to_owned());
+        .edit_field_metadata("linear_string", |metadata| {
+            metadata.insert("field-meta".to_owned(), "present".to_owned());
+        })
+        .expect("exhaustive schema must contain linear_string");
 
     let encoded = encode_schema_definition(&schema).unwrap();
     let bytes = encoded.encode_to_vec();
@@ -203,6 +203,31 @@ fn public_schema_transport_rejects_the_first_duplicate_field() {
     assert!(matches!(
         error,
         SchemaCodecError::DuplicateFieldName { field_name } if field_name == "title"
+    ));
+}
+
+#[test]
+fn public_schema_transport_rejects_float_total_order_registers() {
+    let schema = Schema::from_fields([Field::total_order_register(
+        "score",
+        PrimitiveType::UInt,
+        Direction::Ascending,
+    )]);
+    let mut encoded = encode_schema_definition(&schema).expect("valid register should encode");
+    let data_type = encoded.fields[0]
+        .data_type
+        .as_option_mut()
+        .expect("encoded field should carry its type");
+    data_type.detail = Some(proto::replicated_data_type::Detail::PrimitiveValueType(
+        proto::PrimitiveType::PRIMITIVE_TYPE_FLOAT.into(),
+    ));
+    let error = decode_schema_definition(encoded).expect_err("float register must fail to decode");
+
+    assert!(matches!(
+        error,
+        SchemaCodecError::InvalidFieldDataType {
+            source: SchemaBuildError::FloatTotalOrderRegister { field_name },
+        } if field_name == "score"
     ));
 }
 

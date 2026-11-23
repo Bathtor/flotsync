@@ -36,6 +36,7 @@
 - Always comment intentionally empty control-flow branches to explain why doing nothing is correct.
 - Prefer `for` and `while`/`while let` over `loop` where possible; seeing the termination condition up front is usually clearer, even when the condition contains a fallible expression such as `while let Some(item) = next_item()?`.
 - When splitting a single-file Rust module into a folder module, move the original module contents to `mod.rs` in the new folder.
+- Keep a Rust type's inherent `impl` blocks in the same file as its definition.
 - Avoid nesting `?` into expressions. It's easier to read if they only occur at the end of a line. Refactor the expression into a field where needed.
 - Document non-public Rust helpers, fields, variants, and local types whenever their role, invariants, lifecycle, or preconditions are non-trivial or non-obvious. Prefer documenting what the item is supposed to do before adding code that explains how it does it.
 - Begin doc comments by describing the attached item's purpose or meaning. Document fields and variants by what they represent. Put relevant invariants, lifecycle details and context afterwards; use ordinary source comments for implementation-only rationale.

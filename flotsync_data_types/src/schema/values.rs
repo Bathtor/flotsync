@@ -147,6 +147,12 @@ impl PrimitiveValue {
     }
 }
 
+impl fmt::Display for PrimitiveValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt_primitive_value(&self.as_ref(), f)
+    }
+}
+
 macro_rules! impl_primitive_value_from_signed {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -335,7 +341,7 @@ impl fmt::Display for NullablePrimitiveValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => f.write_str("NULL"),
-            Self::Value(value) => fmt_primitive_value(&value.as_ref(), f),
+            Self::Value(value) => value.fmt(f),
         }
     }
 }
@@ -690,7 +696,7 @@ impl fmt::Display for OrderedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => f.write_str("NULL"),
-            Self::Value(value) => fmt_primitive_value(&value.as_ref(), f),
+            Self::Value(value) => value.fmt(f),
         }
     }
 }

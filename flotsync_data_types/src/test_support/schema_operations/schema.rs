@@ -73,7 +73,7 @@ pub fn exhaustive_schema() -> Schema {
         ReplicatedDataType::MonotonicCounter { small_range: false },
     );
 
-    for primitive_type in primitive_types() {
+    for primitive_type in total_order_register_types() {
         insert_field(
             &mut columns,
             total_order_register_field_name(&Direction::Ascending, primitive_type),
@@ -134,8 +134,5 @@ pub fn exhaustive_schema() -> Schema {
         "review",
     );
 
-    Schema {
-        columns,
-        metadata: HashMap::new(),
-    }
+    Schema::try_from_fields(columns).expect("exhaustive schema fields must be valid")
 }

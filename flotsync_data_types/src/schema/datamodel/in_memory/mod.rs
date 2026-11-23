@@ -677,6 +677,8 @@ where
     ///
     /// A finite-state register retains the higher of its current and incoming schema indices.
     /// A valid lower or equal target succeeds without changing that field.
+    /// A total-order register keeps the maximum for ascending order or the minimum
+    /// for descending order. A losing or equal target leaves that register unchanged.
     ///
     /// # Errors
     ///

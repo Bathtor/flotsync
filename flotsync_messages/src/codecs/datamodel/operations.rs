@@ -249,7 +249,7 @@ pub fn decode_row_snapshot(
                 source: model::SchemaValueError::DuplicateField { field_name },
             });
         }
-        let Some(schema_field) = schema.columns.get(field_name.as_str()) else {
+        let Some(schema_field) = schema.field(field_name.as_str()) else {
             return Err(OperationCodecError::InvalidSchemaOperation {
                 source: model::SchemaValueError::UnknownField { field_name },
             });
@@ -362,7 +362,7 @@ fn decode_operation_field(
     schema: &Schema,
 ) -> OperationResult<model::OperationFieldValue<'_, UpdateId>> {
     let field_name = field.field_name.as_str();
-    let Some((field_name, _)) = schema.columns.get_key_value(field_name) else {
+    let Some((field_name, _)) = schema.columns().get_key_value(field_name) else {
         return Err(OperationCodecError::InvalidSchemaOperation {
             source: model::SchemaValueError::UnknownField {
                 field_name: field_name.to_owned(),
@@ -785,7 +785,6 @@ mod tests {
             exhaustive_schema_operations,
         },
     };
-    use ordered_float::OrderedFloat;
     use std::assert_matches;
 
     fn update_ids() -> impl Iterator<Item = UpdateId> {
@@ -1075,9 +1074,9 @@ mod tests {
                         ),
                     },
                     model::OperationFieldValue {
-                        field_name: Cow::Borrowed("total_order_register_ascending_float"),
-                        value: model::OperationValue::TotalOrderRegisterSet(PrimitiveValue::Float(
-                            OrderedFloat(2.5),
+                        field_name: Cow::Borrowed("total_order_register_ascending_int"),
+                        value: model::OperationValue::TotalOrderRegisterSet(PrimitiveValue::Int(
+                            -2,
                         )),
                     },
                 ],

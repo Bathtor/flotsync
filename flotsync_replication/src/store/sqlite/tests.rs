@@ -1584,8 +1584,7 @@ fn string_snapshot(
             row_key.0,
             vec![
                 schema
-                    .columns
-                    .get(field_name)
+                    .field(field_name)
                     .expect("string field should exist")
                     .initial(value)
                     .expect("field value should build"),
@@ -1612,8 +1611,7 @@ fn encoded_insert_snapshot(
             Uuid::from_u128(30_001),
             vec![
                 schema
-                    .columns
-                    .get("title")
+                    .field("title")
                     .expect("title field should exist")
                     .initial(title)
                     .expect("field value should build"),
@@ -1954,8 +1952,7 @@ fn sqlite_store_roundtrips_group_dataset_and_update_records() {
             row_key.0,
             vec![
                 schema
-                    .columns
-                    .get("title")
+                    .field("title")
                     .expect("title field should exist")
                     .initial("hello")
                     .expect("field value should build"),
@@ -2789,8 +2786,7 @@ fn sqlite_store_roundtrips_tombstoned_dataset_rows() {
             row_key.0,
             vec![
                 schema
-                    .columns
-                    .get("title")
+                    .field("title")
                     .expect("title field should exist")
                     .initial("deleted")
                     .expect("field value should build"),
@@ -3530,8 +3526,7 @@ fn sqlite_store_rejects_duplicate_update_insert_but_allows_applied_toggle() {
             Uuid::from_u128(505),
             vec![
                 schema
-                    .columns
-                    .get("title")
+                    .field("title")
                     .expect("title field should exist")
                     .initial("goodbye")
                     .expect("field value should build"),

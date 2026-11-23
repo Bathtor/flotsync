@@ -160,7 +160,7 @@ fn table_operations_insert_modify_and_delete_rows() {
                     schema["title"] => "hello world",
                     schema["numbers"] => vec![3i64, 5],
                     schema["counter"] => 9u64,
-                    schema["priority"] => 2u64,
+                    schema["priority"] => 9u64,
                 },
             )
             .unwrap();
@@ -186,7 +186,7 @@ fn table_operations_insert_modify_and_delete_rows() {
         assert_eq!(title_value.as_ref(), "hello world");
         assert_eq!(number_values.as_ref(), &[3, 5]);
         assert_eq!(*counter_value, 9);
-        assert_eq!(*priority_value, 2);
+        assert_eq!(*priority_value, 9);
     }
 
     let delete = data.delete_row(13, 1).unwrap();
@@ -204,6 +204,92 @@ fn table_operations_insert_modify_and_delete_rows() {
         },
     );
     assert_matches!(deleted_update, Err(OperationError::ModifyDeletedRow { .. }));
+}
+
+#[test]
+fn total_order_register_merges_competing_writes_in_either_delivery_order() {
+    for (direction, initial, losing, winning) in [
+        (Direction::Ascending, 1u64, 2u64, 9u64),
+        (Direction::Descending, 10, 9, 2),
+    ] {
+        let schema = Arc::new(Schema::from_fields([
+            Field::total_order_register("priority", PrimitiveType::UInt, direction.clone()),
+            Field::linear_string("title"),
+        ]));
+        let priority = &schema["priority"];
+        let title = &schema["title"];
+        let mut base = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+        base.insert_row(
+            0,
+            1,
+            initial_values! { priority => initial, title => "original" },
+        )
+        .expect("initial row should insert");
+
+        let mut losing_writer = base.clone();
+        let losing_operation = expect_applied(
+            losing_writer
+                .modify_row(
+                    1,
+                    1,
+                    update_values! { priority => losing, title => "edited" },
+                )
+                .expect("both field changes should apply against the base"),
+        )
+        .into_owned();
+        let mut winning_writer = base.clone();
+        let winning_operation = expect_applied(
+            winning_writer
+                .modify_row(2, 1, update_values! { priority => winning })
+                .expect("the winning target should advance the register"),
+        )
+        .into_owned();
+
+        for (first, second) in [
+            (&losing_operation, &winning_operation),
+            (&winning_operation, &losing_operation),
+        ] {
+            let replica = base
+                .clone()
+                .apply_schema_operation(first.clone())
+                .expect("first update should apply")
+                .apply_schema_operation(second.clone())
+                .expect("second update should apply, including sibling changes");
+            let row = replica.get_row(&1).expect("replica should have the row");
+            assert_eq!(*priority.get_value::<_, u64>(&row).unwrap(), winning);
+            assert_eq!(title.get_value::<_, str>(&row).unwrap().as_ref(), "edited");
+        }
+
+        let before = winning_writer.clone();
+        let error = winning_writer
+            .modify_row(
+                3,
+                1,
+                update_values! { priority => losing, title => "rejected" },
+            )
+            .expect_err("a losing local target must reject the entire row update");
+        assert_matches!(
+            &error,
+            OperationError::LosingTotalOrderRegisterWrite {
+                field_name, direction: error_direction, current_value, target_value,
+            } if field_name == "priority" && *error_direction == direction
+                && **current_value == PrimitiveValue::UInt(winning)
+                && **target_value == PrimitiveValue::UInt(losing)
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Field 'priority' cannot change from {winning} to {losing} in {direction} order."
+            )
+        );
+        assert_eq!(winning_writer, before);
+        assert_matches!(
+            winning_writer
+                .modify_row(4, 1, update_values! { priority => winning })
+                .expect("an equal target should succeed"),
+            OperationOutcome::NoChanges
+        );
+    }
 }
 
 #[test]
@@ -505,7 +591,7 @@ fn insert_row_uses_schema_defaults_for_omitted_fields() {
     let RowOperation::Insert { snapshot, .. } = operation.operation else {
         panic!("insert operation must carry a row snapshot");
     };
-    assert_eq!(snapshot.into_owned_fields().len(), schema.columns.len());
+    assert_eq!(snapshot.into_owned_fields().len(), schema.columns().len());
 }
 
 #[test]

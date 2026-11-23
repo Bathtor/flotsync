@@ -122,6 +122,9 @@ pub enum SchemaCodecError {
     Codec { source: CodecError },
     #[snafu(display("Invalid schema field default: {source}"))]
     InvalidFieldDefault { source: FieldValueBuildError },
+    /// The field has an unsupported replicated data type.
+    #[snafu(display("Invalid schema field type: {source}"))]
+    InvalidFieldDataType { source: SchemaBuildError },
 }
 impl SchemaCodecError {
     fn from_datamodel_date_error(error: CodecError) -> Self {
@@ -141,6 +144,9 @@ impl From<SchemaBuildError> for SchemaCodecError {
             SchemaBuildError::InvalidDefaultValue { source } => {
                 Self::InvalidFieldDefault { source }
             }
+            source @ SchemaBuildError::FloatTotalOrderRegister { .. } => {
+                Self::InvalidFieldDataType { source }
+            }
         }
     }
 }
@@ -152,7 +158,7 @@ impl From<SchemaBuildError> for SchemaCodecError {
 /// See `SchemaCodecError` for failure conditions.
 pub fn encode_schema_definition(schema: &Schema) -> SchemaResult<proto::SchemaDefinition> {
     let mut encoded = proto::SchemaDefinition::default();
-    let mut fields = schema.columns.values().collect::<Vec<_>>();
+    let mut fields = schema.columns().values().collect::<Vec<_>>();
     fields.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     encoded.fields = fields
         .into_iter()
@@ -182,6 +188,9 @@ pub fn decode_schema_definition(mut schema: proto::SchemaDefinition) -> SchemaRe
 }
 
 fn encode_field_definition(field: &Field) -> SchemaResult<proto::FieldDefinition> {
+    field
+        .validate_data_type()
+        .context(InvalidFieldDataTypeSnafu)?;
     let default_value = field
         .default_value
         .as_ref()

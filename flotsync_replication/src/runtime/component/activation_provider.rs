@@ -673,7 +673,7 @@ fn changed_value_fields(
             let field_name = match schema_source {
                 SchemaSource::Static(schema) => {
                     let (field_name, _field) = schema
-                        .columns
+                        .columns()
                         .get_key_value(field_name)
                         .expect("row field must exist in its static schema");
                     Cow::Borrowed(field_name)

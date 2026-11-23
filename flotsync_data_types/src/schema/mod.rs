@@ -6,7 +6,22 @@ use snafu::{ResultExt as _, Snafu};
 use std::{borrow::Cow, collections::HashMap, fmt, ops::Index};
 
 use crate::{FieldStateReadExt, FieldValueReadExt};
+use comparison::{
+    BinaryLexicographic,
+    BooleanOrder,
+    ByteNumeric,
+    ComparisonSemantics,
+    DateChronological,
+    IntNumeric,
+    PrimitiveComparator,
+    StringLexicographic,
+    TimestampChronological,
+    UIntNumeric,
+    UnsupportedComparison,
+    UnsupportedComparisonSnafu,
+};
 
+mod comparison;
 pub mod datamodel;
 mod ordered;
 mod public_api;
@@ -46,6 +61,14 @@ pub enum SchemaBuildError {
         /// Value-domain validation failure.
         source: FieldValueBuildError,
     },
+    /// A total-order register uses a floating-point value type.
+    ///
+    /// See [`ReplicatedDataType::TotalOrderRegister`] for the reason floats are excluded.
+    #[snafu(display("Total-order register field '{field_name}' cannot use FLOAT."))]
+    FloatTotalOrderRegister {
+        /// Name of the field with the unsupported type.
+        field_name: String,
+    },
     /// Two fields share a name.
     #[snafu(display("Duplicate field name: {field_name}"))]
     DuplicateFieldName {
@@ -59,8 +82,8 @@ pub enum SchemaBuildError {
 /// The data model is position-independent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schema {
-    /// Fields indexed by name.
-    pub columns: SchemaFields,
+    /// Validated fields indexed by name.
+    columns: SchemaFields,
     /// A map containing information about this schema.
     pub metadata: HashMap<String, String>,
 }
@@ -78,30 +101,20 @@ impl Schema {
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaBuildError`] if a default value is invalid or a field
-    /// name occurs more than once.
+    /// Returns [`SchemaBuildError`] if a field has an unsupported type or
+    /// invalid default value, or if a field name occurs more than once.
     pub fn try_from_fields(
         fields: impl IntoIterator<Item = Field>,
     ) -> Result<Self, SchemaBuildError> {
         let fields = fields.into_iter();
-        let mut columns = SchemaFields::with_capacity(fields.size_hint().0);
-        for field in fields {
-            if let Some(default_value) = &field.default_value {
-                field
-                    .can_initial(default_value)
-                    .context(InvalidDefaultValueSnafu)?;
-            }
-
-            if let Err(error) = columns.insert_unique(field) {
-                return Err(SchemaBuildError::DuplicateFieldName {
-                    field_name: error.into_value().name,
-                });
-            }
-        }
-        Ok(Schema {
-            columns,
+        let mut schema = Self {
+            columns: SchemaFields::with_capacity(fields.size_hint().0),
             metadata: HashMap::new(),
-        })
+        };
+        for field in fields {
+            schema.try_insert_field(field)?;
+        }
+        Ok(schema)
     }
 
     /// Creates a schema from `fields`.
@@ -109,7 +122,8 @@ impl Schema {
     ///
     /// # Panics
     ///
-    /// Panics if any field has an invalid default value or if two fields share the same name.
+    /// Panics if a field has an unsupported type or invalid default value, or
+    /// if two fields share the same name.
     #[must_use]
     pub fn from_fields<const N: usize>(fields: [Field; N]) -> Self {
         Self::try_from_fields(fields).unwrap_or_else(|error| panic!("{error}"))
@@ -120,9 +134,61 @@ impl Schema {
         Cow::Borrowed(self)
     }
 
+    /// Return the fields indexed by name.
+    #[must_use]
+    pub fn columns(&self) -> &SchemaFields {
+        &self.columns
+    }
+
     #[must_use]
     pub fn field(&self, field_name: &str) -> Option<&Field> {
         self.columns.get(field_name)
+    }
+
+    /// Insert a new field after validating its definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the field type or default is invalid, or if the
+    /// schema already contains a field with this name.
+    pub fn try_insert_field(&mut self, field: Field) -> Result<(), SchemaBuildError> {
+        field.validate_definition()?;
+        self.columns
+            .insert_unique(field)
+            .map_err(|error| SchemaBuildError::DuplicateFieldName {
+                field_name: error.into_value().name,
+            })
+    }
+
+    /// Insert a validated field, replacing any field with the same name.
+    ///
+    /// Returns `Some(previous_field)` when a field was replaced, or `None`
+    /// when the name was new to the schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the field type or default is invalid. Validation
+    /// happens before the schema is modified.
+    pub fn try_insert_or_replace_field(
+        &mut self,
+        field: Field,
+    ) -> Result<Option<Field>, SchemaBuildError> {
+        field.validate_definition()?;
+        Ok(self.columns.insert_overwrite(field))
+    }
+
+    /// Edit metadata for a field identified by name.
+    ///
+    /// Returns `Some` containing the result of `edit` when the field exists.
+    /// Returns `None` when the schema has no field by that name.
+    pub fn edit_field_metadata<T>(
+        &mut self,
+        field_name: &str,
+        edit: impl FnOnce(&mut HashMap<String, String>) -> T,
+    ) -> Option<T> {
+        self.columns
+            .get_mut(field_name)
+            .map(|mut field| edit(&mut field.metadata))
     }
 }
 impl Index<&str> for Schema {
@@ -231,6 +297,10 @@ impl Field {
         }
     }
 
+    /// Define a register that advances in the given direction.
+    ///
+    /// Schema construction rejects `value_type` of [`PrimitiveType::Float`].
+    /// See [`ReplicatedDataType::TotalOrderRegister`] for the reason.
     pub fn total_order_register<S: Into<String>>(
         name: S,
         value_type: PrimitiveType,
@@ -245,6 +315,37 @@ impl Field {
             default_value: None,
             metadata: HashMap::new(),
         }
+    }
+
+    /// Validate the field's replicated data type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaBuildError::FloatTotalOrderRegister`] for a total-order
+    /// register with [`PrimitiveType::Float`]. See
+    /// [`ReplicatedDataType::TotalOrderRegister`] for the reason.
+    pub fn validate_data_type(&self) -> Result<(), SchemaBuildError> {
+        if let ReplicatedDataType::TotalOrderRegister { value_type, .. } = self.data_type {
+            let comparator =
+                value_type.comparator(ComparisonSemantics::RepresentationPreservingTotalOrder);
+            snafu::ensure!(
+                comparator.is_ok(),
+                FloatTotalOrderRegisterSnafu {
+                    field_name: self.name.clone(),
+                }
+            );
+        }
+        Ok(())
+    }
+
+    /// Validate the replicated type and any default before adding this field to a schema.
+    fn validate_definition(&self) -> Result<(), SchemaBuildError> {
+        self.validate_data_type()?;
+        if let Some(default_value) = &self.default_value {
+            self.can_initial(default_value)
+                .context(InvalidDefaultValueSnafu)?;
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -381,8 +482,15 @@ pub enum ReplicatedDataType {
         /// otherwise [[`PrimitiveType::UInt`]].
         small_range: bool,
     },
-    /// Similar to a monotonic counter, but instead of applying integer increments,
-    /// new values are sent and the largest value in the built-in order of the underlying type wins.
+    /// A register that retains the maximum or minimum in the primitive type's built-in order.
+    ///
+    /// A local write may advance the value in the declared direction. An incoming
+    /// value is merged by keeping the maximum for ascending order or the minimum
+    /// for descending order.
+    ///
+    /// Schemas reject [`PrimitiveType::Float`] here because distinct float
+    /// representations can compare equal, making the stored value depend on
+    /// delivery order.
     TotalOrderRegister {
         value_type: PrimitiveType,
         /// Whether to use the built-in order ascending or descending for comparisons.
@@ -391,7 +499,7 @@ pub enum ReplicatedDataType {
         /// for descending order, lowest value wins.
         direction: Direction,
     },
-    /// Like the [[`TotalOrderRegister`]] but with an explicitly defined linear state space.
+    /// Like [`ReplicatedDataType::TotalOrderRegister`] but with an explicitly defined linear state space.
     ///
     /// Transitions are only possible from values with lower indices to values with higher indices,
     /// and in conflicts the value with the highest index wins.
@@ -585,6 +693,36 @@ pub enum PrimitiveType {
     Date,
     /// Millisecond precision UNIX timestamp. UTC relative to the UNIX epoch.
     Timestamp,
+}
+
+impl PrimitiveType {
+    /// Select a comparator for this declared primitive type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the type cannot supply the requested semantics.
+    pub(crate) fn comparator(
+        self,
+        semantics: ComparisonSemantics,
+    ) -> Result<&'static dyn PrimitiveComparator, UnsupportedComparison> {
+        // Require an explicit decision about type-specific selection whenever a mode is added.
+        let ComparisonSemantics::RepresentationPreservingTotalOrder = semantics;
+        match self {
+            Self::String => Ok(&StringLexicographic),
+            Self::UInt => Ok(&UIntNumeric),
+            Self::Int => Ok(&IntNumeric),
+            Self::Byte => Ok(&ByteNumeric),
+            Self::Boolean => Ok(&BooleanOrder),
+            Self::Binary => Ok(&BinaryLexicographic),
+            Self::Date => Ok(&DateChronological),
+            Self::Timestamp => Ok(&TimestampChronological),
+            Self::Float => UnsupportedComparisonSnafu {
+                value_type: self,
+                semantics,
+            }
+            .fail(),
+        }
+    }
 }
 
 impl fmt::Display for PrimitiveType {
@@ -810,6 +948,19 @@ mod tests {
     }
 
     #[test]
+    fn schema_try_from_fields_rejects_float_total_order_registers() {
+        for direction in [Direction::Ascending, Direction::Descending] {
+            let field = Field::total_order_register("score", PrimitiveType::Float, direction);
+            let error = Schema::try_from_fields([field])
+                .expect_err("floats must be rejected during schema construction");
+            assert!(matches!(
+                error,
+                SchemaBuildError::FloatTotalOrderRegister { field_name } if field_name == "score"
+            ));
+        }
+    }
+
+    #[test]
     fn schema_try_from_fields_rejects_duplicate_names() {
         let error = Schema::try_from_fields([
             Field::linear_string("duplicate"),
@@ -825,15 +976,15 @@ mod tests {
     }
 
     #[test]
-    fn schema_fields_support_guarded_non_key_mutation() {
+    fn schema_fields_support_metadata_edits() {
         let mut schema = Schema::from_fields([Field::linear_string("title")]);
 
-        schema
-            .columns
-            .get_mut("title")
-            .unwrap()
-            .metadata
-            .insert("display".to_owned(), "Title".to_owned());
+        assert_eq!(
+            schema.edit_field_metadata("title", |metadata| {
+                metadata.insert("display".to_owned(), "Title".to_owned())
+            }),
+            Some(None)
+        );
 
         assert_eq!(
             schema
@@ -844,6 +995,39 @@ mod tests {
                 .map(String::as_str),
             Some("Title")
         );
+    }
+
+    #[test]
+    fn rejected_float_register_cannot_be_inserted_or_replace_a_valid_field() {
+        let mut schema = Schema::empty();
+        let invalid =
+            Field::total_order_register("score", PrimitiveType::Float, Direction::Ascending);
+        let error = schema.try_insert_field(invalid.clone()).unwrap_err();
+        assert!(matches!(
+            error,
+            SchemaBuildError::FloatTotalOrderRegister { field_name } if field_name == "score"
+        ));
+        assert!(schema.columns().is_empty());
+
+        let original =
+            Field::total_order_register("score", PrimitiveType::UInt, Direction::Ascending);
+        schema.try_insert_field(original.clone()).unwrap();
+        let error = schema.try_insert_or_replace_field(invalid).unwrap_err();
+        assert!(matches!(
+            error,
+            SchemaBuildError::FloatTotalOrderRegister { field_name } if field_name == "score"
+        ));
+        assert_eq!(schema.field("score"), Some(&original));
+
+        let replacement =
+            Field::total_order_register("score", PrimitiveType::UInt, Direction::Descending);
+        assert_eq!(
+            schema
+                .try_insert_or_replace_field(replacement.clone())
+                .unwrap(),
+            Some(original)
+        );
+        assert_eq!(schema.field("score"), Some(&replacement));
     }
 
     #[test]

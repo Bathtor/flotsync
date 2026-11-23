@@ -1547,7 +1547,7 @@ mod tests {
 
         assert_eq!(CHECKLIST_DATASET_ID_SEGMENTS, ["checklist", "items"]);
         assert_eq!(checklist_dataset_id().as_str(), CHECKLIST_DATASET_ID);
-        assert_eq!(schema.columns.len(), 6);
+        assert_eq!(schema.columns().len(), 6);
         assert_eq!(
             schema[FIELD_TEXT].data_type,
             ReplicatedDataType::LinearString
@@ -2316,7 +2316,7 @@ mod tests {
             panic!("copy should produce one target upsert");
         };
         assert_eq!(row_id.row_key, row_key);
-        assert_eq!(row.fields.len(), CHECKLIST_SCHEMA.columns.len());
+        assert_eq!(row.fields.len(), CHECKLIST_SCHEMA.columns().len());
 
         let divergent_group = GroupId(Uuid::from_u128(23));
         let divergent_id = ChecklistItemId::group(divergent_group, row_key);

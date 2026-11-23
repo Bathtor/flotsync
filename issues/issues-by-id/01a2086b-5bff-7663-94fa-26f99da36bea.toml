@@ -1,0 +1,13 @@
+id = "01a2086b-5bff-7663-94fa-26f99da36bea"
+ref = "flotsync-07n"
+title = "Add a fixed-point decimal primitive type"
+body = "Add an exact fixed-point decimal primitive suitable for TotalOrderRegister. Define its range, precision, scale and canonical representation so that equal values compare equally and have the same observable representation on every replica. Integrate the type with schema, value and operation APIs, protobuf and snapshots. Cover ascending and descending register convergence. This follows R-010 in flotsync-i0c, which excludes binary Float from built-in total-order registers because signed zero and NaN representations can produce delivery-order-dependent state."
+status = "open"
+type = "feature"
+priority = 3
+created_at = "2026-11-23T12:39:43.359664Z"
+updated_at = "2026-11-23T12:39:43.378771Z"
+
+[[links]]
+target = "01a2081b-4130-7c12-94bb-578460568707"
+label = "discovered from"

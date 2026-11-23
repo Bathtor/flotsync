@@ -1,7 +1,7 @@
 //! Table-operation application for the in-memory data model.
 
 use super::*;
-use crate::schema::Field;
+use crate::schema::{Direction, Field, comparison::ComparisonSemantics};
 use std::cmp::Ordering;
 
 impl<RowId, OperationId> TableOperations<RowId, OperationId>
@@ -1174,10 +1174,18 @@ where
             InMemoryFieldState::TotalOrderRegister(current),
             super::super::super::public_api::FieldTargetValue::Primitive(target),
         ) => {
-            if *current == target {
-                Ok(None)
-            } else {
-                Ok(Some(OperationValue::TotalOrderRegisterSet(target)))
+            let (direction, relationship) =
+                compare_total_order_target(schema_field, current, &target)?;
+            match relationship {
+                Ordering::Less => crate::LosingTotalOrderRegisterWriteSnafu {
+                    field_name: field_name.to_owned(),
+                    direction: direction.clone(),
+                    current_value: Box::new(current.clone()),
+                    target_value: Box::new(target),
+                }
+                .fail(),
+                Ordering::Equal => Ok(None),
+                Ordering::Greater => Ok(Some(OperationValue::TotalOrderRegisterSet(target))),
             }
         }
         (
@@ -1206,6 +1214,53 @@ where
             ),
         }
         .fail(),
+    }
+}
+
+/// Compare the target to the current register value in the field's declared order.
+///
+/// Greater means the target wins, equal means it matches, and less means it loses.
+/// An unsupported field definition or an operand type mismatch returns an invariant error.
+fn compare_total_order_target<'a>(
+    field: &'a Field,
+    current: &PrimitiveValue,
+    target: &PrimitiveValue,
+) -> crate::OperationResult<(&'a Direction, Ordering)> {
+    if let ReplicatedDataType::TotalOrderRegister {
+        value_type,
+        direction,
+    } = &field.data_type
+    {
+        let comparator = value_type
+            .comparator(ComparisonSemantics::RepresentationPreservingTotalOrder)
+            .map_err(|error| {
+                crate::InternalOperationSnafu {
+                    context: format!("Invalid total-order register '{}'. {error}", field.name),
+                }
+                .build()
+            })?;
+        let ordering = comparator.compare(target, current).map_err(|error| {
+            crate::InternalOperationSnafu {
+                context: format!(
+                    "Cannot compare the target (left) and current value (right) of total-order register '{}'. {error}",
+                    field.name
+                ),
+            }
+            .build()
+        })?;
+        let relationship = match direction {
+            Direction::Ascending => ordering,
+            Direction::Descending => ordering.reverse(),
+        };
+        Ok((direction, relationship))
+    } else {
+        crate::InternalOperationSnafu {
+            context: format!(
+                "Field '{}' must have a total-order register schema.",
+                field.name
+            ),
+        }
+        .fail()
     }
 }
 
@@ -1683,7 +1738,10 @@ where
             InMemoryFieldState::TotalOrderRegister(current),
             OperationValue::TotalOrderRegisterSet(value),
         ) => {
-            *current = value;
+            let (_, relationship) = compare_total_order_target(schema_field, current, &value)?;
+            if relationship == Ordering::Greater {
+                *current = value;
+            }
             Ok(())
         }
         (

@@ -1028,6 +1028,10 @@ pub trait ReplicationApi: Send + Sync {
     /// [`flotsync_data_types::OperationError::BackwardFiniteStateTransition`] in
     /// the error's source chain before the batch commits. A forward transition
     /// can merge into a newer local state that already has a higher index.
+    /// A total-order target that loses in the write base's declared direction
+    /// similarly returns [`flotsync_data_types::OperationError::LosingTotalOrderRegisterWrite`]
+    /// in the source chain. A target that advances the write base can lose when
+    /// merged into newer local state.
     ///
     /// On success, the runtime has applied the mutations transactionally to the
     /// local store, persisted the corresponding replication update, notified the

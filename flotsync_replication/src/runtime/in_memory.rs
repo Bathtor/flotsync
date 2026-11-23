@@ -474,7 +474,7 @@ impl RowValuesPatch {
     ) -> Result<Vec<InitialFieldValue<'schema>>, PublishChangesError> {
         let mut initial_values = Vec::with_capacity(self.fields.len());
         for (field_name, value) in self.fields {
-            let field = schema.columns.get(field_name.as_str()).with_context(|| {
+            let field = schema.field(field_name.as_str()).with_context(|| {
                 publish::UnknownSchemaFieldSnafu {
                     row_id: row_id.clone(),
                     dataset_id: row_id.dataset_id.clone(),
@@ -499,7 +499,7 @@ impl RowValuesPatch {
     ) -> Result<Vec<PendingFieldUpdate<'schema>>, PublishChangesError> {
         let mut pending_updates = Vec::with_capacity(self.fields.len());
         for (field_name, value) in self.fields {
-            let field = schema.columns.get(field_name.as_str()).with_context(|| {
+            let field = schema.field(field_name.as_str()).with_context(|| {
                 publish::UnknownSchemaFieldSnafu {
                     row_id: row_id.clone(),
                     dataset_id: row_id.dataset_id.clone(),

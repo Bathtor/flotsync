@@ -1,7 +1,7 @@
 //! Local change publication, snapshots, and rebase scenarios.
 
 use super::*;
-use flotsync_data_types::OperationError;
+use flotsync_data_types::{Direction, OperationError, PrimitiveType};
 use std::{assert_matches, error::Error};
 
 #[test]
@@ -477,12 +477,17 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
 }
 
 #[test]
-fn rebased_local_upsert_applies_only_staged_field_to_current_dataset() {
+fn rebased_local_upsert_merges_touched_fields_and_keeps_unrelated_fields() {
     let group_id = GroupId(Uuid::from_u128(710));
     let dataset_id = docs_dataset_id();
     let row_id = test_row_id(group_id, dataset_id, 42);
-    let mut base_dataset = LocalDataset::new(title_note_schema_shared());
-    let mut current_dataset = LocalDataset::new(title_note_schema_shared());
+    let schema = Arc::new(Schema::from_fields([
+        Field::linear_string("title"),
+        Field::linear_string("note"),
+        Field::total_order_register("priority", PrimitiveType::UInt, Direction::Ascending),
+    ]));
+    let mut base_dataset = LocalDataset::new(schema.clone());
+    let mut current_dataset = LocalDataset::new(schema);
 
     let insert_update_id = UpdateId {
         version: 1,
@@ -495,6 +500,7 @@ fn rebased_local_upsert_applies_only_staged_field_to_current_dataset() {
             crate::row_values! {
                 "title" => "original title",
                 "note" => "original note",
+                "priority" => 1u64,
             },
             insert_update_id,
         )
@@ -506,14 +512,15 @@ fn rebased_local_upsert_applies_only_staged_field_to_current_dataset() {
         &row_id,
         crate::row_values! {
             "note" => "newer note",
+            "priority" => 9u64,
         },
         UpdateId {
             version: 2,
             node_index: 0,
         },
     )
-    .expect("note update should apply")
-    .expect("note update should produce an operation");
+    .expect("current dataset update should apply")
+    .expect("current dataset update should produce an operation");
 
     apply_rebased_local_upsert(
         &mut base_dataset,
@@ -521,14 +528,15 @@ fn rebased_local_upsert_applies_only_staged_field_to_current_dataset() {
         &row_id,
         crate::row_values! {
             "title" => "original title updated",
+            "priority" => 2u64,
         },
         UpdateId {
             version: 3,
             node_index: 0,
         },
     )
-    .expect("rebased title update should apply")
-    .expect("rebased title update should produce an operation");
+    .expect("rebased update should apply")
+    .expect("rebased update should produce an operation");
 
     let row = current_dataset
         .data
@@ -545,6 +553,11 @@ fn rebased_local_upsert_applies_only_staged_field_to_current_dataset() {
             .expect("note should decode")
             .as_ref(),
         "newer note"
+    );
+    assert_eq!(
+        *row.get_field_value::<u64>("priority")
+            .expect("priority should decode"),
+        9
     );
 }
 

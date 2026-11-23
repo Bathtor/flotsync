@@ -311,17 +311,19 @@ fn expected_schema_coverage() -> BTreeSet<SchemaCoverageKey> {
             value_type: primitive_type,
         });
 
-        for direction in [Direction::Ascending, Direction::Descending] {
-            coverage.insert(SchemaCoverageKey::TotalOrderRegister {
-                direction: direction_coverage_key(&direction),
-                value_type: primitive_type,
-            });
-        }
-
         for nullable in [false, true] {
             coverage.insert(SchemaCoverageKey::TotalOrderFiniteStateRegister {
                 nullable: nullable_coverage_key(nullable),
                 value_type: primitive_type,
+            });
+        }
+    }
+
+    for primitive_type in total_order_register_types() {
+        for direction in [Direction::Ascending, Direction::Descending] {
+            coverage.insert(SchemaCoverageKey::TotalOrderRegister {
+                direction: direction_coverage_key(&direction),
+                value_type: primitive_coverage_key(primitive_type),
             });
         }
     }
@@ -355,11 +357,13 @@ fn expected_operation_coverage() -> BTreeSet<OperationCoverageKey> {
         coverage.insert(OperationCoverageKey::LinearListInsert {
             value_type: primitive_type,
         });
+    }
 
+    for primitive_type in total_order_register_types() {
         for direction in [Direction::Ascending, Direction::Descending] {
             coverage.insert(OperationCoverageKey::TotalOrderRegisterSet {
                 direction: direction_coverage_key(&direction),
-                value_type: primitive_type,
+                value_type: primitive_coverage_key(primitive_type),
             });
         }
     }
@@ -377,14 +381,14 @@ fn expected_operation_coverage() -> BTreeSet<OperationCoverageKey> {
 #[test]
 fn exhaustive_schema_has_expected_number_of_fields() {
     let schema = exhaustive_schema();
-    assert_eq!(schema.columns.len(), EXHAUSTIVE_SCHEMA_FIELD_COUNT);
+    assert_eq!(schema.columns().len(), EXHAUSTIVE_SCHEMA_FIELD_COUNT);
 }
 
 #[test]
 fn exhaustive_schema_covers_all_supported_schema_shapes() {
     let schema = exhaustive_schema();
     let actual = schema
-        .columns
+        .columns()
         .values()
         .map(|field| schema_coverage_key(&field.data_type))
         .collect::<BTreeSet<_>>();
@@ -422,8 +426,7 @@ fn exhaustive_schema_operations_cover_all_supported_operation_shapes() {
                 panic!("expected single-field operation");
             };
             let data_type = &schema
-                .columns
-                .get(field.field_name.as_ref())
+                .field(field.field_name.as_ref())
                 .expect("example field exists in exhaustive schema")
                 .data_type;
             operation_coverage_key(data_type, &field.value)
