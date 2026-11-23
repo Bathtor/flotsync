@@ -252,7 +252,7 @@ impl ChecklistSession {
         changes: &[RowChange],
     ) -> Result<(), ReplicatedChecklistError> {
         match lineage {
-            DataChangeLineage::Update => {
+            DataChangeLineage::GroupIntroduced | DataChangeLineage::Update => {
                 for change in changes {
                     let group_id = change.row_id().group_id;
                     let is_readable = groups

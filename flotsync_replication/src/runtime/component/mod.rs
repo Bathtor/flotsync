@@ -2037,7 +2037,7 @@ impl ReplicationRuntimeComponent {
                 group_id,
                 source: crate::api::GroupInvitationSource::Creation,
             } => (
-                DataChangeReadPosition::new(DataChangeLineage::Update, read_token),
+                DataChangeReadPosition::new(DataChangeLineage::GroupIntroduced, read_token),
                 Box::new(StoreActivationRowProvider::for_creation(
                     read_transaction,
                     group_id,
@@ -3544,6 +3544,7 @@ impl ReplicationRuntimeComponent {
             GroupReadToken::from_group_version(group_id, persisted_group.version_vector.clone());
         notify_listener_data_change(
             self.listener.clone(),
+            DataChangeLineage::GroupIntroduced,
             ListenerDataChanges {
                 read_token,
                 row_changes: Vec::new(),

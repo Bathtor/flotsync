@@ -779,7 +779,12 @@ pub struct AcceptedMigrationCutover {
     reason = "Listener events are infrequent, and keeping invitation values direct avoids public API indirection."
 )]
 pub enum ReplicationEvent {
-    /// One streamed application-view update.
+    /// One streamed application-view transition.
+    ///
+    /// [`DataChangeLineage::GroupIntroduced`] introduces a group with its
+    /// complete initial row stream, which can be empty. An application can
+    /// commit its new local group record, initial rows and bound read token in
+    /// one transaction after consuming the provider.
     ///
     /// [`DataChangeLineage::GroupReplacement`] represents one atomic old-to-new
     /// application-view transition across the complete row provider. Applications
@@ -834,6 +839,8 @@ impl fmt::Debug for ReplicationEvent {
 /// Batch-level relationship between emitted data changes and a preceding group view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataChangeLineage {
+    /// A new group view with its initial rows and read position.
+    GroupIntroduced,
     /// An update to data within an existing group occurrence.
     Update,
     /// One atomic replacement of an old group view by its migration successor.
@@ -871,8 +878,9 @@ pub trait GroupInvitationResponder: Send {
     /// On success, the activated snapshot's rows and read position have also
     /// been delivered through [`ReplicationEventListener`] as a
     /// [`ReplicationEvent::DataChanged`] event. Applications should ingest the
-    /// activation through that listener event rather than independently loading
-    /// the same snapshot. A migration-sourced invitation emits
+    /// activation through that listener event. A creation-sourced invitation
+    /// emits [`DataChangeLineage::GroupIntroduced`], even without initial rows.
+    /// A migration-sourced invitation emits
     /// [`DataChangeLineage::GroupReplacement`] with unavailable predecessor
     /// metadata because a newly added member does not host the old group.
     /// Metadata-only snapshots are not fetchable by the current runtime and
@@ -1043,8 +1051,9 @@ pub trait ReplicationApi: Send + Sync {
     /// [`GroupId`]. New groups are created empty; callers publish initial
     /// dataset contents through ordinary [`Self::publish_changes`] updates.
     /// Before returning successfully, the runtime delivers an empty
-    /// [`ReplicationEvent::DataChanged`] event containing the new group's read
-    /// position through [`ReplicationEventListener`]. Applications should apply
+    /// [`ReplicationEvent::DataChanged`] event with
+    /// [`DataChangeLineage::GroupIntroduced`] and the new group's read position
+    /// through [`ReplicationEventListener`]. Applications should apply
     /// that event's bound position to their stored [`ApplicationReadToken`]
     /// before publishing the first dataset changes for the group.
     /// Locally supplied names are trimmed and rejected if the result is empty;

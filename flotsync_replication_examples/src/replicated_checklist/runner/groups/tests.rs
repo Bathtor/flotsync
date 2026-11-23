@@ -395,7 +395,7 @@ fn invitation_accept_handler_applies_listener_rows_and_keeps_the_default() {
                     decisions: decisions.clone(),
                     accepted_event: Some(AcceptedListenerEvent {
                         read_position: data_change_read_position(
-                            DataChangeLineage::Update,
+                            DataChangeLineage::GroupIntroduced,
                             read_token,
                         ),
                         listener: fixture.listener.clone(),

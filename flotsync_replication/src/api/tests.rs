@@ -609,6 +609,24 @@ fn application_read_token_merges_group_progress_and_applies_replacement() {
 }
 
 #[test]
+fn application_read_token_adds_an_introduced_group_without_changing_other_positions() {
+    let existing = group_read_token(read_token_group_id(16), 4);
+    let introduced = group_read_token(read_token_group_id(17), 0);
+    let mut token = ApplicationReadToken::from(existing.clone());
+    let position =
+        DataChangeReadPosition::new(DataChangeLineage::GroupIntroduced, introduced.clone());
+
+    token.apply_data_change(&position);
+
+    assert_eq!(token.group_count(), 2);
+    assert_eq!(token.group_read_token(&existing.group_id()), Some(existing));
+    assert_eq!(
+        token.group_read_token(&introduced.group_id()),
+        Some(introduced)
+    );
+}
+
+#[test]
 #[should_panic(expected = "replacement read position")]
 fn data_change_read_position_rejects_a_mismatched_replacement_token() {
     let old_group_id = read_token_group_id(13);

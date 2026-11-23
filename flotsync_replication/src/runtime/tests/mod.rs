@@ -223,6 +223,7 @@ use flotsync_security::{
 };
 use flotsync_utils::BoxFuture;
 use futures_util::FutureExt;
+use kompact::prelude::{KFuture, KPromise, promise};
 use snafu::ResultExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1448,6 +1449,8 @@ struct ListenerStubState {
     data_change_batch_sizes: Vec<Vec<usize>>,
     data_change_lineages: Vec<DataChangeLineage>,
     data_change_read_tokens: Vec<GroupReadToken>,
+    /// An optional release which holds the next data-change callback open.
+    next_data_change_release: Option<KFuture<()>>,
     pending_group_events: Vec<CapturedPendingGroupEvent>,
     migration_proposal_event_sizes: Vec<usize>,
     reject_pending_group_events: bool,
@@ -1469,6 +1472,7 @@ impl Default for ListenerStub {
                 data_change_batch_sizes: Vec::new(),
                 data_change_lineages: Vec::new(),
                 data_change_read_tokens: Vec::new(),
+                next_data_change_release: None,
                 pending_group_events: Vec::new(),
                 migration_proposal_event_sizes: Vec::new(),
                 reject_pending_group_events: false,
@@ -1481,6 +1485,18 @@ impl Default for ListenerStub {
 }
 
 impl ListenerStub {
+    /// Hold the next data-change callback until the returned promise is fulfilled.
+    fn pause_next_data_change(&self) -> KPromise<()> {
+        let (release, resume) = promise();
+        let mut state = self
+            .state
+            .lock()
+            .expect("listener state mutex must not be poisoned");
+        assert!(state.next_data_change_release.is_none());
+        state.next_data_change_release = Some(resume);
+        release
+    }
+
     fn drain_buffered_events(&self) {
         let mut state = self
             .state
@@ -1613,7 +1629,7 @@ impl ReplicationEventListener for ListenerStub {
                     .await
                     .boxed()
                     .context(ListenerExternalSnafu)?;
-                    {
+                    let release = {
                         let mut state = self
                             .state
                             .lock()
@@ -1621,12 +1637,18 @@ impl ReplicationEventListener for ListenerStub {
                         state.data_change_batch_sizes.push(batch_sizes);
                         state.data_change_read_tokens.push(read_token);
                         state.data_change_lineages.push(lineage);
-                    }
+                        state.next_data_change_release.take()
+                    };
                     self.buffered_event_tx
                         .send(CapturedDataChange {
                             rows: captured_rows,
                         })
                         .expect("listener event channel must remain open while tests are running");
+                    if let Some(release) = release {
+                        release
+                            .await
+                            .expect("test should release the listener callback");
+                    }
                 }
                 ReplicationEvent::GroupInvitation {
                     invitation,

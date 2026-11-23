@@ -1,6 +1,7 @@
 //! Group-membership and pending-group workflow scenarios.
 
 use super::*;
+use kompact::prelude::Fulfillable;
 
 #[test]
 fn runtime_group_state_projection_rejects_duplicate_group_ids() {
@@ -222,27 +223,30 @@ fn runtime_startup_hydrates_persisted_group_memberships_from_store() {
 }
 
 #[test]
-fn group_state_retains_one_coherent_view_across_publications() {
+fn local_group_introduction_commits_before_reply_and_precedes_updates() {
     let alice_member = alice_member();
     let group_schema = docs_group_schema();
     let store = sqlite_store(alice_member.clone());
-    let builder = runtime_builder(
-        app_alice_id(),
-        store.clone(),
-        Arc::new(ListenerStub::default()),
-    );
+    let listener = Arc::new(ListenerStub::default());
+    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
     let runtime = load_runtime(builder);
     let before_creation = runtime
         .group_state()
         .expect("initial group state should be available");
 
-    let group_id = wait_for_test_reply(runtime.create_group(CreateGroupRequest {
-        group_name: Some("project notes".to_owned()),
-        message: Some("discard after activation".to_owned()),
-        members: vec![alice_member.clone()],
-        group_schema: group_schema.clone(),
-    }))
-    .expect("group creation should succeed");
+    let (group_id, introduced_token) = introduction_before_reply(&listener, store.as_ref(), || {
+        runtime.create_group(CreateGroupRequest {
+            group_name: Some("project notes".to_owned()),
+            message: Some("discard after activation".to_owned()),
+            members: vec![alice_member.clone()],
+            group_schema: group_schema.clone(),
+        })
+    });
+    assert_eq!(introduced_token.group_id(), group_id);
+    assert_eq!(
+        listener.captured_data_changes(),
+        vec![CapturedDataChange { rows: Vec::new() }]
+    );
 
     let after_creation = runtime
         .group_state()
@@ -262,11 +266,72 @@ fn group_state_retains_one_coherent_view_across_publications() {
     );
     assert_eq!(after_creation.groups().count(), 1);
 
+    let row_id = test_row_id(group_id, docs_dataset_id(), 35);
+    let receipt = publish_changes(
+        runtime.as_ref(),
+        introduced_token.clone(),
+        vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "title" => "first update" },
+        }],
+    );
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![
+            DataChangeLineage::GroupIntroduced,
+            DataChangeLineage::Update
+        ]
+    );
+    assert_eq!(
+        listener.captured_data_change_read_tokens(),
+        vec![introduced_token, receipt.read_token]
+    );
+    assert_eq!(
+        listener.captured_data_changes()[1].rows,
+        vec![CapturedRowChange::Upsert {
+            row_id,
+            title: "first update".to_owned()
+        }]
+    );
+
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
     assert!(matches!(
         runtime.group_state(),
         Err(ApiError::RuntimeUnavailable)
     ));
+}
+
+/// Check that an introduction is committed while its callback still holds the API reply.
+fn introduction_before_reply<'a, T>(
+    listener: &ListenerStub,
+    store: &SqliteReplicationStore,
+    request: impl FnOnce() -> BoxFuture<'a, Result<T, ApiError>>,
+) -> (T, GroupReadToken) {
+    let release = listener.pause_next_data_change();
+    let mut reply = request();
+    assert!(
+        reply.as_mut().now_or_never().is_none(),
+        "request must start without replying before the introduction"
+    );
+    listener.wait_for_data_change_count(1);
+    assert!(
+        reply.as_mut().now_or_never().is_none(),
+        "request must still be pending while the listener callback is held"
+    );
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
+    let mut tokens = listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    let token = tokens.pop().expect("introduction should carry a token");
+    let group = load_persisted_group(store, token.group_id());
+    assert_eq!(token.version(), &group.version_vector);
+    release
+        .fulfil(())
+        .expect("listener callback should be waiting");
+    let outcome = wait_for_test_reply(reply).expect("request should succeed after callback");
+    (outcome, token)
 }
 
 #[test]
@@ -687,6 +752,19 @@ fn auto_accept_commit_failure_restarts_from_activation_instead_of_listener_decis
     );
     assert!(restarted_listener.take_pending_group_events().is_empty());
     assert!(load_pending_group_activations(bob_sqlite_store.as_ref()).is_empty());
+    restarted_listener.wait_for_data_change_count(1);
+    assert_eq!(
+        restarted_listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
+    assert_eq!(
+        restarted_listener.captured_data_changes(),
+        vec![CapturedDataChange { rows: Vec::new() }]
+    );
+    assert_eq!(
+        restarted_listener.captured_data_change_read_tokens(),
+        vec![group_read_token(restarted_runtime.as_ref(), group_id)]
+    );
     wait_for_test_reply(restarted_runtime.shutdown()).expect("restarted runtime should shut down");
     wait_for_test_reply(alice_runtime.shutdown()).expect("alice runtime should shut down");
 }
@@ -869,7 +947,7 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
     );
     assert_eq!(
         listener.captured_data_change_lineages(),
-        vec![DataChangeLineage::Update]
+        vec![DataChangeLineage::GroupIntroduced]
     );
     let read_tokens = listener.captured_data_change_read_tokens();
     let activation_read_token = read_tokens
@@ -1044,7 +1122,9 @@ fn runtime_accepts_replayed_invitation_with_stored_group_material() {
     };
     assert_eq!(invitation.group_name.as_deref(), Some(""));
     assert_eq!(invitation.message.as_deref(), Some(""));
-    wait_for_test_reply(respond.accept()).expect("accept should activate pending group work");
+    let ((), read_token) =
+        introduction_before_reply(&listener, store.as_ref(), || respond.accept());
+    assert_eq!(read_token.group_id(), group_id);
 
     listener.wait_for_data_change_count(1);
     assert_eq!(
@@ -1151,6 +1231,10 @@ fn active_group_invitation_replay_refreshes_metadata_without_reopening_decision(
     let activation_tokens = listener.captured_data_change_read_tokens();
     assert_eq!(activation_tokens.len(), 1);
     assert_eq!(activation_tokens[0].group_id(), group_id);
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
 
     let mut replay = invitation;
     replay.group_name = Some(String::new());
@@ -1164,6 +1248,10 @@ fn active_group_invitation_replay_refreshes_metadata_without_reopening_decision(
         .expect("active metadata replay should succeed");
 
     assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(
+        listener.captured_data_change_read_tokens(),
+        activation_tokens
+    );
     let stored = load_persisted_group(bob_store.as_ref(), group_id);
     assert_eq!(stored.group_name.as_deref(), Some(""));
     let group_state = runtime

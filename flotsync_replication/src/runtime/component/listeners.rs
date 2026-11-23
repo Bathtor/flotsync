@@ -30,7 +30,8 @@ pub(super) async fn notify_listener_data_changes(
         if event_batch.row_changes.is_empty() {
             continue;
         }
-        notify_listener_data_change(listener.clone(), event_batch).await?;
+        notify_listener_data_change(listener.clone(), DataChangeLineage::Update, event_batch)
+            .await?;
     }
     Ok(())
 }
@@ -38,14 +39,12 @@ pub(super) async fn notify_listener_data_changes(
 /// Notify the listener about one batch, including an empty batch that advances its read position.
 pub(super) async fn notify_listener_data_change(
     listener: Arc<dyn ReplicationEventListener>,
+    lineage: DataChangeLineage,
     event_batch: ListenerDataChanges,
 ) -> Result<(), ListenerError> {
     listener
         .on_event(ReplicationEvent::DataChanged {
-            position: DataChangeReadPosition::new(
-                DataChangeLineage::Update,
-                event_batch.read_token,
-            ),
+            position: DataChangeReadPosition::new(lineage, event_batch.read_token),
             rows: Box::new(VecRowProvider::new(event_batch.row_changes)),
         })
         .await

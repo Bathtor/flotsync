@@ -848,7 +848,7 @@ impl ChecklistRepl {
             let lineage = read_position.lineage();
             ChecklistSession::validate_listener_changes(groups.as_ref(), lineage, &changes)?;
             match lineage {
-                DataChangeLineage::Update => {
+                DataChangeLineage::GroupIntroduced | DataChangeLineage::Update => {
                     self.session
                         .working_set
                         .enqueue_row_changes(changes)
@@ -1992,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn listener_preserves_the_read_token_for_an_empty_data_event() {
+    fn draining_an_empty_group_introduction_records_its_read_token() {
         let member = MemberIdentity::from_array(["alice"]);
         let group_id = GroupId::new_random();
         let fixture = load_test_runtime_with_groups(&member, [group_id]);
@@ -2002,18 +2002,39 @@ mod tests {
             .expect("group token should load during startup");
 
         block_on(fixture.listener.on_event(ReplicationEvent::DataChanged {
-            position: data_change_read_position(DataChangeLineage::Update, read_token.clone()),
+            position: data_change_read_position(
+                DataChangeLineage::GroupIntroduced,
+                read_token.clone(),
+            ),
             rows: Box::new(VecRowProvider::new(Vec::new())),
         }))
         .expect("empty data event should reach the listener");
 
-        let event = fixture
-            .receivers
-            .events
-            .try_recv()
-            .expect("empty event should retain one token-only event");
-        assert_eq!(event.read_position.group_read_token(), &read_token);
-        assert!(event.changes.is_empty());
+        let mut repl = ChecklistRepl::new(
+            test_app_config(),
+            member,
+            fixture.runtime.clone(),
+            fixture.receivers,
+            ChecklistSession::new(ChecklistWorkingSet::new()),
+        );
+        assert!(matches!(
+            repl.session.working_set.group_read_token(&group_id),
+            Err(ChecklistWorkingSetError::MissingApplicationReadToken)
+        ));
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::new();
+        let mut dialog = ChecklistDialog::new(&mut input, &mut output);
+        let report = repl
+            .drain_listener_queue(&mut dialog)
+            .expect("empty introduction should drain");
+        assert_eq!(report.event_count, 1);
+        assert_eq!(
+            repl.session
+                .working_set
+                .group_read_token(&group_id)
+                .expect("introduction should record the group token"),
+            read_token
+        );
 
         block_on(fixture.runtime.shutdown()).expect("test runtime should shut down");
     }

@@ -69,6 +69,20 @@ fn create_group_bootstrap_installs_remote_membership() {
     }))
     .expect("create_group should succeed");
     bob_fixture.wait_for_group_install(group_id);
+    let listener = bob_fixture.listener();
+    listener.wait_for_data_change_count(1);
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
+    assert_eq!(
+        listener.captured_data_changes(),
+        vec![CapturedDataChange { rows: Vec::new() }]
+    );
+    assert_eq!(
+        listener.captured_data_change_read_tokens(),
+        vec![bob_fixture.group_read_token(group_id)]
+    );
     for fixture in [&alice_fixture, &bob_fixture] {
         let stored = load_group(fixture, group_id);
         assert_eq!(stored.group_name.as_deref(), Some("shared docs"));

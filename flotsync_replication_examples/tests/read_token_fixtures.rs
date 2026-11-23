@@ -47,8 +47,10 @@ fn listener_positions_advance_then_replace_the_predecessor() {
         old_group_id: predecessor,
         new_group_id: successor,
     };
-    let initial =
-        data_change_read_position(DataChangeLineage::Update, group_read_token(predecessor, 0));
+    let initial = data_change_read_position(
+        DataChangeLineage::GroupIntroduced,
+        group_read_token(predecessor, 0),
+    );
     let update = data_change_read_position(
         DataChangeLineage::Update,
         group_read_token(predecessor, 128),

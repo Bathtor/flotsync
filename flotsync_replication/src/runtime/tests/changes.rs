@@ -385,7 +385,7 @@ fn membership_change_rejects_empty_replacement_name_and_can_clear_metadata() {
     assert_eq!(
         listener.captured_data_change_lineages(),
         vec![
-            DataChangeLineage::Update,
+            DataChangeLineage::GroupIntroduced,
             DataChangeLineage::GroupReplacement { migration_id },
         ]
     );

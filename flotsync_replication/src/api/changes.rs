@@ -311,9 +311,9 @@ impl ApplicationReadToken {
 
     /// Apply one listener data-change position, including group replacement semantics.
     ///
-    /// Ordinary updates advance or insert the supplied group. Replacements also
-    /// retire the predecessor group before advancing the successor, so callers
-    /// do not need to implement token lifecycle rules themselves.
+    /// An introduction adds the supplied group position. Ordinary updates
+    /// merge progress for the supplied group. A replacement retires the
+    /// predecessor group before advancing the successor.
     ///
     /// # Panics
     ///
