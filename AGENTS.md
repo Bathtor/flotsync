@@ -59,6 +59,12 @@
     4. structs/enums, each followed immediately by all associated `impl` blocks
 - Imports should remain at the very top of the file/module/function.
 
+### Public dependencies
+
+- Re-export dependencies exposed by a crate's public API as whole crates under `<crate>::deps::<dependency>`, using their Rust crate names and preserving feature and target gates. For dependencies exposed through another crate, follow the re-export path provided by the crate that owns the API.
+- When reviewing new or changed public APIs, check signatures, public fields, type aliases, trait implementations and typed errors for missing dependency re-exports. Report a missing path as a review finding unless an agreed exclusion covers that exposure.
+- Record each agreed exclusion in a source comment beside the exposing crate's `deps` declaration. Name the dependency, the specific public API and the reason for omitting it. Revisit the exclusion if its scope or rationale changes.
+
 ### Snafu
 
 - Use Snafu-derived error types (`#[derive(Snafu)]`) for Rust error enums.
