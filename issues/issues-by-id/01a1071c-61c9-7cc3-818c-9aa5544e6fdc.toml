@@ -26,9 +26,9 @@ Turn the accepted trace into a scheduler test: active A owns projection; head B 
 Finite flows alone do not prove unconditional fairness: effects must complete or reach a safe timeout/fault outcome, and no owner can depend on starting a new request behind a blocked head. Listener re-entry must hand off work rather than await a conflicting operation. Unsupported/stale/orphan head inputs need explicit terminal handling. Keep lifecycle control and reserved effect completions able to progress when ordinary ingress is full; do not solve pressure by bypassing older new work."""
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 blocked_by = ["01a1071c-60ae-7462-90b1-4604ff307d51"]
 blocks = ["01a1071c-62e5-7350-9c88-31f940812104"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:31:02.985807Z"
-updated_at = "2026-10-04T14:22:30.204186Z"
+updated_at = "2026-11-23T14:23:41.104997Z"

@@ -6,6 +6,7 @@ use flotsync_data_types::{
     RowValues,
     Schema,
     TableOperations,
+    deps::jiff::civil::Date,
     initial_values,
     schema::{
         Direction,
@@ -204,6 +205,47 @@ fn table_operations_insert_modify_and_delete_rows() {
         },
     );
     assert_matches!(deleted_update, Err(OperationError::ModifyDeletedRow { .. }));
+}
+
+#[test]
+fn date_registers_and_lists_accept_and_return_civil_dates() {
+    let schema = Schema::from_fields([
+        Field::total_order_register("due", PrimitiveType::Date, Direction::Ascending),
+        Field::linear_list("dates", PrimitiveType::Date),
+    ]);
+    let due = &schema["due"];
+    let dates = &schema["dates"];
+    let leap_day = Date::new(2024, 2, 29).unwrap();
+    let history = vec![Date::MIN, leap_day, Date::MAX];
+    let mut base = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    base.insert_row(
+        0,
+        1,
+        initial_values! { due => Date::MIN, dates => history.clone() },
+    )
+    .unwrap();
+    let update = expect_applied(
+        base.clone()
+            .modify_row(1, 1, update_values! { due => leap_day })
+            .unwrap(),
+    )
+    .into_owned();
+    expect_applied(
+        base.modify_row(2, 1, update_values! { due => Date::MAX })
+            .unwrap(),
+    );
+    let latest = base.apply_schema_operation(update).unwrap();
+    let row = latest.get_row(&1).unwrap();
+
+    assert_eq!(*due.get_value::<_, Date>(&row).unwrap(), Date::MAX);
+    assert_eq!(
+        dates.get_value::<_, [Date]>(&row).unwrap().as_ref(),
+        history
+    );
+    assert_eq!(
+        PrimitiveValue::Date(Date::new(-1, 12, 31).unwrap()).to_string(),
+        "-000001-12-31"
+    );
 }
 
 #[test]

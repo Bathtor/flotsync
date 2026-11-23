@@ -58,12 +58,12 @@ Remaining contracts are already assigned to children: exact backend isolation/re
 The document is approximately 293 LOC; Rust/support/index changes are approximately 240 inserted/edited LOC. The roughly 530-line substantive review is above the 340-480 estimate because the field/entry-point inventories are more explicit, but below the agreed 600-line split threshold. The user accepted this child on 2026-10-04 and requested propagation of its findings to sibling tasks followed by a commit. Implementation and validation are complete. The findings are integrated into the full plans for .02-.24, with backend isolation/provider-cut work in .16, bounded ingress in .20, concurrency/wait-cycle evidence in .22 and cancellation/shutdown in .23. Close this child as completed before committing; .02 becomes the next ready review unit but is not claimed or started by this hand-over."""
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 assignee = "codex"
 blocks = ["01a1071b-c69e-7381-b14a-0c11abb589c0"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:30:23.122193Z"
-updated_at = "2026-11-23T12:17:59.685775Z"
+updated_at = "2026-11-23T14:23:40.791334Z"
 
 [[comments]]
 id = "01a1073a-b385-7333-8d64-3fd0bd14d35a"

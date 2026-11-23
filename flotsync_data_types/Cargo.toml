@@ -15,7 +15,7 @@ itertools = { workspace = true }
 similar = { version = "2.7", features = ["unicode"] }
 unicode-segmentation = "1"
 snafu = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 ordered-float = { workspace = true }
 self_cell = { workspace = true }
 

@@ -689,7 +689,10 @@ pub enum PrimitiveType {
     Boolean,
     /// A variable size array of bytes.
     Binary,
-    /// A simple date, i.e year, month, day
+    /// A Gregorian calendar date with year, month and day, independent of any time zone.
+    ///
+    /// Construct values with [`crate::deps::jiff::civil::Date::new`], which accepts
+    /// years `-9999..=9999`. The Jiff date type defaults to `0000-01-01`.
     Date,
     /// Millisecond precision UNIX timestamp. UTC relative to the UNIX epoch.
     Timestamp,

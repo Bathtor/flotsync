@@ -1,0 +1,48 @@
+id = "01a208ca-659e-7d33-b6fd-6e7bee645a38"
+ref = "flotsync-43y"
+title = "Replace Chrono in the Rust workspace"
+body = """
+Flotsync counterpart to maintain-rs-vcp in the adjacent MaintainRS repository. Evaluate Jiff for the date and time work currently handled by Chrono. Agree on the replacement and public API plan before changing code.
+
+Inventory the direct workspace dependencies and the flotsync_data_types::chrono re-export. Review date primitives and their ordering, protobuf schema and datamodel codecs, snapshot codecs, SQLite reliable-delivery timestamps, and the checklist and IO examples. Coordinate public date types with MaintainRS so downstream callers can use compatible types.
+
+Keep the existing protobuf Date representation with separate year, month and day fields. The agreed date domain is Jiff civil Date, with years -9999 through 9999. Preserve the existing millisecond Unix timestamp contract. Preserve SQLite reliable-delivery timestamp precision and its UTC RFC 3339 representation. Check supported date and timestamp ranges, invalid calendar dates, ordering and local-time display behaviour before selecting a replacement.
+
+Verify scalar and array date roundtrips, date register ordering, timestamp boundaries and SQLite persistence. Update direct dependencies and public re-exports and document any remaining transitive Chrono use.
+
+Decode existing protobuf Date fields with checked conversions to Jiff component types and return a typed error for invalid or out-of-range dates. Keep Date arrays in their existing representation.
+
+SQLite reliable delivery continues to expose SystemTime and use UTC RFC 3339 text with nine fractional digits. Jiff conversions are checked at the storage boundary. Checklist event display formats a SystemTime in the system zone with a numeric offset. The latest published slog-term 2.9.2 and keyring-core 1.1.0 both still use Chrono, the latter through its sample feature. Leave these transitive uses in place.
+
+Agreed implementation plan
+
+Declare a Jiff 1.x workspace requirement and expose the crate through flotsync_data_types::deps::jiff. Use civil Date throughout schema, register ordering, row values, snapshots and the public Rust conversions. Document the new year bounds, constructor and default semantics, and link the public date value variants to that contract. Delegate date value display to Jiff, including its expanded format for negative years. Preserve scalar and array date wire fields and check input components before narrowing. Keep the signed i64 millisecond timestamp primitive.
+
+Use Jiff for checked SystemTime conversions at the SQLite storage boundary and keep the existing nine-digit UTC text. Read SQLite timestamps with Jiff and accept alternate spellings of the same instant. Format checklist event times directly with Jiff in the local zone, including offset seconds where present. Remove the unused IO example dependency and direct Chrono entries. Record any transitive Chrono uses. Verify date boundaries, row and register behaviour, protobuf roundtrips, and SQLite and checklist tests."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 1
+labels = ["implementation"]
+assignee = "codex"
+created_at = "2026-11-23T14:23:31.742888Z"
+updated_at = "2026-11-23T15:47:33.920625Z"
+closed_at = "2026-11-23T15:47:33.920625Z"
+
+[[comments]]
+id = "01a208e0-8802-7883-a776-e0bdb3015e18"
+author = "codex"
+body = "Research for plan alignment. Jiff 1.0.2 is available. Its civil Date can replace Chrono NaiveDate on the public Date paths, but accepts only years -9999 through 9999. Switching types also changes Default from 1970-01-01 to 0000-01-01 and makes plain FromStr more permissive. Decide on the narrower domain before implementation. Protobuf date fields can stay structural with checked narrowing and a typed decode error for unsupported dates. Keep replicated timestamps as signed i64 Unix milliseconds. Keep SQLite metadata as SystemTime with checked Jiff conversions and nine-digit UTC RFC 3339 text. Checklist local display can use ZonedDateTime with explicit format and zone fallback. Chrono also appears transitively via slog-term and keyring-core in the current target graph. See https://docs.rs/jiff/latest/jiff/civil/struct.Date.html and https://docs.rs/jiff/latest/jiff/struct.Timestamp.html."
+created_at = "2026-11-23T14:47:42.338088Z"
+
+[[comments]]
+id = "01a208f6-f0e4-7a33-907a-93d490ae2ba2"
+author = "lkroll"
+body = "Implemented Jiff 1.0.2 and the public flotsync_data_types::deps::jiff path. Existing date and timestamp protobuf fields and SQLite UTC timestamp precision preserved. Date decoding now distinguishes years outside the supported range from invalid calendar components. Checklist preserves the local minute-offset display. Data-types, protobuf, replication and both example suites passed, along with formatting, rustdoc generation and pedantic Clippy. The locked dependency graph retains Chrono through slog-term and keyring-core sample support."
+created_at = "2026-11-23T15:12:10.980249Z"
+
+[[comments]]
+id = "01a20917-55a0-77d3-9f01-7c06702c7261"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-23T15:47:33.920625Z"

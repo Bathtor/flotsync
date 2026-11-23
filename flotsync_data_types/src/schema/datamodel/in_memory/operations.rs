@@ -600,7 +600,7 @@ where
         (
             NullableBasicDataType::Nullable(BasicDataType::Primitive(PrimitiveType::Date)),
             NullableBasicValue::Null,
-        ) => build_lww_variant!(NullableDate, None::<NaiveDate>),
+        ) => build_lww_variant!(NullableDate, None::<Date>),
         (
             NullableBasicDataType::Nullable(BasicDataType::Primitive(PrimitiveType::Timestamp)),
             NullableBasicValue::Null,
@@ -618,7 +618,7 @@ where
             }
             PrimitiveType::Boolean => build_lww_variant!(NullableBooleanArray, None::<Vec<bool>>),
             PrimitiveType::Binary => build_lww_variant!(NullableBinaryArray, None::<Vec<Vec<u8>>>),
-            PrimitiveType::Date => build_lww_variant!(NullableDateArray, None::<Vec<NaiveDate>>),
+            PrimitiveType::Date => build_lww_variant!(NullableDateArray, None::<Vec<Date>>),
             PrimitiveType::Timestamp => {
                 build_lww_variant!(NullableTimestampArray, None::<Vec<UnixTimestamp>>)
             }

@@ -29,8 +29,8 @@ use crate::{
         },
     },
 };
-use chrono::NaiveDate;
 use flotsync_utils::option_when;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use snafu::prelude::*;
 use std::{borrow::Cow, collections::HashMap};
@@ -403,8 +403,8 @@ fn total_order_register_types() -> impl Iterator<Item = PrimitiveType> {
         .filter(|&value_type| value_type != PrimitiveType::Float)
 }
 
-fn example_date(year: i32, month: u32, day: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(year, month, day).expect("example dates are valid")
+fn example_date(year: i16, month: i8, day: i8) -> Date {
+    Date::new(year, month, day).expect("example dates are valid")
 }
 
 struct IdSource<Ids> {

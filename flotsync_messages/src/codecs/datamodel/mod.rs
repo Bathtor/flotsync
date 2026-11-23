@@ -13,7 +13,7 @@ use flotsync_core::versions::UpdateId;
 use flotsync_data_types::{
     IdWithIndex,
     IntegrityError,
-    chrono::{Datelike, NaiveDate},
+    deps::jiff::civil::Date,
     schema::{
         ReplicatedDataType,
         datamodel::{
@@ -58,6 +58,9 @@ pub enum CodecError {
     ByteOutOfRange { value: u32 },
     #[snafu(display("Date {year:04}-{month:02}-{day:02} is not a valid calendar date."))]
     InvalidDate { year: i32, month: u32, day: u32 },
+    /// The encoded year is outside the range of Flotsync dates.
+    #[snafu(display("Date year {year} is outside the supported range (-9999 to 9999)."))]
+    DateYearOutOfRange { year: i32 },
     #[snafu(display("Snapshot payload does not match the schema data type."))]
     InvalidSnapshotValue { source: DataModelValueError },
     #[snafu(display("Reconstructed CRDT failed integrity validation."))]
@@ -278,7 +281,7 @@ pub fn decode_primitive_array(
             Ok(ModelPrimitiveValueArray::Binary(values.values))
         }
         proto::primitive_array_value::Value::Date(values) => {
-            let dates: Vec<NaiveDate> = values.values.iter().map(decode_date).try_collect()?;
+            let dates = values.values.iter().map(decode_date).try_collect()?;
             Ok(ModelPrimitiveValueArray::Date(dates))
         }
         proto::primitive_array_value::Value::Timestamp(values) => {
@@ -487,21 +490,30 @@ pub fn decode_state_snapshot_value(
     Ok(decoded)
 }
 
-fn encode_date(value: NaiveDate) -> proto::Date {
+/// Encode the Gregorian date as the protobuf year, month and day fields.
+pub(super) fn encode_date(value: Date) -> proto::Date {
     proto::Date {
-        year: value.year(),
-        month: value.month(),
-        day: value.day(),
+        year: i32::from(value.year()),
+        month: u32::from(value.month().cast_unsigned()),
+        day: u32::from(value.day().cast_unsigned()),
         ..proto::Date::default()
     }
 }
 
-pub(crate) fn decode_date(value: &proto::Date) -> Result<NaiveDate, CodecError> {
-    NaiveDate::from_ymd_opt(value.year, value.month, value.day).context(InvalidDateSnafu {
+pub(crate) fn decode_date(value: &proto::Date) -> Result<Date, CodecError> {
+    let supported_years = Date::MIN.year()..=Date::MAX.year();
+    let year = i16::try_from(value.year)
+        .ok()
+        .filter(|year| supported_years.contains(year))
+        .context(DateYearOutOfRangeSnafu { year: value.year })?;
+    let invalid_date = || InvalidDateSnafu {
         year: value.year,
         month: value.month,
         day: value.day,
-    })
+    };
+    let month = i8::try_from(value.month).ok().with_context(invalid_date)?;
+    let day = i8::try_from(value.day).ok().with_context(invalid_date)?;
+    Date::new(year, month, day).map_err(|_| invalid_date().build())
 }
 
 #[cfg(test)]
@@ -517,14 +529,62 @@ mod tests {
     use std::assert_matches;
 
     #[test]
+    fn date_values_roundtrip_with_the_existing_protobuf_components() {
+        let dates = [Date::MIN, Date::new(2024, 2, 29).unwrap(), Date::MAX];
+        for date in dates {
+            let primitive = ModelPrimitiveValue::Date(date);
+            let encoded = encode_primitive_value(primitive.as_ref());
+            assert_matches!(
+                &encoded.value,
+                Some(proto::primitive_value::Value::Date(components))
+                    if components.year == i32::from(date.year())
+                        && components.month == u32::try_from(date.month()).unwrap()
+                        && components.day == u32::try_from(date.day()).unwrap()
+            );
+            assert_eq!(decode_primitive_value(encoded).unwrap(), primitive);
+        }
+
+        let array = ModelPrimitiveValueArray::Date(dates.to_vec());
+        let encoded = encode_primitive_array(array.as_ref());
+        assert_eq!(decode_primitive_array(encoded).unwrap(), array);
+    }
+
+    #[test]
+    fn date_decoder_rejects_unsupported_years_and_invalid_components() {
+        for year in [-10_000, 10_000, i32::MAX] {
+            let encoded = proto::Date {
+                year,
+                month: 1,
+                day: 1,
+                ..proto::Date::default()
+            };
+            assert_matches!(
+                decode_date(&encoded),
+                Err(CodecError::DateYearOutOfRange { year: rejected_year })
+                    if rejected_year == year
+            );
+        }
+
+        for (year, month, day) in [(2023, 2, 29), (2024, 257, 1), (2024, 1, 257)] {
+            let encoded = proto::Date {
+                year,
+                month,
+                day,
+                ..proto::Date::default()
+            };
+            assert_matches!(
+                decode_date(&encoded),
+                Err(CodecError::InvalidDate {
+                    year: rejected_year,
+                    month: rejected_month,
+                    day: rejected_day,
+                }) if (rejected_year, rejected_month, rejected_day) == (year, month, day)
+            );
+        }
+    }
+
+    #[test]
     fn shared_value_codecs_roundtrip() {
-        let date = NaiveDate::from_ymd_opt(2026, 3, 3).unwrap();
-
-        let primitive = ModelPrimitiveValue::Date(date);
-        let primitive_roundtrip =
-            decode_primitive_value(encode_primitive_value(primitive.as_ref())).unwrap();
-        assert_eq!(primitive_roundtrip, primitive);
-
         let array = ModelPrimitiveValueArray::Int(vec![-1, 0, 42]);
         let array_roundtrip =
             decode_primitive_array(encode_primitive_array(array.as_ref())).unwrap();

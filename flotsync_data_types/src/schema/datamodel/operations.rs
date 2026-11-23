@@ -507,7 +507,7 @@ fn validate_linear_operation_batch<Id, Value>(
 mod tests {
     use super::*;
     use crate::schema::{Direction, Field, PrimitiveType, ReplicatedDataType, Schema};
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
     use std::{assert_matches, collections::HashMap};
 
     fn schema_with_field(field_name: &str, data_type: ReplicatedDataType) -> Schema {
@@ -691,7 +691,7 @@ mod tests {
         let snapshot = RowStateSnapshot::from_owned_fields(vec![(
             "created_on".to_owned(),
             InMemoryFieldState::<u32>::TotalOrderRegister(PrimitiveValue::Date(
-                NaiveDate::from_ymd_opt(2026, 3, 4).unwrap(),
+                Date::new(2026, 3, 4).unwrap(),
             )),
         )]);
 

@@ -4,12 +4,13 @@ use crate::{
         CodecError,
         decode_date as decode_datamodel_date,
         decode_nullable_basic_value,
+        encode_date,
         encode_nullable_basic_value,
     },
     datamodel as proto,
 };
 use flotsync_data_types::{
-    chrono::{Datelike, NaiveDate},
+    deps::jiff::civil::Date,
     schema::{
         ArrayType,
         BasicDataType,
@@ -118,6 +119,9 @@ pub enum SchemaCodecError {
     },
     #[snafu(display("Date {year:04}-{month:02}-{day:02} is not a valid calendar date."))]
     InvalidDate { year: i32, month: u32, day: u32 },
+    /// The encoded year is outside the range of Flotsync dates.
+    #[snafu(display("Date year {year} is outside the supported range (-9999 to 9999)."))]
+    DateYearOutOfRange { year: i32 },
     #[snafu(display("Shared datamodel protobuf codec failed."))]
     Codec { source: CodecError },
     #[snafu(display("Invalid schema field default: {source}"))]
@@ -130,6 +134,7 @@ impl SchemaCodecError {
     fn from_datamodel_date_error(error: CodecError) -> Self {
         match error {
             CodecError::InvalidDate { year, month, day } => Self::InvalidDate { year, month, day },
+            CodecError::DateYearOutOfRange { year } => Self::DateYearOutOfRange { year },
             source => Self::Codec { source },
         }
     }
@@ -708,16 +713,7 @@ fn decode_primitive_array(
     }
 }
 
-fn encode_date(value: NaiveDate) -> proto::Date {
-    proto::Date {
-        year: value.year(),
-        month: value.month(),
-        day: value.day(),
-        ..proto::Date::default()
-    }
-}
-
-fn decode_date(value: &proto::Date) -> SchemaResult<NaiveDate> {
+fn decode_date(value: &proto::Date) -> SchemaResult<Date> {
     decode_datamodel_date(value).map_err(SchemaCodecError::from_datamodel_date_error)
 }
 

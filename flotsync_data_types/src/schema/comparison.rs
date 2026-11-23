@@ -4,7 +4,7 @@ use super::{
     PrimitiveType,
     values::{PrimitiveValue, UnixTimestamp},
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use snafu::{OptionExt as _, Snafu};
 use std::cmp::Ordering;
 
@@ -74,7 +74,7 @@ native_comparator!(IntNumeric, Int, i64);
 native_comparator!(ByteNumeric, Byte, u8);
 native_comparator!(BooleanOrder, Boolean, bool);
 native_comparator!(BinaryLexicographic, Binary, Vec<u8>);
-native_comparator!(DateChronological, Date, NaiveDate);
+native_comparator!(DateChronological, Date, Date);
 native_comparator!(TimestampChronological, Timestamp, UnixTimestamp);
 
 /// Extracts operands whose Rust type's `Ord` provides the declared primitive order.
@@ -124,8 +124,8 @@ mod tests {
     fn representation_preserving_order_compares_each_supported_type() {
         use PrimitiveValue as Value;
 
-        let earlier = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
-        let later = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+        let earlier = Date::new(2024, 1, 1).unwrap();
+        let later = Date::new(2024, 2, 1).unwrap();
         for (value_type, lower, higher) in [
             (
                 PrimitiveType::String,

@@ -25,7 +25,7 @@ use crate::{
     text::LinearString,
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use chrono::Datelike;
+use jiff::civil::Date;
 use snafu::Snafu;
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -147,9 +147,7 @@ fn write_primitive_payload(
         }
         PrimitiveValueRef::Binary(value) => snapshot_bytes::write_bytes(target, value),
         PrimitiveValueRef::Date(value) => {
-            target.put_i32_le(value.year());
-            target.put_u8(value.month().try_into().unwrap());
-            target.put_u8(value.day().try_into().unwrap());
+            write_date_payload(target, value);
             Ok(())
         }
         PrimitiveValueRef::Timestamp(value) => {
@@ -157,6 +155,25 @@ fn write_primitive_payload(
             Ok(())
         }
     }
+}
+
+/// Write date components using the fixture's four-byte year and single-byte month and day.
+fn write_date_payload(target: &mut BytesMut, date: Date) {
+    target.put_i32_le(i32::from(date.year()));
+    target.put_i8(date.month());
+    target.put_i8(date.day());
+}
+
+/// Read and validate a date from the fixture's fixed-width components.
+fn read_date_payload(input: &mut Bytes) -> Result<Date, String> {
+    let year = read_i32(input)?;
+    let month = snapshot_bytes::read_u8(input)?;
+    let day = snapshot_bytes::read_u8(input)?;
+    let invalid_date = |_| "invalid date encoding".to_owned();
+    let year = i16::try_from(year).map_err(invalid_date)?;
+    let month = i8::try_from(month).map_err(invalid_date)?;
+    let day = i8::try_from(day).map_err(invalid_date)?;
+    Date::new(year, month, day).map_err(|_| "invalid date encoding".to_owned())
 }
 
 fn read_i32(input: &mut Bytes) -> Result<i32, String> {
@@ -219,14 +236,7 @@ fn read_primitive_payload(
         }
         PrimitiveType::Binary => snapshot_bytes::read_len_prefixed(input)
             .map(|value| PrimitiveValue::Binary(value.to_vec())),
-        PrimitiveType::Date => {
-            let year = read_i32(input)?;
-            let month: u32 = snapshot_bytes::read_u8(input)?.into();
-            let day: u32 = snapshot_bytes::read_u8(input)?.into();
-            chrono::NaiveDate::from_ymd_opt(year, month, day)
-                .map(PrimitiveValue::Date)
-                .ok_or_else(|| "invalid date encoding".to_owned())
-        }
+        PrimitiveType::Date => read_date_payload(input).map(PrimitiveValue::Date),
         PrimitiveType::Timestamp => read_i64(input).map(PrimitiveValue::Timestamp),
     }
 }
@@ -292,9 +302,7 @@ fn write_primitive_array(
             target
                 .put_u32_le(u32::try_from(values.len()).map_err(|_| "array too large".to_owned())?);
             for value in values {
-                target.put_i32_le(value.year());
-                target.put_u8(value.month().try_into().unwrap());
-                target.put_u8(value.day().try_into().unwrap());
+                write_date_payload(target, *value);
             }
         }
         PrimitiveValueArrayRef::Timestamp(values) => {
@@ -372,11 +380,7 @@ fn read_primitive_array(input: &mut Bytes) -> Result<PrimitiveValueArray, String
         PrimitiveType::Date => {
             let mut values = Vec::with_capacity(len);
             for _ in 0..len {
-                let year = read_i32(input)?;
-                let month: u32 = snapshot_bytes::read_u8(input)?.into();
-                let day: u32 = snapshot_bytes::read_u8(input)?.into();
-                let date = chrono::NaiveDate::from_ymd_opt(year, month, day)
-                    .ok_or_else(|| "invalid date encoding".to_owned())?;
+                let date = read_date_payload(input)?;
                 values.push(date);
             }
             Ok(PrimitiveValueArray::Date(values))

@@ -15,7 +15,7 @@ base64 = { workspace = true }
 blocking = { workspace = true }
 borrowize = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 enumset = { workspace = true }
 flotsync_core = { path = "../flotsync_core" }
 flotsync_data_types = { path = "../flotsync_data_types" }

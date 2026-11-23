@@ -244,6 +244,9 @@ pub(super) enum SqliteStoreError {
         object: &'static str,
         source: Box<dyn StdError + Send + Sync>,
     },
+    /// A caller supplied a submission time outside the supported storage range.
+    #[snafu(display("Reliable-delivery submission timestamp is out of range: {source}"))]
+    SubmissionTimestampOutOfRange { source: jiff::Error },
     /// Stored row-creation provenance populated only one of its two columns.
     #[snafu(display(
         "Stored row {row_key} creation provenance must contain both the member index and version, or neither."
@@ -403,6 +406,7 @@ impl SqliteStoreError {
             | Self::InvalidLocalMemberIndex { .. }
             | Self::InvalidDefaultGroupSecurityMaterial { .. }
             | Self::ActiveVersionMemberCountMismatch { .. }
+            | Self::SubmissionTimestampOutOfRange { .. }
             | Self::LifecycleVersionMemberCountMismatch { .. }
             | Self::InvalidDatasetRowPatchContext { .. } => contract(StoreErrorScope::Operation),
             Self::ConflictingMemberSecurityMaterial { .. }

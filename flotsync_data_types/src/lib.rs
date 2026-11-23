@@ -1,11 +1,14 @@
 #![deny(clippy::print_stdout)]
 #![deny(clippy::print_stderr)]
 #![deny(clippy::dbg_macro)]
-pub use chrono;
 use snafu::{Location, prelude::*};
 use std::{borrow::Cow, collections::HashMap, fmt, hash::Hash};
 
 pub mod any_data;
+/// Dependencies exposed by the data model's public API.
+pub mod deps {
+    pub use jiff;
+}
 #[allow(unused, reason = "Might re-use some already implemented things later.")]
 mod linear_data;
 pub mod row_values;

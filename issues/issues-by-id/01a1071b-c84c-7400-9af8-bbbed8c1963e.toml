@@ -89,13 +89,13 @@ The existing .14 plan now reflects the corrected summary scheduling boundary and
 """
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 assignee = "codex"
 blocked_by = ["01a1071b-c774-77e1-8d52-ae8c39af0f09"]
 blocks = ["01a1071b-c922-74b2-b5bf-f9b0eb4ba0c1"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:30:23.692389Z"
-updated_at = "2026-11-23T12:17:59.885811Z"
+updated_at = "2026-11-23T14:23:40.846257Z"
 
 [[links]]
 target = "01a1071c-63fc-7301-abda-8e9449035063"

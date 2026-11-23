@@ -2,8 +2,8 @@
 
 use super::*;
 use bytes::Bytes;
-use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::TryStreamExt as _;
+use jiff::Timestamp;
 use sqlx::sqlite::SqliteRow;
 use std::time::SystemTime;
 
@@ -69,6 +69,7 @@ pub(super) async fn store_reliable_delivery_work(
     connection: &mut SqliteStoreConnection,
     work: &StoredReliableDeliveryWork,
 ) -> Result<(), StoreError> {
+    let first_submitted_at = encode_submission_timestamp(work.metadata.first_submitted_at)?;
     sqlx::query(
         "
 INSERT INTO reliable_delivery_work (
@@ -85,9 +86,7 @@ ON CONFLICT(message_id) DO UPDATE SET
     )
     .bind(work.metadata.message_id.0.to_string())
     .bind(work.metadata.recipient.to_string())
-    .bind(encode_submission_timestamp(
-        work.metadata.first_submitted_at,
-    ))
+    .bind(first_submitted_at)
     .bind(work.encoded_envelope.as_ref())
     .execute(&mut *connection)
     .await
@@ -126,8 +125,9 @@ fn decode_reliable_work_metadata(
     let raw_timestamp = row
         .try_get::<String, _>("first_submitted_at")
         .context(SqlxSnafu)?;
-    let first_submitted_at = DateTime::parse_from_rfc3339(&raw_timestamp)
-        .map(SystemTime::from)
+    let first_submitted_at = raw_timestamp
+        .parse::<Timestamp>()
+        .and_then(SystemTime::try_from)
         .map_err(|source| {
             invalid_stored_object("reliable delivery submission timestamp", source)
         })?;
@@ -139,6 +139,38 @@ fn decode_reliable_work_metadata(
 }
 
 /// Encode one stable, human-readable UTC timestamp for store inspection.
-fn encode_submission_timestamp(timestamp: SystemTime) -> String {
-    DateTime::<Utc>::from(timestamp).to_rfc3339_opts(SecondsFormat::Nanos, true)
+///
+/// Returns an error if the instant falls outside the supported timestamp range.
+fn encode_submission_timestamp(timestamp: SystemTime) -> Result<String, SqliteStoreError> {
+    let timestamp = Timestamp::try_from(timestamp).context(SubmissionTimestampOutOfRangeSnafu)?;
+    Ok(format!("{timestamp:.9}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{assert_matches, time::Duration};
+
+    #[test]
+    fn submission_timestamps_keep_the_existing_utc_text_and_precision() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        let fraction = Duration::from_nanos(123_456_700);
+        for (instant, expected) in [
+            (epoch - fraction, "1969-12-31T23:59:59.876543300Z"),
+            (epoch, "1970-01-01T00:00:00.000000000Z"),
+            (epoch + fraction, "1970-01-01T00:00:00.123456700Z"),
+        ] {
+            assert_eq!(encode_submission_timestamp(instant).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn submission_timestamp_outside_jiffs_range_returns_an_error() {
+        let latest = SystemTime::try_from(Timestamp::MAX).unwrap();
+        let later = latest + Duration::from_secs(1);
+        assert_matches!(
+            encode_submission_timestamp(later),
+            Err(SqliteStoreError::SubmissionTimestampOutOfRange { .. })
+        );
+    }
 }

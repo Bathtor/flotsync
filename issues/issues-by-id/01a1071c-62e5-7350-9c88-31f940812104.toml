@@ -26,9 +26,9 @@ Source inspection establishes a precise reliable-delivery fact: dropping the fin
 Reserve completion capacity before starting effects and a notification lane/output capacity before event-producing writes. Batches reserve before their first input transaction, preserving contiguous callbacks. Include payload bytes, in-flight effects, accumulated batch observations and retained provider resources in accounting; one queue-entry limit is insufficient. Empty activation/creation notifications still consume output capacity. Local limits do not bound Kompact's upstream queues. Concrete API overload, reliable retry and callback re-entry policies remain required acceptance work here, with separately linked/estimated delivery changes if needed."""
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 blocked_by = ["01a1071c-61c9-7cc3-818c-9aa5544e6fdc"]
 blocks = ["01a1071c-63fc-7301-abda-8e9449035063"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:31:03.269813Z"
-updated_at = "2026-10-04T14:22:31.07184Z"
+updated_at = "2026-11-23T14:23:41.122335Z"

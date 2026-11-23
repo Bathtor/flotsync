@@ -21,7 +21,7 @@ use crate::{
     snapshot::{SnapshotHeader, SnapshotNode, SnapshotNodeRef, SnapshotReadError, SnapshotSink},
     text::{LinearString, linear_diff as linear_string_diff},
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use std::{collections::HashMap, fmt, hash::Hash, marker::PhantomData};
 

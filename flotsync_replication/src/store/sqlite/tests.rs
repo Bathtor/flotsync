@@ -551,7 +551,7 @@ fn reliable_delivery_store_round_trips_metadata_and_encoded_envelopes() {
         metadata: StoredReliableDeliveryWorkMetadata {
             message_id: MessageId(Uuid::from_u128(701)),
             recipient: remote_member(),
-            first_submitted_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+            first_submitted_at: SystemTime::UNIX_EPOCH - Duration::from_nanos(123_456_700),
         },
         encoded_envelope: Bytes::from_static(b"earlier encoded envelope"),
     };
@@ -559,7 +559,7 @@ fn reliable_delivery_store_round_trips_metadata_and_encoded_envelopes() {
         metadata: StoredReliableDeliveryWorkMetadata {
             message_id: MessageId(Uuid::from_u128(702)),
             recipient: third_member(),
-            first_submitted_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+            first_submitted_at: SystemTime::UNIX_EPOCH + Duration::from_nanos(876_543_200),
         },
         encoded_envelope: Bytes::from_static(b"later encoded envelope"),
     };

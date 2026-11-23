@@ -14,6 +14,7 @@ use super::{
     *,
 };
 use indoc::formatdoc;
+use jiff::{Timestamp, tz::TimeZone};
 
 pub async fn run_configured_peer(config_path: &Path) -> Result<(), ReplicatedChecklistError> {
     let config = load_checklist_config(config_path)?;
@@ -1140,8 +1141,9 @@ Run `sync` again to publish them.
         limit: Option<usize>,
     ) {
         let events = self.session.working_set.events();
+        let zone = TimeZone::system();
         for event in events.iter().rev().take(limit.unwrap_or(usize::MAX)) {
-            println!("event {}:", format_timestamp(event.timestamp));
+            println!("event {}:", format_timestamp(event.timestamp, zone.clone()));
             for change in &event.changes {
                 let item_id = change.item_id();
                 println!(
@@ -1437,10 +1439,15 @@ const fn cut_relation_label(relation: Option<AcceptedCutRelation>) -> &'static s
     }
 }
 
-fn format_timestamp(timestamp: SystemTime) -> String {
-    DateTime::<Local>::from(timestamp)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
+/// Render an event in the given zone, falling back to the raw instant outside Jiff's range.
+fn format_timestamp(timestamp: SystemTime, zone: TimeZone) -> String {
+    match Timestamp::try_from(timestamp) {
+        Ok(instant) => {
+            let local = instant.to_zoned_datetime(zone);
+            local.strftime("%F %T %:z").to_string()
+        }
+        Err(_) => format!("{timestamp:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -1478,6 +1485,16 @@ mod tests {
         future::{self, BoxFuture},
     };
     use std::{borrow::Cow, collections::VecDeque, io::Cursor};
+
+    #[test]
+    fn event_timestamp_display_includes_offset_seconds_when_present() {
+        let offset = jiff::tz::Offset::from_seconds(-30).unwrap();
+        let zone = TimeZone::fixed(offset);
+        assert_eq!(
+            format_timestamp(SystemTime::UNIX_EPOCH, zone),
+            "1969-12-31 23:59:30 -00:00:30"
+        );
+    }
 
     /// Reload one test store through the application startup boundary into a fresh working set.
     fn reload_test_working_set(

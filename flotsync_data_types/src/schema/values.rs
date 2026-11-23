@@ -1,5 +1,5 @@
 use super::{NullablePrimitiveType, PrimitiveType};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use snafu::prelude::*;
 use std::{collections::HashMap, fmt};
@@ -18,7 +18,8 @@ pub enum PrimitiveValueArray {
     Float(Vec<OrderedFloat<f64>>),
     Boolean(Vec<bool>),
     Binary(Vec<Vec<u8>>),
-    Date(Vec<chrono::NaiveDate>),
+    /// An array of [calendar dates](PrimitiveType::Date).
+    Date(Vec<Date>),
     Timestamp(Vec<UnixTimestamp>),
 }
 impl PrimitiveValueArray {
@@ -99,7 +100,7 @@ impl_primitive_value_array_from_vec!(f32, Float, |values: Vec<f32>| values
     .collect());
 impl_primitive_value_array_from_vec!(bool, Boolean, |values: Vec<bool>| values);
 impl_primitive_value_array_from_vec!(Vec<u8>, Binary, |values: Vec<Vec<u8>>| values);
-impl_primitive_value_array_from_vec!(NaiveDate, Date, |values: Vec<NaiveDate>| values);
+impl_primitive_value_array_from_vec!(Date, Date, |values: Vec<Date>| values);
 
 /// Primitive values.
 ///
@@ -113,7 +114,8 @@ pub enum PrimitiveValue {
     Float(OrderedFloat<f64>),
     Boolean(bool),
     Binary(Vec<u8>),
-    Date(chrono::NaiveDate),
+    /// A [calendar date](PrimitiveType::Date).
+    Date(Date),
     Timestamp(UnixTimestamp),
 }
 impl PrimitiveValue {
@@ -246,8 +248,8 @@ impl From<bool> for PrimitiveValue {
     }
 }
 
-impl From<NaiveDate> for PrimitiveValue {
-    fn from(value: NaiveDate) -> Self {
+impl From<Date> for PrimitiveValue {
+    fn from(value: Date) -> Self {
         Self::Date(value)
     }
 }
@@ -262,7 +264,8 @@ pub enum PrimitiveValueRef<'a> {
     Float(OrderedFloat<f64>),
     Boolean(bool),
     Binary(&'a [u8]),
-    Date(NaiveDate),
+    /// A [calendar date](PrimitiveType::Date) carried by value.
+    Date(Date),
     Timestamp(UnixTimestamp),
 }
 impl PrimitiveValueRef<'_> {
@@ -492,8 +495,8 @@ impl From<Box<[u8]>> for OrderedValue {
     }
 }
 
-impl From<NaiveDate> for OrderedValue {
-    fn from(value: NaiveDate) -> Self {
+impl From<Date> for OrderedValue {
+    fn from(value: Date) -> Self {
         Self::Value(PrimitiveValue::Date(value))
     }
 }
