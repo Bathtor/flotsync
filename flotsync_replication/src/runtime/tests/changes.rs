@@ -1,6 +1,8 @@
 //! Local change publication, snapshots, and rebase scenarios.
 
 use super::*;
+use flotsync_data_types::OperationError;
+use std::{assert_matches, error::Error};
 
 #[test]
 fn publish_changes_persists_applied_update_and_snapshot_state() {
@@ -621,6 +623,102 @@ fn publish_changes_rebases_stale_field_patch_without_overwriting_newer_fields() 
         ),
         "newer note"
     );
+}
+
+#[test]
+fn publish_finite_state_register_validates_against_the_read_token_base() {
+    static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
+        Schema::from_fields([
+            Field::linear_string("title"),
+            Field::finite_state_register("status", ["open", "review", "done"])
+                .expect("status should define a valid register"),
+        ])
+    });
+    static APPLICATION_SCHEMAS: LazyLock<ApplicationSchemas> = LazyLock::new(|| {
+        ApplicationSchemas::try_from_lazy_entry("docs", &SCHEMA)
+            .expect("status application schema should build")
+    });
+
+    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), &APPLICATION_SCHEMAS);
+    let group_id = wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+        members: vec![alice_member()],
+        group_schema: docs_group_schema_from_schema(&*SCHEMA),
+        ..Default::default()
+    }))
+    .expect("create_group should succeed");
+    let row_id = test_row_id(group_id, docs_dataset_id(), 1);
+    let initial_token = group_read_token(fixture.runtime.as_ref(), group_id);
+    let open = publish_changes(
+        fixture.runtime.as_ref(),
+        initial_token,
+        vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "title" => "original", "status" => "open" },
+        }],
+    );
+    let done = publish_changes(
+        fixture.runtime.as_ref(),
+        open.read_token.clone(),
+        vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "status" => "done" },
+        }],
+    );
+
+    let before_rejection = fixture.listener.captured_data_changes();
+    let error = wait_for_test_reply(fixture.runtime.publish_changes(PublishChangesRequest {
+        read_token: done.read_token.clone(),
+        changes: vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "title" => "rejected", "status" => "review" },
+        }],
+    }))
+    .expect_err("done to review should be rejected");
+    let cause = std::iter::successors(error.source(), |&source| source.source())
+        .find_map(|source| source.downcast_ref::<OperationError>());
+    assert_matches!(
+        cause,
+        Some(OperationError::BackwardFiniteStateTransition {
+            field_name,
+            current_index: 2,
+            target_index: 1,
+            ..
+        }) if field_name == "status"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(
+            "cannot transition backwards from 'done' (state index 2) to 'review' (state index 1)"
+        ),
+        "{message}"
+    );
+    assert_eq!(
+        group_read_token(fixture.runtime.as_ref(), group_id),
+        done.read_token
+    );
+    assert_eq!(fixture.listener.captured_data_changes(), before_rejection);
+    let stored_field = |field_name| {
+        snapshot_string_field(
+            fixture.store.as_ref(),
+            group_id,
+            &row_id.dataset_id,
+            &row_id,
+            field_name,
+        )
+    };
+    assert_eq!(stored_field("status"), "done");
+    assert_eq!(stored_field("title"), "original");
+
+    let rebased = publish_changes(
+        fixture.runtime.as_ref(),
+        open.read_token,
+        vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "status" => "review" },
+        }],
+    );
+    assert_eq!(rebased.update_id.version, done.update_id.version + 1);
+    assert_eq!(stored_field("status"), "done");
 }
 
 #[test]

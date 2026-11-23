@@ -1023,6 +1023,12 @@ pub trait ReplicationApi: Send + Sync {
     /// replicated row tombstone rather than physically removing the row from the
     /// store.
     ///
+    /// Finite-state register transitions are checked against the write base
+    /// established by the request token. A backwards transition returns
+    /// [`flotsync_data_types::OperationError::BackwardFiniteStateTransition`] in
+    /// the error's source chain before the batch commits. A forward transition
+    /// can merge into a newer local state that already has a higher index.
+    ///
     /// On success, the runtime has applied the mutations transactionally to the
     /// local store, persisted the corresponding replication update, notified the
     /// local [`ReplicationEventListener`] with the locally applied row changes,

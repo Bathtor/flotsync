@@ -30,6 +30,7 @@ use crate::{
     },
 };
 use chrono::NaiveDate;
+use flotsync_utils::option_when;
 use ordered_float::OrderedFloat;
 use snafu::prelude::*;
 use std::{borrow::Cow, collections::HashMap};
@@ -308,14 +309,8 @@ fn finite_state_values(
         ]),
     };
 
-    if nullable {
-        NullablePrimitiveValueArray::Nullable {
-            values,
-            null_index: 1,
-        }
-    } else {
-        NullablePrimitiveValueArray::NonNull(values)
-    }
+    NullablePrimitiveValueArray::try_from_parts(values, option_when!(nullable, 1))
+        .expect("fixture must define unique states")
 }
 
 fn finite_state_value(primitive_type: PrimitiveType) -> PrimitiveValue {

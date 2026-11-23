@@ -562,13 +562,12 @@ mod tests {
         };
         let finite_type = ReplicatedDataType::TotalOrderFiniteStateRegister {
             value_type: NullablePrimitiveType::Nullable(PrimitiveType::String),
-            states: NullablePrimitiveValueArray::Nullable {
-                values: ModelPrimitiveValueArray::String(vec![
-                    "draft".to_owned(),
-                    "published".to_owned(),
-                ]),
-                null_index: 1,
-            },
+            states: NullablePrimitiveValueArray::ordered([
+                "draft".into(),
+                flotsync_data_types::NULL,
+                "published".into(),
+            ])
+            .expect("fixture must define unique states"),
         };
 
         let counter = StateSnapshotFieldValue::MonotonicCounter(ModelCounterValue::UInt(11));

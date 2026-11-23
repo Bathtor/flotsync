@@ -1,6 +1,8 @@
 //! Table-operation application for the in-memory data model.
 
 use super::*;
+use crate::schema::Field;
+use std::cmp::Ordering;
 
 impl<RowId, OperationId> TableOperations<RowId, OperationId>
     for InMemoryStateData<RowId, OperationId>
@@ -107,16 +109,21 @@ where
             });
         }
         let changed_values = collect_pending_updates(self.schema(), changed_values)?;
-        let mut fields = Vec::with_capacity(changed_values.len());
+        let mut staged_fields = Vec::with_capacity(changed_values.len());
 
         'changed_fields: for (field_name, target_value) in changed_values {
             let field_index = self
                 .field_index(field_name.as_str())
                 .expect("field exists in schema and index map");
-            let current_value = self.rows[row_index].fields[field_index].clone();
+            let schema_field = self
+                .schema
+                .ordered_schema()
+                .field_at(field_index)
+                .expect("field index is defined by the ordered schema");
+            let current_value = &self.rows[row_index].fields[field_index];
             let Some(operation_value) = build_field_operation(
-                field_name.as_str(),
-                &current_value,
+                schema_field,
+                current_value,
                 target_value,
                 operation_id.clone(),
             )?
@@ -126,18 +133,27 @@ where
                 // keep collecting changes for the remaining inputs.
                 continue 'changed_fields;
             };
-            apply_operation_value(
-                &mut self.rows[row_index].fields[field_index],
-                operation_value.clone(),
-            )?;
-            fields.push(OperationFieldValue {
-                field_name: Cow::Owned(field_name),
-                value: operation_value,
+            let mut next_value = current_value.clone();
+            apply_operation_value(schema_field, &mut next_value, operation_value.clone())?;
+            staged_fields.push(StagedFieldUpdate {
+                field_index,
+                next_value,
+                operation: OperationFieldValue {
+                    field_name: Cow::Owned(field_name),
+                    value: operation_value,
+                },
             });
         }
 
-        if fields.is_empty() {
+        if staged_fields.is_empty() {
             return Ok(OperationOutcome::NoChanges);
+        }
+
+        // Install the staged states only after every field operation has succeeded.
+        let mut fields = Vec::with_capacity(staged_fields.len());
+        for update in staged_fields {
+            self.rows[row_index].fields[update.field_index] = update.next_value;
+            fields.push(update.operation);
         }
 
         Ok(OperationOutcome::Applied(SchemaOperation {
@@ -756,12 +772,15 @@ where
     }
 }
 
+/// Derive the operation needed to reach a local field target.
+///
+/// Returns `Ok(None)` when the requested value needs no operation.
 #[allow(
     clippy::too_many_lines,
     reason = "This operation builder deliberately keeps the public target-value to concrete CRDT operation mapping in one exhaustive match."
 )]
 fn build_field_operation<OperationId>(
-    field_name: &str,
+    schema_field: &Field,
     current_value: &InMemoryFieldState<OperationId>,
     target_value: super::super::super::public_api::FieldTargetValue,
     operation_id: OperationId,
@@ -770,6 +789,7 @@ where
     OperationId:
         Clone + fmt::Debug + fmt::Display + PartialEq + Eq + Hash + PartialOrd + Ord + 'static,
 {
+    let field_name = schema_field.name.as_str();
     match (current_value, target_value) {
         (
             InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::String(current)),
@@ -1164,12 +1184,20 @@ where
             InMemoryFieldState::TotalOrderFiniteStateRegister(current),
             super::super::super::public_api::FieldTargetValue::NullablePrimitive(target),
         ) => {
-            if *current == target {
-                Ok(None)
-            } else {
-                Ok(Some(OperationValue::TotalOrderFiniteStateRegisterSet(
+            let indices = finite_state_transition_indices(schema_field, current, &target)?;
+            match indices.target_index.cmp(&indices.current_index) {
+                Ordering::Less => crate::BackwardFiniteStateTransitionSnafu {
+                    field_name: field_name.to_owned(),
+                    current_index: indices.current_index,
+                    target_index: indices.target_index,
+                    current_value: Box::new(current.clone()),
+                    target_value: Box::new(target),
+                }
+                .fail(),
+                Ordering::Equal => Ok(None),
+                Ordering::Greater => Ok(Some(OperationValue::TotalOrderFiniteStateRegisterSet(
                     target,
-                )))
+                ))),
             }
         }
         _ => crate::InternalOperationSnafu {
@@ -1178,6 +1206,42 @@ where
             ),
         }
         .fail(),
+    }
+}
+
+/// Resolve the current and target values against the same field definition.
+///
+/// An invalid current value is an in-memory state error. An invalid target is
+/// a schema-value error for the attempted operation.
+fn finite_state_transition_indices(
+    field: &Field,
+    current: &NullablePrimitiveValue,
+    target: &NullablePrimitiveValue,
+) -> crate::OperationResult<FiniteStateTransitionIndices> {
+    if let ReplicatedDataType::TotalOrderFiniteStateRegister { value_type, states } =
+        &field.data_type
+    {
+        let current_index =
+            validation::finite_state_value_index(*value_type, states, &current.as_ref())
+                .with_context(|_| super::InvalidFieldValueSnafu {
+                    field_name: field.name.clone(),
+                })
+                .context(crate::InMemoryStateDataSnafu)?;
+        let target_index =
+            validation::finite_state_value_index(*value_type, states, &target.as_ref())
+                .with_context(|_| InvalidOperationFieldValueSnafu {
+                    field_name: field.name.clone(),
+                })
+                .context(crate::SchemaValueSnafu)?;
+        Ok(FiniteStateTransitionIndices {
+            current_index,
+            target_index,
+        })
+    } else {
+        crate::InternalOperationSnafu {
+            context: format!("Field '{}' must have a finite-state schema.", field.name),
+        }
+        .fail()
     }
 }
 
@@ -1327,11 +1391,13 @@ fn map_data_operation_value<Id, InputValue, OutputValue, E>(
     }
 }
 
+/// Apply a concrete operation under the field's merge rules.
 #[allow(
     clippy::too_many_lines,
     reason = "Applying operation values is an exhaustive CRDT variant dispatch table."
 )]
 pub(super) fn apply_operation_value<OperationId>(
+    schema_field: &Field,
     field_value: &mut InMemoryFieldState<OperationId>,
     operation_value: OperationValue<OperationId>,
 ) -> crate::OperationResult<()>
@@ -1624,7 +1690,10 @@ where
             InMemoryFieldState::TotalOrderFiniteStateRegister(current),
             OperationValue::TotalOrderFiniteStateRegisterSet(value),
         ) => {
-            *current = value;
+            let indices = finite_state_transition_indices(schema_field, current, &value)?;
+            if indices.target_index > indices.current_index {
+                *current = value;
+            }
             Ok(())
         }
         _ => crate::InternalOperationSnafu {
@@ -1642,4 +1711,17 @@ fn operation_invalid_value(source: DataModelValueError) -> crate::OperationError
             source,
         },
     }
+}
+
+/// A field operation and the state it produces, held until every field succeeds.
+struct StagedFieldUpdate<OperationId> {
+    field_index: usize,
+    next_value: InMemoryFieldState<OperationId>,
+    operation: OperationFieldValue<'static, OperationId>,
+}
+
+/// Indices of the current state and the proposed target in one field's schema.
+struct FiniteStateTransitionIndices {
+    current_index: usize,
+    target_index: usize,
 }

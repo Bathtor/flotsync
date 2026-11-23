@@ -5,6 +5,10 @@ pub use buffa;
 pub use uuid::Uuid;
 
 pub mod codecs;
+/// Dependencies exposed by the schema and data-model codecs.
+pub mod deps {
+    pub use flotsync_data_types;
+}
 pub mod proto;
 pub mod serialisation;
 pub mod snapshots;

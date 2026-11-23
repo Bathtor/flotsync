@@ -2,7 +2,7 @@ use super::{NullablePrimitiveType, PrimitiveType};
 use chrono::NaiveDate;
 use ordered_float::OrderedFloat;
 use snafu::prelude::*;
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 pub type UnixTimestamp = i64;
 
@@ -44,6 +44,25 @@ impl PrimitiveValueArray {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Borrow the element at `index`, or return `None` if it is out of bounds.
+    fn value_at(&self, index: usize) -> Option<PrimitiveValueRef<'_>> {
+        match self {
+            Self::String(values) => values
+                .get(index)
+                .map(|value| PrimitiveValueRef::String(value)),
+            Self::UInt(values) => values.get(index).copied().map(PrimitiveValueRef::UInt),
+            Self::Int(values) => values.get(index).copied().map(PrimitiveValueRef::Int),
+            Self::Byte(values) => values.get(index).copied().map(PrimitiveValueRef::Byte),
+            Self::Float(values) => values.get(index).copied().map(PrimitiveValueRef::Float),
+            Self::Boolean(values) => values.get(index).copied().map(PrimitiveValueRef::Boolean),
+            Self::Binary(values) => values
+                .get(index)
+                .map(|value| PrimitiveValueRef::Binary(value)),
+            Self::Date(values) => values.get(index).copied().map(PrimitiveValueRef::Date),
+            Self::Timestamp(values) => values.get(index).copied().map(PrimitiveValueRef::Timestamp),
+        }
     }
 }
 
@@ -228,7 +247,7 @@ impl From<NaiveDate> for PrimitiveValue {
 }
 
 /// A borrowed primitive value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PrimitiveValueRef<'a> {
     String(&'a str),
     UInt(u64),
@@ -308,6 +327,15 @@ impl NullablePrimitiveValue {
                     NullablePrimitiveType::NonNull(value.primitive_type())
                 }
             },
+        }
+    }
+}
+
+impl fmt::Display for NullablePrimitiveValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("NULL"),
+            Self::Value(value) => fmt_primitive_value(&value.as_ref(), f),
         }
     }
 }
@@ -468,9 +496,7 @@ impl From<NaiveDate> for OrderedValue {
 pub enum OrderedValueError {
     #[snafu(display("Ordered finite-state registers must declare at least one state."))]
     EmptyStateList,
-    #[snafu(display(
-        "Ordered finite-state registers must contain at least one non-NULL state to infer the primitive type."
-    ))]
+    #[snafu(display("Ordered finite-state registers must contain at least one non-NULL state."))]
     MissingPrimitiveType,
     #[snafu(display(
         "Ordered finite-state registers may only contain one NULL entry, but found another at position {duplicate_index} after the first at {first_index}."
@@ -478,6 +504,26 @@ pub enum OrderedValueError {
     DuplicateNull {
         first_index: usize,
         duplicate_index: usize,
+    },
+    /// A non-null value appears at two positions in the state list.
+    #[snafu(display(
+        "Finite-state register state at index {duplicate_index} repeats the state at index {first_index}."
+    ))]
+    DuplicateState {
+        /// Schema index of the first occurrence.
+        first_index: usize,
+        /// Schema index of the repeated occurrence.
+        duplicate_index: usize,
+    },
+    /// The declared NULL position falls outside the state list.
+    #[snafu(display(
+        "Finite-state register NULL index {null_index} exceeds the non-null state count {value_count}."
+    ))]
+    InvalidNullIndex {
+        /// Requested schema index of NULL.
+        null_index: usize,
+        /// Number of non-null values in the list.
+        value_count: usize,
     },
     #[snafu(display(
         "Ordered finite-state register states must all have the same primitive type; expected {expected:?}, got {actual:?} at position {index}."
@@ -489,19 +535,55 @@ pub enum OrderedValueError {
     },
 }
 
-/// Nullable wrapper for an ordered primitive state space.
+/// A checked, ordered list of distinct primitive states.
 ///
 /// `null_index` defines where `NULL` appears in the total order among `values`.
 /// It may be `values.len()` to place `NULL` last.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NullablePrimitiveValueArray {
-    NonNull(PrimitiveValueArray),
-    Nullable {
-        values: PrimitiveValueArray,
-        null_index: usize,
-    },
+pub struct NullablePrimitiveValueArray {
+    /// Non-null states in schema order.
+    values: PrimitiveValueArray,
+    /// Declared schema index of NULL, if NULL is a state.
+    null_index: Option<usize>,
 }
 impl NullablePrimitiveValueArray {
+    /// Build a state list from its non-null values and optional NULL position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty non-null values, duplicates, or an out-of-bounds NULL position.
+    pub fn try_from_parts(
+        values: PrimitiveValueArray,
+        null_index: Option<usize>,
+    ) -> Result<Self, OrderedValueError> {
+        if let Some(null_index) = null_index {
+            ensure!(
+                null_index <= values.len(),
+                InvalidNullIndexSnafu {
+                    null_index,
+                    value_count: values.len(),
+                }
+            );
+        }
+        ensure!(!values.is_empty(), MissingPrimitiveTypeSnafu);
+
+        let states = Self { values, null_index };
+        let mut indices = HashMap::with_capacity(states.value_count());
+        let mut index = 0;
+        while let Some(state) = states.values.value_at(index) {
+            let schema_index = states.schema_index_of_non_null(index);
+            if let Some(first_index) = indices.insert(state, schema_index) {
+                return DuplicateStateSnafu {
+                    first_index,
+                    duplicate_index: schema_index,
+                }
+                .fail();
+            }
+            index += 1;
+        }
+        Ok(states)
+    }
+
     /// # Errors
     ///
     /// See `OrderedValueError` for failure conditions.
@@ -550,50 +632,37 @@ impl NullablePrimitiveValueArray {
         ensure!(saw_any, EmptyStateListSnafu);
         let primitive_type = primitive_type.context(MissingPrimitiveTypeSnafu)?;
         let values = primitive_values_into_array(values, primitive_type);
-        if let Some(null_index) = null_index {
-            Ok(Self::Nullable { values, null_index })
-        } else {
-            Ok(Self::NonNull(values))
-        }
+        Self::try_from_parts(values, null_index)
+    }
+
+    /// Borrow the non-null states in schema order.
+    #[must_use]
+    pub fn values(&self) -> &PrimitiveValueArray {
+        &self.values
     }
 
     #[must_use]
     pub fn value_type(&self) -> NullablePrimitiveType {
-        match self {
-            Self::NonNull(values) => NullablePrimitiveType::NonNull(values.primitive_type()),
-            Self::Nullable { values, .. } => {
-                NullablePrimitiveType::Nullable(values.primitive_type())
-            }
+        if self.is_nullable() {
+            NullablePrimitiveType::Nullable(self.primitive_type())
+        } else {
+            NullablePrimitiveType::NonNull(self.primitive_type())
         }
     }
 
     #[must_use]
-    #[allow(
-        clippy::match_same_arms,
-        reason = "Nullable and non-null variants store values in different fields but expose the same primitive-type query."
-    )]
     pub fn primitive_type(&self) -> PrimitiveType {
-        match self {
-            Self::NonNull(values) => values.primitive_type(),
-            Self::Nullable { values, .. } => values.primitive_type(),
-        }
+        self.values.primitive_type()
     }
 
     #[must_use]
     pub fn is_nullable(&self) -> bool {
-        matches!(self, Self::Nullable { .. })
+        self.null_index.is_some()
     }
 
     #[must_use]
-    #[allow(
-        clippy::match_same_arms,
-        reason = "Nullable and non-null variants store their values in different fields but count them identically."
-    )]
     pub fn value_count(&self) -> usize {
-        match self {
-            Self::NonNull(values) => values.len(),
-            Self::Nullable { values, .. } => values.len(),
-        }
+        self.values.len()
     }
 
     #[must_use]
@@ -601,20 +670,19 @@ impl NullablePrimitiveValueArray {
         self.value_count() + usize::from(self.is_nullable())
     }
 
+    /// Return the schema index of NULL, or `None` if NULL is absent.
     #[must_use]
     pub fn null_index(&self) -> Option<usize> {
-        match self {
-            Self::NonNull(_) => None,
-            Self::Nullable { null_index, .. } => Some(*null_index),
-        }
+        self.null_index
     }
 
-    #[must_use]
-    pub fn is_valid(&self) -> bool {
-        match self {
-            Self::NonNull(_) => true,
-            Self::Nullable { values, null_index } => *null_index <= values.len(),
-        }
+    /// Map an index in the packed non-null values to its index in the full state list.
+    pub(crate) fn schema_index_of_non_null(&self, index: usize) -> usize {
+        index
+            + usize::from(
+                self.null_index
+                    .is_some_and(|null_index| index >= null_index),
+            )
     }
 }
 
@@ -622,7 +690,7 @@ impl fmt::Display for OrderedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => f.write_str("NULL"),
-            Self::Value(value) => fmt_primitive_value(value, f),
+            Self::Value(value) => fmt_primitive_value(&value.as_ref(), f),
         }
     }
 }
@@ -646,7 +714,11 @@ impl fmt::Display for NullablePrimitiveValueArray {
             if !first {
                 f.write_str(", ")?;
             }
-            fmt_primitive_value_from_array(self, index, f)?;
+            let value = self
+                .values
+                .value_at(index)
+                .expect("state index is in bounds");
+            fmt_primitive_value(&value, f)?;
             first = false;
         }
         f.write_str("]")
@@ -742,60 +814,21 @@ fn primitive_values_into_array(
     }
 }
 
-fn fmt_primitive_value_from_array(
-    values: &NullablePrimitiveValueArray,
-    index: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
-    match values {
-        NullablePrimitiveValueArray::NonNull(values)
-        | NullablePrimitiveValueArray::Nullable { values, .. } => match values {
-            PrimitiveValueArray::String(values) => {
-                fmt_primitive_value(&PrimitiveValue::String(values[index].clone()), f)
-            }
-            PrimitiveValueArray::UInt(values) => {
-                fmt_primitive_value(&PrimitiveValue::UInt(values[index]), f)
-            }
-            PrimitiveValueArray::Int(values) => {
-                fmt_primitive_value(&PrimitiveValue::Int(values[index]), f)
-            }
-            PrimitiveValueArray::Byte(values) => {
-                fmt_primitive_value(&PrimitiveValue::Byte(values[index]), f)
-            }
-            PrimitiveValueArray::Float(values) => {
-                fmt_primitive_value(&PrimitiveValue::Float(values[index]), f)
-            }
-            PrimitiveValueArray::Boolean(values) => {
-                fmt_primitive_value(&PrimitiveValue::Boolean(values[index]), f)
-            }
-            PrimitiveValueArray::Binary(values) => {
-                fmt_primitive_value(&PrimitiveValue::Binary(values[index].clone()), f)
-            }
-            PrimitiveValueArray::Date(values) => {
-                fmt_primitive_value(&PrimitiveValue::Date(values[index]), f)
-            }
-            PrimitiveValueArray::Timestamp(values) => {
-                fmt_primitive_value(&PrimitiveValue::Timestamp(values[index]), f)
-            }
-        },
-    }
-}
-
 #[allow(
     clippy::match_same_arms,
     reason = "Display-compatible variants have distinct payload types, so combining arms would obscure type handling."
 )]
-fn fmt_primitive_value(value: &PrimitiveValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn fmt_primitive_value(value: &PrimitiveValueRef<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match value {
-        PrimitiveValue::String(value) => fmt_single_quoted_string(value, f),
-        PrimitiveValue::UInt(value) => write!(f, "{value}"),
-        PrimitiveValue::Int(value) => write!(f, "{value}"),
-        PrimitiveValue::Byte(value) => write!(f, "{value}"),
-        PrimitiveValue::Float(value) => write!(f, "{value}"),
-        PrimitiveValue::Boolean(value) => write!(f, "{value}"),
-        PrimitiveValue::Binary(value) => write!(f, "{value:?}"),
-        PrimitiveValue::Date(value) => write!(f, "{value}"),
-        PrimitiveValue::Timestamp(value) => write!(f, "{value}"),
+        PrimitiveValueRef::String(value) => fmt_single_quoted_string(value, f),
+        PrimitiveValueRef::UInt(value) => write!(f, "{value}"),
+        PrimitiveValueRef::Int(value) => write!(f, "{value}"),
+        PrimitiveValueRef::Byte(value) => write!(f, "{value}"),
+        PrimitiveValueRef::Float(value) => write!(f, "{value}"),
+        PrimitiveValueRef::Boolean(value) => write!(f, "{value}"),
+        PrimitiveValueRef::Binary(value) => write!(f, "{value:?}"),
+        PrimitiveValueRef::Date(value) => write!(f, "{value}"),
+        PrimitiveValueRef::Timestamp(value) => write!(f, "{value}"),
     }
 }
 
@@ -824,12 +857,12 @@ mod tests {
 
         assert_eq!(
             states,
-            NullablePrimitiveValueArray::Nullable {
+            NullablePrimitiveValueArray {
                 values: PrimitiveValueArray::String(vec![
                     "draft".to_owned(),
                     "published".to_owned(),
                 ]),
-                null_index: 1,
+                null_index: Some(1),
             }
         );
         assert_eq!(states.to_string(), "['draft', NULL, 'published']");
@@ -843,6 +876,19 @@ mod tests {
             OrderedValueError::DuplicateNull {
                 first_index: 0,
                 duplicate_index: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn ordered_states_reject_repeated_values_at_their_schema_indices() {
+        let error = NullablePrimitiveValueArray::ordered(["draft".into(), NULL, "draft".into()])
+            .expect_err("each state value must have a unique index");
+        assert_matches!(
+            error,
+            OrderedValueError::DuplicateState {
+                first_index: 0,
+                duplicate_index: 2,
             }
         );
     }

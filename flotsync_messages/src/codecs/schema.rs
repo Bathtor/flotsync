@@ -18,6 +18,7 @@ use flotsync_data_types::{
         FieldValueBuildError,
         NullableBasicDataType,
         NullablePrimitiveType,
+        OrderedValueError,
         PrimitiveType,
         ReplicatedDataType,
         Schema,
@@ -101,6 +102,9 @@ pub enum SchemaCodecError {
         null_index: usize,
         value_count: usize,
     },
+    /// The decoded finite-state list failed checked construction.
+    #[snafu(display("Invalid finite-state register state list: {source}"))]
+    InvalidFiniteStateStates { source: OrderedValueError },
     #[snafu(display(
         "Finite-state register null_index {null_index} does not fit into u32 for wire encoding."
     ))]
@@ -534,29 +538,18 @@ fn decode_nullable_primitive_type(
 fn encode_nullable_primitive_value_array(
     states: &NullablePrimitiveValueArray,
 ) -> SchemaResult<proto::NullablePrimitiveValueArray> {
-    let mut encoded = proto::NullablePrimitiveValueArray::default();
-    match states {
-        NullablePrimitiveValueArray::NonNull(values) => {
-            encoded.values = MessageField::some(encode_primitive_array(values));
-        }
-        NullablePrimitiveValueArray::Nullable { values, null_index } => {
-            ensure!(
-                *null_index <= values.len(),
-                InvalidFiniteStateNullIndexSnafu {
-                    null_index: *null_index,
-                    value_count: values.len(),
-                }
-            );
-            let null_index = u32::try_from(*null_index).map_err(|_| {
-                SchemaCodecError::NullIndexTooLargeForWire {
-                    null_index: *null_index,
-                }
-            })?;
-            encoded.values = MessageField::some(encode_primitive_array(values));
-            encoded.null_index = Some(null_index);
-        }
-    }
-    Ok(encoded)
+    let null_index = states
+        .null_index()
+        .map(|null_index| {
+            u32::try_from(null_index)
+                .map_err(|_| SchemaCodecError::NullIndexTooLargeForWire { null_index })
+        })
+        .transpose()?;
+    Ok(proto::NullablePrimitiveValueArray {
+        values: MessageField::some(encode_primitive_array(states.values())),
+        null_index,
+        ..Default::default()
+    })
 }
 
 fn decode_nullable_primitive_value_array(
@@ -567,33 +560,23 @@ fn decode_nullable_primitive_value_array(
         .take_required("NullablePrimitiveValueArray", "values")
         .and_then(decode_primitive_array)?;
     let null_index = states.null_index.map(|value| value as usize);
-    if let Some(null_index) = null_index {
-        ensure!(
-            null_index <= values.len(),
-            InvalidFiniteStateNullIndexSnafu {
-                null_index,
-                value_count: values.len(),
-            }
-        );
-        return Ok(NullablePrimitiveValueArray::Nullable { values, null_index });
-    }
-    Ok(NullablePrimitiveValueArray::NonNull(values))
+    NullablePrimitiveValueArray::try_from_parts(values, null_index).map_err(|error| match error {
+        OrderedValueError::MissingPrimitiveType => SchemaCodecError::EmptyFiniteStateStates,
+        OrderedValueError::InvalidNullIndex {
+            null_index,
+            value_count,
+        } => SchemaCodecError::InvalidFiniteStateNullIndex {
+            null_index,
+            value_count,
+        },
+        source => SchemaCodecError::InvalidFiniteStateStates { source },
+    })
 }
 
 fn validate_finite_state_definition(
     value_type: NullablePrimitiveType,
     states: &NullablePrimitiveValueArray,
 ) -> SchemaResult<()> {
-    ensure!(states.value_count() > 0, EmptyFiniteStateStatesSnafu);
-    if let NullablePrimitiveValueArray::Nullable { values, null_index } = states {
-        ensure!(
-            *null_index <= values.len(),
-            InvalidFiniteStateNullIndexSnafu {
-                null_index: *null_index,
-                value_count: values.len(),
-            }
-        );
-    }
     let actual = states.value_type();
     ensure!(
         value_type == actual,

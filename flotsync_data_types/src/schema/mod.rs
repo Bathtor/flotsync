@@ -395,6 +395,7 @@ pub enum ReplicatedDataType {
     ///
     /// Transitions are only possible from values with lower indices to values with higher indices,
     /// and in conflicts the value with the highest index wins.
+    /// Each state value is unique.
     TotalOrderFiniteStateRegister {
         /// Nullable value domain for this finite-state register.
         value_type: NullablePrimitiveType,

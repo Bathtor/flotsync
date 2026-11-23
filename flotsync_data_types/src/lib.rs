@@ -84,6 +84,22 @@ pub enum OperationError {
     SchemaValue {
         source: schema::datamodel::SchemaValueError,
     },
+    /// A local write tried to move a finite-state register to a lower schema index.
+    #[snafu(display(
+        "Field '{field_name}' cannot transition backwards from {current_value} (state index {current_index}) to {target_value} (state index {target_index})."
+    ))]
+    BackwardFiniteStateTransition {
+        /// Name of the field targeted by the write.
+        field_name: String,
+        /// Schema index of the current state.
+        current_index: usize,
+        /// Schema index requested by the caller.
+        target_index: usize,
+        /// Value of the current state.
+        current_value: Box<schema::values::NullablePrimitiveValue>,
+        /// Value requested by the caller.
+        target_value: Box<schema::values::NullablePrimitiveValue>,
+    },
     #[snafu(display("The requested linear string change could not be represented."))]
     LinearStringDiff { source: text::DiffError },
     #[snafu(display("The requested linear list change could not be represented."))]
@@ -246,6 +262,11 @@ pub trait TableOperations<RowId, OperationId> {
     /// Unspecified fields will remain unchanged.
     ///
     /// If any field has more than one value provided, the last one will be used.
+    ///
+    /// A finite-state register write to its current state contributes no operation.
+    /// If no field contributes an operation, returns [`OperationOutcome::NoChanges`].
+    /// A write to a lower state index returns [`OperationError::BackwardFiniteStateTransition`]
+    /// and leaves the row unchanged.
     ///
     /// # Errors
     ///

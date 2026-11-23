@@ -1,5 +1,6 @@
 use flotsync_data_types::{
     DataOperation,
+    NULL,
     OperationError,
     OperationOutcome,
     RowValues,
@@ -11,6 +12,7 @@ use flotsync_data_types::{
         Field,
         PrimitiveType,
         datamodel::{
+            DataModelValueError,
             InMemoryStateData,
             OperationValue,
             RowOperation,
@@ -18,7 +20,7 @@ use flotsync_data_types::{
             SchemaSource,
             SchemaValueError,
         },
-        values::PrimitiveValueArray,
+        values::{NullablePrimitiveValue, PrimitiveValue, PrimitiveValueArray},
     },
     update_values,
 };
@@ -202,6 +204,172 @@ fn table_operations_insert_modify_and_delete_rows() {
         },
     );
     assert_matches!(deleted_update, Err(OperationError::ModifyDeletedRow { .. }));
+}
+
+#[test]
+fn finite_state_register_does_not_move_backwards_on_local_update() {
+    let field = Field::finite_state_register("completed", [false, true])
+        .expect("boolean states should define a valid register");
+    let schema = Arc::new(Schema::from_fields([field, Field::linear_string("title")]));
+    let mut data = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    let field = &schema["completed"];
+    let title = &schema["title"];
+
+    data.insert_row(
+        0,
+        1,
+        initial_values! { field => false, title => "original" },
+    )
+    .expect("initial state should insert");
+    let forward = data
+        .modify_row(1, 1, update_values! { field => true })
+        .expect("forward transition should succeed");
+    assert_matches!(forward, OperationOutcome::Applied(_));
+
+    let before = data.clone();
+    let reverse = data.modify_row(2, 1, update_values! { field => false, title => "rejected" });
+    assert_matches!(
+        reverse,
+        Err(OperationError::BackwardFiniteStateTransition {
+            field_name,
+            current_index: 1,
+            target_index: 0,
+            current_value,
+            target_value,
+        }) if field_name == "completed"
+            && *current_value == NullablePrimitiveValue::Value(PrimitiveValue::Boolean(true))
+            && *target_value == NullablePrimitiveValue::Value(PrimitiveValue::Boolean(false))
+    );
+    assert_eq!(
+        data, before,
+        "the rejected update must leave all fields unchanged"
+    );
+
+    let repeat = data
+        .modify_row(3, 1, update_values! { field => true })
+        .expect("writing the current state should succeed");
+    assert_matches!(repeat, OperationOutcome::NoChanges);
+}
+
+#[test]
+fn finite_state_register_rejects_an_undeclared_local_target() {
+    let field = Field::finite_state_register("status", ["open", "closed"])
+        .expect("string states should define a valid register");
+    let schema = Arc::new(Schema::from_fields([field]));
+    let mut data = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    let status = &schema["status"];
+    data.insert_row(0, 1, initial_values! { status => "open" })
+        .expect("declared initial state should insert");
+
+    let unknown = data.modify_row(1, 1, update_values! { status => "missing" });
+    assert_matches!(
+        unknown,
+        Err(OperationError::SchemaValue {
+            source: SchemaValueError::InvalidOperationFieldValue {
+                field_name,
+                source: DataModelValueError::FiniteStateValueNotInSchema,
+            },
+        }) if field_name == "status"
+    );
+    let row = data.get_row(&1).expect("row should still exist");
+    assert_eq!(
+        status
+            .get_value::<_, str>(&row)
+            .expect("state should be readable")
+            .as_ref(),
+        "open"
+    );
+}
+
+#[test]
+fn finite_state_register_merges_nullable_targets_by_schema_order() {
+    let status = Field::finite_state_register("status", ["zulu".into(), NULL, "alpha".into()])
+        .expect("status should define unique states");
+    let schema = Arc::new(Schema::from_fields([status, Field::linear_string("title")]));
+    let status = &schema["status"];
+    let title = &schema["title"];
+    let mut base = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    base.insert_row(
+        0,
+        1,
+        initial_values! { status => "zulu", title => "original" },
+    )
+    .expect("initial row should insert");
+
+    let mut lower_writer = base.clone();
+    let lower = expect_applied(
+        lower_writer
+            .modify_row(1, 1, update_values! { status => None::<&str> })
+            .expect("NULL follows zulu in schema order"),
+    )
+    .into_owned();
+    let mut higher_writer = base.clone();
+    let higher = expect_applied(
+        higher_writer
+            .modify_row(2, 1, update_values! { status => "alpha" })
+            .expect("alpha should follow zulu in schema order"),
+    )
+    .into_owned();
+    let lower_replica = base
+        .clone()
+        .apply_schema_operation(lower.clone())
+        .expect("NULL should advance the initial state");
+    let lower_row = lower_replica.get_row(&1).expect("replica row should exist");
+    assert_eq!(
+        status
+            .get_nullable_value::<_, str>(&lower_row)
+            .expect("replica status should be readable"),
+        None,
+        "the replica should store NULL after applying the lower operation"
+    );
+    assert_eq!(lower_replica, lower_writer);
+
+    for (first, second) in [(&lower, &higher), (&higher, &lower)] {
+        let replica = base
+            .clone()
+            .apply_schema_operation(first.clone())
+            .expect("first concurrent operation should apply")
+            .apply_schema_operation(second.clone())
+            .expect("second concurrent operation should apply");
+        assert_eq!(replica, higher_writer);
+
+        let repeated_lower = replica
+            .apply_schema_operation(lower.clone())
+            .expect("repeating a lower operation should succeed");
+        assert_eq!(repeated_lower, higher_writer);
+        let repeated_higher = repeated_lower
+            .apply_schema_operation(higher.clone())
+            .expect("repeating the winning operation should succeed");
+        assert_eq!(repeated_higher, higher_writer);
+    }
+
+    let mixed = expect_applied(
+        base.modify_row(
+            3,
+            1,
+            update_values! { status => None::<&str>, title => "also changed" },
+        )
+        .expect("mixed operation should be valid against the base"),
+    )
+    .into_owned();
+    let merged = higher_writer
+        .apply_schema_operation(mixed)
+        .expect("a lower target should not prevent its sibling field from applying");
+    let row = merged.get_row(&1).expect("merged row should exist");
+    assert_eq!(
+        status
+            .get_value::<_, str>(&row)
+            .expect("status should be readable")
+            .as_ref(),
+        "alpha"
+    );
+    assert_eq!(
+        title
+            .get_value::<_, str>(&row)
+            .expect("title should be readable")
+            .as_ref(),
+        "also changed"
+    );
 }
 
 #[test]

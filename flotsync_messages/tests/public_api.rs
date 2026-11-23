@@ -3,6 +3,7 @@ use flotsync_data_types::{
     IdWithIndex,
     NULL,
     OperationOutcome,
+    OrderedValueError,
     TableOperations,
     any_data::{LinearLatestValueWins, list::LinearList},
     initial_values,
@@ -202,6 +203,42 @@ fn public_schema_transport_rejects_the_first_duplicate_field() {
     assert!(matches!(
         error,
         SchemaCodecError::DuplicateFieldName { field_name } if field_name == "title"
+    ));
+}
+
+#[test]
+fn public_schema_transport_rejects_repeated_finite_state_values() {
+    let field = Field::finite_state_register("status", ["draft".into(), NULL, "review".into()])
+        .expect("fixture must define unique states");
+    let schema = Schema::from_fields([field]);
+    let mut encoded = encode_schema_definition(&schema).expect("schema should encode");
+    let data_type = encoded.fields[0]
+        .data_type
+        .as_option_mut()
+        .expect("encoded field should carry its type");
+    let Some(proto::replicated_data_type::Detail::FiniteStateStates(states)) =
+        &mut data_type.detail
+    else {
+        panic!("encoded field should carry finite states");
+    };
+    let values = states
+        .values
+        .as_option_mut()
+        .expect("encoded states should carry values");
+    let Some(proto::primitive_array_value::Value::String(strings)) = &mut values.value else {
+        panic!("encoded states should carry string values");
+    };
+    strings.values[1] = "draft".to_owned();
+
+    let error = decode_schema_definition(encoded).expect_err("duplicate wire states must fail");
+    assert!(matches!(
+        error,
+        SchemaCodecError::InvalidFiniteStateStates {
+            source: OrderedValueError::DuplicateState {
+                first_index: 0,
+                duplicate_index: 2,
+            },
+        }
     ));
 }
 

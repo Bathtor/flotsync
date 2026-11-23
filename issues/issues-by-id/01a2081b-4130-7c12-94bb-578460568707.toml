@@ -1,0 +1,31 @@
+id = "01a2081b-4130-7c12-94bb-578460568707"
+ref = "flotsync-i0c"
+title = "Enforce TotalOrderRegister direction during merge"
+body = """
+Discovered as R-003 while reviewing flotsync-305. TotalOrderRegister applies each incoming TotalOrderRegisterSet by assigning its value, so the state depends on delivery order. The schema contract says Direction::Ascending keeps the highest value and Direction::Descending keeps the lowest.
+
+Reproduction
+
+Start two replicas with the same ascending register at 1. Generate concurrent operations that set 2 and 9 from that common base. Applying 2 then 9 stores 9, while applying 9 then 2 stores 2. Both replicas should store 9. The existing table_operations_insert_modify_and_delete_rows integration test also expects a local ascending register to drop from 7 to 2.
+
+Relevant code
+
+- flotsync_data_types/src/schema/mod.rs documents the direction contract.
+- flotsync_data_types/src/schema/datamodel/in_memory/operations.rs generates sets for every differing local target and unconditionally assigns incoming targets.
+- flotsync_data_types/tests/public_api_tests.rs contains the existing ascending register assertion.
+
+Acceptance
+
+- Apply the schema-defined maximum or minimum consistently for incoming and rebased operations.
+- Define and document the local API outcome for losing and equal targets.
+- Test both delivery orders for competing valid operations in each direction, and verify that a losing target preserves the winning value while sibling changes still apply.
+- Update the existing public API test to match the documented direction and local-write contract."""
+status = "open"
+type = "bug"
+priority = 0
+created_at = "2026-11-23T11:12:13.616477Z"
+updated_at = "2026-11-23T11:12:21.46161Z"
+
+[[links]]
+target = "01a124b2-2e0f-7ea1-bef5-5e44847f79c1"
+label = "discovered from"

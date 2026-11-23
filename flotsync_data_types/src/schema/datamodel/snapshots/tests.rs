@@ -1506,13 +1506,12 @@ static TEST_SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
             name: "status".to_owned(),
             data_type: ReplicatedDataType::TotalOrderFiniteStateRegister {
                 value_type: NullablePrimitiveType::Nullable(PrimitiveType::String),
-                states: NullablePrimitiveValueArray::Nullable {
-                    values: PrimitiveValueArray::String(vec![
-                        "draft".to_owned(),
-                        "published".to_owned(),
-                    ]),
-                    null_index: 1,
-                },
+                states: NullablePrimitiveValueArray::ordered([
+                    "draft".into(),
+                    crate::NULL,
+                    "published".into(),
+                ])
+                .expect("fixture must define unique states"),
             },
             default_value: None,
             metadata: HashMap::new(),
@@ -1569,10 +1568,12 @@ fn snapshot_state_value_roundtrips_via_bytes_codec() {
     };
     let finite_type = ReplicatedDataType::TotalOrderFiniteStateRegister {
         value_type: NullablePrimitiveType::Nullable(PrimitiveType::String),
-        states: NullablePrimitiveValueArray::Nullable {
-            values: PrimitiveValueArray::String(vec!["draft".to_owned(), "published".to_owned()]),
-            null_index: 1,
-        },
+        states: NullablePrimitiveValueArray::ordered([
+            "draft".into(),
+            crate::NULL,
+            "published".into(),
+        ])
+        .expect("fixture must define unique states"),
     };
 
     let cases = vec![
