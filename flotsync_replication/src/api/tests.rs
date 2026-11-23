@@ -4,7 +4,10 @@ use super::{
     changes::{APPLICATION_READ_TOKEN_PROTOBUF_FORMAT_V1, GROUP_READ_TOKEN_PROTOBUF_FORMAT_V1},
     *,
 };
-use crate::test_support::docs_group_schema;
+use crate::{
+    MAX_VERSION_VALUE,
+    test_support::{docs_group_schema, group_read_token},
+};
 use base64::engine::general_purpose::STANDARD;
 use flotsync_core::versions::{OverrideVersion, PureVersionVector};
 use flotsync_data_types::Field;
@@ -424,6 +427,16 @@ fn member_public_keys_alternate_debug_prints_base64url() {
     encryption_public_key: "BAUG",
 }"#,
     );
+}
+
+#[test]
+fn group_read_token_fixture_preserves_the_exact_applied_version() {
+    let group_id = read_token_group_id(1);
+
+    for version in [0, 128, MAX_VERSION_VALUE] {
+        let token = group_read_token(group_id, version);
+        assert_eq!(token.version().version_at(0), version);
+    }
 }
 
 #[test]
