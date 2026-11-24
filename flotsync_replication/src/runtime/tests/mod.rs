@@ -6,7 +6,6 @@ use super::{
         CreateGroupError,
         GroupInstallError,
         InboundDeliveryError,
-        PublishChangesError,
         RuntimeStartupError,
     },
     group_state::{RuntimeGroupStateSnapshot, SharedGroupState},
@@ -108,7 +107,14 @@ use crate::{
         PolicyDecision,
         ProviderExternalSnafu,
         PublishChangesRequest,
+        PublishError,
+        PublishFailure,
+        PublishFieldRejection,
+        PublishGroupFailure,
+        PublishGroupRejection,
         PublishReceipt,
+        PublishRejection,
+        PublishUncertainty,
         RejectionReason,
         ReplicationApi,
         ReplicationConfig,
@@ -375,6 +381,15 @@ enum ExactUpdateLoadFault {
     Missing,
 }
 
+/// Select which successful underlying commit the test store should report as failed.
+#[derive(Clone, Copy)]
+enum CommitReplyFault {
+    /// Fail immediately after the next successful commit.
+    NextCommit,
+    /// Fail after a successful commit that writes pending group work.
+    PendingGroupCommit,
+}
+
 /// Shared failure controls consulted by the store and its delegated transactions.
 #[derive(Default)]
 struct FailingStoreControlState {
@@ -382,7 +397,8 @@ struct FailingStoreControlState {
     /// Selected exact update lookup and its one-shot injected outcome.
     exact_update_load_fault: Option<(UpdateId, ExactUpdateLoadFault)>,
     fail_next_activate_replication_group: bool,
-    fail_after_next_pending_group_commit: bool,
+    /// A one-shot error to report after a matching underlying commit succeeds.
+    commit_reply_fault: Option<CommitReplyFault>,
     read_transaction_failure: ReadTransactionFailure,
     fail_next_read_release: bool,
     read_release_count: usize,
@@ -446,7 +462,13 @@ impl<S> FailingStore<S> {
     }
 
     fn fail_after_next_pending_group_commit(&self) {
-        Self::lock_control(&self.control).fail_after_next_pending_group_commit = true;
+        Self::lock_control(&self.control).commit_reply_fault =
+            Some(CommitReplyFault::PendingGroupCommit);
+    }
+
+    /// Report a commit error even though the underlying write completed.
+    fn fail_after_next_commit(&self) {
+        Self::lock_control(&self.control).commit_reply_fault = Some(CommitReplyFault::NextCommit);
     }
 
     fn fail_next_activate_replication_group(&self) {
@@ -1384,12 +1406,19 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
                 {
                     control.read_transaction_failure = ReadTransactionFailure::NextReadTransaction;
                 }
-                wrote_pending_group_work
-                    && std::mem::take(&mut control.fail_after_next_pending_group_commit)
+                let should_fail = match control.commit_reply_fault {
+                    Some(CommitReplyFault::NextCommit) => true,
+                    Some(CommitReplyFault::PendingGroupCommit) => wrote_pending_group_work,
+                    None => false,
+                };
+                if should_fail {
+                    control.commit_reply_fault = None;
+                }
+                should_fail
             };
             if should_fail {
                 let source = std::io::Error::other(
-                    "failing store intentionally failed after committing pending group work",
+                    "failing store intentionally reported an error after committing",
                 );
                 return Err::<(), _>(source)
                     .boxed()
@@ -1451,6 +1480,8 @@ struct ListenerStubState {
     data_change_read_tokens: Vec<GroupReadToken>,
     /// An optional release which holds the next data-change callback open.
     next_data_change_release: Option<KFuture<()>>,
+    /// Reject the next data-change callback after observing its rows.
+    reject_next_data_change: bool,
     pending_group_events: Vec<CapturedPendingGroupEvent>,
     migration_proposal_event_sizes: Vec<usize>,
     reject_pending_group_events: bool,
@@ -1473,6 +1504,7 @@ impl Default for ListenerStub {
                 data_change_lineages: Vec::new(),
                 data_change_read_tokens: Vec::new(),
                 next_data_change_release: None,
+                reject_next_data_change: false,
                 pending_group_events: Vec::new(),
                 migration_proposal_event_sizes: Vec::new(),
                 reject_pending_group_events: false,
@@ -1485,6 +1517,14 @@ impl Default for ListenerStub {
 }
 
 impl ListenerStub {
+    /// Record the next data-change handoff and report that it failed.
+    fn reject_next_data_change(&self) {
+        self.state
+            .lock()
+            .expect("listener state mutex must not be poisoned")
+            .reject_next_data_change = true;
+    }
+
     /// Hold the next data-change callback until the returned promise is fulfilled.
     fn pause_next_data_change(&self) -> KPromise<()> {
         let (release, resume) = promise();
@@ -1629,7 +1669,7 @@ impl ReplicationEventListener for ListenerStub {
                     .await
                     .boxed()
                     .context(ListenerExternalSnafu)?;
-                    let release = {
+                    let (release, should_reject) = {
                         let mut state = self
                             .state
                             .lock()
@@ -1637,7 +1677,10 @@ impl ReplicationEventListener for ListenerStub {
                         state.data_change_batch_sizes.push(batch_sizes);
                         state.data_change_read_tokens.push(read_token);
                         state.data_change_lineages.push(lineage);
-                        state.next_data_change_release.take()
+                        (
+                            state.next_data_change_release.take(),
+                            std::mem::take(&mut state.reject_next_data_change),
+                        )
                     };
                     self.buffered_event_tx
                         .send(CapturedDataChange {
@@ -1648,6 +1691,11 @@ impl ReplicationEventListener for ListenerStub {
                         release
                             .await
                             .expect("test should release the listener callback");
+                    }
+                    if should_reject {
+                        return Err(ListenerError::Rejected {
+                            message: "data change rejected by test listener".to_owned(),
+                        });
                     }
                 }
                 ReplicationEvent::GroupInvitation {

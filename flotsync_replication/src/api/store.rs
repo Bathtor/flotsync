@@ -917,6 +917,11 @@ pub trait ReplicationStoreTransaction: ReplicationStoreReadTransaction {
     ) -> BoxFuture<'_, Result<bool, StoreError>>;
 
     /// Commit all writes performed in this transaction.
+    ///
+    /// Success means the whole transaction committed. On error, the caller
+    /// must allow for the possibility that the whole transaction committed
+    /// before the backend reported the failure. The store classification
+    /// describes the failure and cannot establish the transaction outcome.
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>>;
 
     /// Explicitly roll back all writes performed in this transaction.

@@ -1,0 +1,10 @@
+id = "01a20920-3f70-7e33-9cb5-c589f8625295"
+ref = "flotsync-hb4"
+title = "Expose group creation outcomes after local persistence"
+body = "A1. Document and expose the last established creation phase and the allocated group ID when known. The runtime stores and installs the group, awaits its introduction callback, then submits invitations. Test listener rejection after persistence, including the unsent invitations and the risk of allocating another group on retry. Cover invalid input, security setup refusal, uncertain commit or reply, and the successful local guarantee."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.064793Z"
+updated_at = "2026-11-23T15:57:18.134841Z"

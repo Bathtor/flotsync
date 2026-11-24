@@ -1,8 +1,20 @@
 //! Local change publication, snapshots, and rebase scenarios.
 
 use super::*;
+use crate::api::StoreErrorClassificationSource;
 use flotsync_data_types::{Direction, OperationError, PrimitiveType};
+use kompact::prelude::Fulfillable;
 use std::{assert_matches, error::Error};
+
+/// Create a one-member group using the title schema shared by the publication tests.
+fn create_title_group(runtime: &dyn ReplicationApi, member: MemberIdentity) -> GroupId {
+    wait_for_test_reply(runtime.create_group(CreateGroupRequest {
+        members: vec![member],
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    }))
+    .expect("title group creation should succeed")
+}
 
 #[test]
 fn publish_changes_persists_applied_update_and_snapshot_state() {
@@ -85,19 +97,13 @@ fn publish_changes_rejects_a_read_token_for_another_group() {
     }))
     .expect_err("a group token must not authorise publication to another group");
 
-    match error {
-        ApiError::ApiExternal { source } => match source.downcast_ref::<PublishChangesError>() {
-            Some(PublishChangesError::ReadTokenGroupMismatch {
-                group_id,
-                read_token_group_id,
-            }) => {
-                assert_eq!(*group_id, second_group);
-                assert_eq!(*read_token_group_id, first_group);
-            }
-            other => panic!("unexpected publish error source: {other:?}"),
-        },
-        error => panic!("unexpected API error: {error:?}"),
-    }
+    assert_matches!(
+        error,
+        PublishError::Rejected {
+            reason: PublishRejection::Group { group_id, reason: PublishGroupRejection::ReadTokenGroupMismatch { read_token_group_id } },
+            ..
+        } if group_id == second_group && read_token_group_id == first_group
+    );
 }
 
 #[test]
@@ -203,12 +209,7 @@ fn publish_changes_emits_local_data_changed_event_before_reply() {
         alice_member.clone(),
         &TITLE_APPLICATION_SCHEMAS,
     );
-    let group_id = wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
-        members: vec![alice_member],
-        group_schema: docs_group_schema(),
-        ..Default::default()
-    }))
-    .expect("create_group should succeed");
+    let group_id = create_title_group(fixture.runtime.as_ref(), alice_member);
     assert_eq!(
         fixture.listener.captured_data_changes(),
         vec![CapturedDataChange { rows: Vec::new() }]
@@ -216,16 +217,22 @@ fn publish_changes_emits_local_data_changed_event_before_reply() {
     let row_id = test_row_id(group_id, dataset_id, 39);
 
     let read_token = group_read_token(fixture.runtime.as_ref(), group_id);
-    publish_changes(
-        fixture.runtime.as_ref(),
+    let release = fixture.listener.pause_next_data_change();
+    let mut reply = fixture.runtime.publish_changes(PublishChangesRequest {
         read_token,
-        vec![RowMutation::Upsert {
+        changes: vec![RowMutation::Upsert {
             row_id: row_id.clone(),
             row: crate::row_values! {
                 "title" => "local event",
             },
         }],
-    );
+    });
+    fixture.listener.wait_for_data_change_count(2);
+    assert!((&mut reply).now_or_never().is_none());
+    release
+        .fulfil(())
+        .expect("listener should still be waiting");
+    wait_for_test_reply(reply).expect("publication should succeed after listener acceptance");
 
     assert_eq!(
         fixture.listener.captured_data_changes(),
@@ -242,6 +249,225 @@ fn publish_changes_emits_local_data_changed_event_before_reply() {
 }
 
 #[test]
+fn publish_changes_distinguishes_write_failure_from_commit_error() {
+    let member = alice_member();
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), member.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let runtime = fixture.runtime.as_ref();
+    let group_id = create_title_group(runtime, member);
+    let read_token = group_read_token(runtime, group_id);
+    let row_id = test_row_id(group_id, docs_dataset_id(), 39_101);
+    let request = || PublishChangesRequest {
+        read_token: read_token.clone(),
+        changes: vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "title" => "maybe committed" },
+        }],
+    };
+    let initial_events = fixture.listener.captured_data_changes();
+
+    fixture
+        .store
+        .fail_next_apply_dataset_row_patch(row_id.dataset_id.clone());
+    let error = wait_for_test_reply(runtime.publish_changes(request()))
+        .expect_err("row patch should fail before commit");
+    assert_matches!(
+        &error,
+        PublishError::FailedBeforeCommit {
+            reason: PublishFailure::Store { .. },
+            ..
+        }
+    );
+    assert_eq!(
+        error.store_error_classification(),
+        Some(StoreErrorClassification::UNKNOWN)
+    );
+    assert_eq!(group_read_token(runtime, group_id), read_token);
+
+    fixture.store.fail_after_next_commit();
+    let error = wait_for_test_reply(runtime.publish_changes(request()))
+        .expect_err("the store should report a commit error");
+    assert_matches!(
+        &error,
+        PublishError::OutcomeUnknown {
+            source: PublishUncertainty::Commit { .. }
+        }
+    );
+    assert_eq!(
+        error.store_error_classification(),
+        Some(StoreErrorClassification::UNKNOWN)
+    );
+    assert_eq!(
+        snapshot_string_field(
+            fixture.store.as_ref(),
+            group_id,
+            &row_id.dataset_id,
+            &row_id,
+            "title"
+        ),
+        "maybe committed"
+    );
+    assert_eq!(fixture.listener.captured_data_changes(), initial_events);
+}
+
+#[test]
+fn publish_changes_reports_listener_failure_after_local_commit() {
+    let member = alice_member();
+    let fixture = load_runtime_fixture(app_alice_id(), member.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let group_id = create_title_group(fixture.runtime.as_ref(), member);
+    fixture.listener.reject_next_data_change();
+    let row_id = test_row_id(group_id, docs_dataset_id(), 39_102);
+    let error = wait_for_test_reply(fixture.runtime.publish_changes(PublishChangesRequest {
+        read_token: group_read_token(fixture.runtime.as_ref(), group_id),
+        changes: vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "title" => "committed before listener" },
+        }],
+    }))
+    .expect_err("listener failure should withhold the receipt");
+    let PublishError::CommittedListenerFailed {
+        update_id,
+        read_token,
+        source,
+    } = error
+    else {
+        panic!("expected committed publication, got {error:?}");
+    };
+    assert_matches!(source, ListenerError::Rejected { .. });
+    assert_eq!(read_token.group_id(), group_id);
+    assert!(
+        load_persisted_update(fixture.store.as_ref(), group_id, update_id)
+            .expect("update should persist before the listener failure")
+            .applied_locally
+    );
+    assert_eq!(fixture.listener.captured_data_changes().len(), 2);
+}
+
+#[test]
+fn publish_reports_incomplete_replay_when_the_final_update_is_missing() {
+    let member = alice_member();
+    let fixture = load_runtime_fixture(app_alice_id(), member.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let runtime = fixture.runtime.as_ref();
+    let group_id = create_title_group(runtime, member);
+    let row_id = test_row_id(group_id, docs_dataset_id(), 39_105);
+    let change = |title: &str| RowMutation::Upsert {
+        row_id: row_id.clone(),
+        row: crate::row_values! { "title" => title },
+    };
+    let first = publish_changes(
+        runtime,
+        group_read_token(runtime, group_id),
+        vec![change("first")],
+    );
+
+    // Simulate a store whose applied frontier includes version 2 but whose
+    // retained history stops at version 1 up to that frontier.
+    let missing_update = UpdateId {
+        node_index: 0,
+        version: 2,
+    };
+    let missing_frontier = first
+        .read_token
+        .version()
+        .with_update_applied(missing_update);
+    let mut transaction = wait_for_test_reply(fixture.store.begin_transaction())
+        .expect("test transaction should open");
+    wait_for_test_reply(
+        transaction.update_replication_group_version_vector(&group_id, missing_frontier),
+    )
+    .expect("applied frontier should advance");
+    wait_for_test_reply(transaction.commit()).expect("test transaction should commit");
+    let incomplete_token = group_read_token(runtime, group_id);
+    let latest = publish_changes(runtime, incomplete_token.clone(), vec![change("latest")]);
+    assert_eq!(latest.update_id.version, 3);
+
+    let error = wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
+        read_token: incomplete_token,
+        changes: vec![change("first")],
+    }))
+    .expect_err("publication should fail when replay cannot reach the read token");
+    assert_matches!(
+        error,
+        PublishError::FailedBeforeCommit {
+            reason: PublishFailure::Group { group_id: failed_group, reason: PublishGroupFailure::Replay },
+            ..
+        } if failed_group == group_id
+    );
+    assert_eq!(group_read_token(runtime, group_id), latest.read_token);
+}
+
+#[test]
+fn publish_changes_reports_unavailable_handle_before_submission() {
+    let member = alice_member();
+    let fixture = load_runtime_fixture(app_alice_id(), member.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let group_id = create_title_group(fixture.runtime.as_ref(), member);
+    let row_id = test_row_id(group_id, docs_dataset_id(), 39_103);
+    let request = PublishChangesRequest {
+        read_token: group_read_token(fixture.runtime.as_ref(), group_id),
+        changes: vec![RowMutation::Upsert {
+            row_id,
+            row: crate::row_values! { "title" => "after shutdown" },
+        }],
+    };
+    wait_for_test_reply(fixture.runtime.shutdown()).expect("runtime should shut down");
+    let error = wait_for_test_reply(fixture.runtime.publish_changes(request))
+        .expect_err("a shut-down runtime cannot dispatch");
+    assert_matches!(
+        error,
+        PublishError::NotSubmitted {
+            source: ApiError::RuntimeUnavailable
+        }
+    );
+}
+
+#[test]
+fn publish_changes_distinguishes_no_operations_from_no_visible_rows() {
+    let member = alice_member();
+    let fixture = load_runtime_fixture(app_alice_id(), member.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let runtime = fixture.runtime.as_ref();
+    let group_id = create_title_group(runtime, member);
+    let row_id = test_row_id(group_id, docs_dataset_id(), 39_104);
+    let initial_token = group_read_token(runtime, group_id);
+    let error = wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
+        read_token: initial_token.clone(),
+        changes: Vec::new(),
+    }))
+    .expect_err("an empty request should be rejected before checking the write base");
+    assert_matches!(
+        error,
+        PublishError::Rejected {
+            reason: PublishRejection::EmptyChanges
+        }
+    );
+
+    let upsert = RowMutation::Upsert {
+        row_id: row_id.clone(),
+        row: crate::row_values! { "title" => "unchanged" },
+    };
+    let inserted = publish_changes(runtime, initial_token, vec![upsert.clone()]);
+    let error = wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
+        read_token: inserted.read_token.clone(),
+        changes: vec![upsert],
+    }))
+    .expect_err("an identical upsert should produce no operations");
+    assert_matches!(error, PublishError::Rejected {
+        reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::NoEffectiveChanges }, ..
+    } if rejected_group == group_id);
+    assert_eq!(group_read_token(runtime, group_id), inserted.read_token);
+
+    let delete = RowMutation::Delete { row_id };
+    let deleted = publish_changes(runtime, inserted.read_token.clone(), vec![delete.clone()]);
+    let previous_events = fixture.listener.captured_data_changes();
+    let rebased = publish_changes(runtime, inserted.read_token, vec![delete]);
+    assert!(rebased.update_id.version > deleted.update_id.version);
+    assert_eq!(fixture.listener.captured_data_changes(), previous_events);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The replacement and subsequent publications share one runtime and application view."
+)]
 fn change_group_membership_emits_inline_snapshot_upserts_for_new_group() {
     let alice_member = alice_member();
     let bob_member = bob_member();
@@ -260,7 +486,7 @@ fn change_group_membership_emits_inline_snapshot_upserts_for_new_group() {
     .expect("create_group should succeed");
     let old_row_id = test_row_id(old_group_id, dataset_id.clone(), 40);
     let read_token = group_read_token(runtime.as_ref(), old_group_id);
-    publish_changes(
+    let published = publish_changes(
         runtime.as_ref(),
         read_token,
         vec![RowMutation::Upsert {
@@ -295,7 +521,7 @@ fn change_group_membership_emits_inline_snapshot_upserts_for_new_group() {
         migration_change,
         &CapturedDataChange {
             rows: vec![CapturedRowChange::Upsert {
-                row_id: new_row_id,
+                row_id: new_row_id.clone(),
                 title: "membership snapshot".to_owned(),
             }],
         }
@@ -321,6 +547,25 @@ fn change_group_membership_emits_inline_snapshot_upserts_for_new_group() {
         .expect("migration listener event should carry a read token");
     assert_eq!(migration_read_token.group_id(), migration_id.new_group_id);
     assert_eq!(migration_read_token.version(), &new_group.version_vector);
+    let error = wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
+        read_token: published.read_token,
+        changes: vec![RowMutation::Delete { row_id: old_row_id }],
+    }))
+    .expect_err("the replaced group must reject publication");
+    assert_matches!(
+        error,
+        PublishError::Rejected { reason: PublishRejection::Group { group_id, reason: PublishGroupRejection::GroupNotWritable }, .. }
+        if group_id == old_group_id
+    );
+    assert_eq!(
+        load_persisted_group(store.as_ref(), old_group_id).version_vector,
+        old_group.version_vector
+    );
+    publish_changes(
+        runtime.as_ref(),
+        migration_read_token,
+        vec![RowMutation::Delete { row_id: new_row_id }],
+    );
     assert!(
         wait_for_test_reply(runtime.request_summary(SummaryRequest {
             group_id: old_group_id,
@@ -453,16 +698,20 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
         target: alice_member.clone(),
     }))
     .expect("read-only group should permit application summaries");
-    assert!(
-        wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
-            read_token: GroupReadToken::from_group_version(group_id, versions),
-            changes: vec![RowMutation::Upsert {
-                row_id: test_row_id(group_id, dataset_id, 50_603),
-                row: crate::row_values! { "title" => "rejected" },
-            }],
-        }))
-        .is_err()
+    let error = wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
+        read_token: read_token.clone(),
+        changes: vec![RowMutation::Upsert {
+            row_id: test_row_id(group_id, dataset_id, 50_603),
+            row: crate::row_values! { "title" => "rejected" },
+        }],
+    }))
+    .expect_err("read-only group should reject publication");
+    assert_matches!(
+        error,
+        PublishError::Rejected { reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::GroupNotWritable }, .. }
+        if rejected_group == group_id
     );
+    assert_eq!(runtime.group_read_token_for_test(group_id), read_token);
     assert!(
         wait_for_test_reply(
             runtime.change_group_membership(ChangeGroupMembershipRequest {
@@ -639,6 +888,10 @@ fn publish_changes_rebases_stale_field_patch_without_overwriting_newer_fields() 
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The stale write and whole-batch rejection assertions share the same write history."
+)]
 fn publish_finite_state_register_validates_against_the_read_token_base() {
     static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
         Schema::from_fields([
@@ -679,14 +932,45 @@ fn publish_finite_state_register_validates_against_the_read_token_base() {
     );
 
     let before_rejection = fixture.listener.captured_data_changes();
+    let first_row = test_row_id(group_id, row_id.dataset_id.clone(), 40_103);
+    for target_row in [&first_row, &row_id] {
+        let error = wait_for_test_reply(fixture.runtime.publish_changes(PublishChangesRequest {
+            read_token: done.read_token.clone(),
+            changes: vec![RowMutation::Upsert {
+                row_id: target_row.clone(),
+                row: crate::row_values! { "title" => "invalid", "status" => "archived" },
+            }],
+        }))
+        .expect_err("an undeclared state should be rejected on insert and update");
+        assert_matches!(
+            error,
+            PublishError::Rejected {
+                reason: PublishRejection::Field { row_id: invalid_row, field_name, reason: PublishFieldRejection::InvalidFieldValue { .. } },
+                ..
+            } if &invalid_row == target_row && field_name == "status"
+        );
+    }
     let error = wait_for_test_reply(fixture.runtime.publish_changes(PublishChangesRequest {
         read_token: done.read_token.clone(),
-        changes: vec![RowMutation::Upsert {
-            row_id: row_id.clone(),
-            row: crate::row_values! { "title" => "rejected", "status" => "review" },
-        }],
+        changes: vec![
+            RowMutation::Upsert {
+                row_id: first_row.clone(),
+                row: crate::row_values! { "title" => "first valid mutation", "status" => "open" },
+            },
+            RowMutation::Upsert {
+                row_id: row_id.clone(),
+                row: crate::row_values! { "title" => "rejected", "status" => "review" },
+            },
+        ],
     }))
     .expect_err("done to review should be rejected");
+    assert_matches!(
+        &error,
+        PublishError::Rejected {
+            reason: PublishRejection::Field { row_id: failed_row, reason: PublishFieldRejection::BackwardFiniteStateTransition { .. }, .. },
+            ..
+        } if failed_row == &row_id
+    );
     let cause = std::iter::successors(error.source(), |&source| source.source())
         .find_map(|source| source.downcast_ref::<OperationError>());
     assert_matches!(
@@ -710,6 +994,13 @@ fn publish_finite_state_register_validates_against_the_read_token_base() {
         done.read_token
     );
     assert_eq!(fixture.listener.captured_data_changes(), before_rejection);
+    let rows = load_persisted_row_slice(
+        fixture.store.as_ref(),
+        group_id,
+        &first_row.dataset_id,
+        [first_row.row_key],
+    );
+    assert!(loaded_state_row(&rows, &first_row.row_key).is_none());
     let stored_field = |field_name| {
         snapshot_string_field(
             fixture.store.as_ref(),
@@ -775,6 +1066,13 @@ fn publish_changes_error_display_includes_local_operation_source() {
         }],
     }))
     .expect_err("counter decrease should fail publish");
+    assert_matches!(
+        &error,
+        PublishError::Rejected {
+            reason: PublishRejection::Field { field_name, reason: PublishFieldRejection::DecreasingMonotonicCounter { .. }, .. },
+            ..
+        } if field_name == "edit_count"
+    );
     let message = error.to_string();
 
     assert!(
@@ -825,15 +1123,12 @@ fn publish_changes_rejects_reserved_local_update_version() {
     }))
     .expect_err("reserved local update version should fail publish");
 
-    match error {
-        ApiError::ApiExternal { source } => match source.downcast_ref::<PublishChangesError>() {
-            Some(PublishChangesError::ExhaustedUpdateIds {
-                group_id: exhausted_group_id,
-            }) => assert_eq!(*exhausted_group_id, group_id),
-            other => panic!("unexpected publish error source: {other:?}"),
-        },
-        error => panic!("unexpected API error: {error:?}"),
-    }
+    assert_matches!(
+        error,
+        PublishError::FailedBeforeCommit { reason: PublishFailure::Group {
+            group_id: exhausted_group, reason: PublishGroupFailure::ExhaustedUpdateIds
+        }, .. } if exhausted_group == group_id
+    );
     assert_eq!(
         load_persisted_group(store.as_ref(), group_id).version_vector,
         VersionVector::initial(member_count).with_update_applied(UpdateId {

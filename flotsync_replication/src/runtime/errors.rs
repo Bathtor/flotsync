@@ -2,6 +2,12 @@ use crate::{
     api::{
         DatasetId,
         ListenerError,
+        PublishError,
+        PublishFailure,
+        PublishFieldRejection,
+        PublishGroupFailure,
+        PublishGroupRejection,
+        PublishRejection,
         ReplicationGroupLifecycle,
         ReplicationUpdateRecord,
         RowId,
@@ -22,11 +28,11 @@ use flotsync_core::{
 use flotsync_data_types::{
     InMemoryValueDataError,
     OperationError,
-    schema::{FieldValueBuildError, datamodel::InitialValueRowsEmbeddingError},
+    schema::datamodel::{DataModelValueError, InitialValueRowsEmbeddingError, SchemaValueError},
 };
 use flotsync_messages::codecs::datamodel::OperationCodecError;
 use kompact::prelude::PromiseErr;
-use snafu::{Location, prelude::*};
+use snafu::{IntoError, Location, NoneError, prelude::*};
 use std::fmt;
 use uuid::Uuid;
 
@@ -507,116 +513,146 @@ impl StoreErrorClassificationSource for GroupActivationError {
     }
 }
 
-#[derive(Debug, Snafu)]
-#[snafu(visibility(pub(crate)), module(publish))]
-pub(crate) enum PublishChangesError {
-    #[snafu(display("publish_changes requires at least one row mutation."))]
-    EmptyChanges,
-    #[snafu(display(
-        "publish_changes only supports one group per call in the first replication slice; saw both {first_group_id} and {other_group_id}.",
-    ))]
-    MixedGroups {
-        first_group_id: GroupId,
-        other_group_id: GroupId,
-    },
-    #[snafu(display("Group {group_id} is not hosted by this runtime."))]
-    UnknownGroup { group_id: GroupId },
-    #[snafu(display("Group {group_id} no longer accepts local updates."))]
-    GroupNotWritable { group_id: GroupId },
-    #[snafu(display(
-        "Read token targets group {read_token_group_id}, but the published rows target group {group_id}."
-    ))]
-    ReadTokenGroupMismatch {
-        group_id: GroupId,
-        read_token_group_id: GroupId,
-    },
-    #[snafu(display(
-        "Read token for group {group_id} has {read_token_member_count} members, but the persisted group has {persisted_member_count} members.",
-    ))]
-    ReadTokenMemberCountMismatch {
-        group_id: GroupId,
-        read_token_member_count: usize,
-        persisted_member_count: usize,
-    },
-    #[snafu(display("Read token for group {group_id} is ahead of the runtime's stored state."))]
-    ReadTokenAheadOfLocalState { group_id: GroupId },
-    #[snafu(display("Persisted group {group_id} was invalid at {location}: {source}"))]
-    InvalidPersistedGroup {
-        group_id: GroupId,
-        #[snafu(source(from(GroupInstallError, Box::new)))]
-        source: Box<GroupInstallError>,
-        #[snafu(implicit)]
-        location: Location,
-    },
-    #[snafu(display("Replication-store access failed at {location}: {source}"))]
-    StoreAccess {
-        source: StoreError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-    #[snafu(display("Failed to reconstruct row state at read token: {source}"))]
-    Replay { source: ReplayError },
-    #[snafu(display("No schema was available for dataset '{dataset_id}' in group {group_id}."))]
-    MissingDatasetSchema {
-        group_id: GroupId,
-        dataset_id: DatasetId,
-    },
-    #[snafu(display(
-        "Row {row_id} referenced unknown schema field '{field_name}' in dataset '{dataset_id}'.",
-    ))]
-    UnknownSchemaField {
-        row_id: RowId,
-        dataset_id: DatasetId,
+/// Select the public error for a failed publication check or missing request context.
+pub(super) struct PublishContext(PublishError);
+
+impl PublishContext {
+    /// Reject a publication request for the given reason.
+    pub(super) fn rejected(reason: PublishRejection) -> Self {
+        Self(PublishError::Rejected { reason })
+    }
+
+    /// Attach the addressed group to a request rejection.
+    pub(super) fn group_rejection(group_id: GroupId, reason: PublishGroupRejection) -> Self {
+        Self::rejected(PublishRejection::Group { group_id, reason })
+    }
+
+    /// Attach the row and field identities to a field rejection.
+    pub(super) fn field_rejection(
+        row_id: &RowId,
         field_name: String,
-    },
-    #[snafu(display(
-        "Row {row_id} carried a value incompatible with dataset '{dataset_id}': {source}",
-    ))]
-    InvalidFieldValue {
-        row_id: RowId,
-        dataset_id: DatasetId,
-        source: Box<FieldValueBuildError>,
-    },
-    #[snafu(display("Applying local mutation for row {row_id} failed: {source}"))]
-    ApplyLocalMutation {
-        row_id: RowId,
-        source: OperationError,
-    },
-    #[snafu(display("Encoding dataset '{dataset_id}' update for transport failed: {source}"))]
-    EncodeOperation {
-        dataset_id: DatasetId,
-        source: OperationCodecError,
-    },
-    #[snafu(display(
-        "publish_changes produced no effective schema operations for group {group_id}.",
-    ))]
-    NoEffectiveChanges { group_id: GroupId },
-    #[snafu(display("Group {group_id} exhausted its local update id range."))]
-    ExhaustedUpdateIds { group_id: GroupId },
+        reason: PublishFieldRejection,
+    ) -> Self {
+        Self::rejected(PublishRejection::Field {
+            row_id: row_id.clone(),
+            field_name,
+            reason,
+        })
+    }
+
+    /// Identify the group whose local state prevented publication.
+    pub(super) fn group_failure(group_id: GroupId, reason: PublishGroupFailure) -> Self {
+        Self(PublishError::FailedBeforeCommit {
+            reason: PublishFailure::Group { group_id, reason },
+        })
+    }
+
+    /// Return the selected error after the caller has logged any internal details.
+    pub(super) fn build(self) -> PublishError {
+        self.0
+    }
+
+    /// Return the selected error from a failed Snafu guard.
+    pub(super) fn fail<T>(self) -> Result<T, PublishError> {
+        Err(self.build())
+    }
 }
 
-impl StoreErrorClassificationSource for PublishChangesError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
-        match self {
-            Self::InvalidPersistedGroup { source, .. } => source.store_error_classification(),
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
-            Self::EmptyChanges
-            | Self::MixedGroups { .. }
-            | Self::UnknownGroup { .. }
-            | Self::GroupNotWritable { .. }
-            | Self::ReadTokenGroupMismatch { .. }
-            | Self::ReadTokenMemberCountMismatch { .. }
-            | Self::ReadTokenAheadOfLocalState { .. }
-            | Self::Replay { .. }
-            | Self::MissingDatasetSchema { .. }
-            | Self::UnknownSchemaField { .. }
-            | Self::InvalidFieldValue { .. }
-            | Self::ApplyLocalMutation { .. }
-            | Self::EncodeOperation { .. }
-            | Self::NoEffectiveChanges { .. }
-            | Self::ExhaustedUpdateIds { .. } => None,
+impl IntoError<PublishError> for PublishContext {
+    type Source = NoneError;
+
+    fn into_error(self, _: Self::Source) -> PublishError {
+        self.build()
+    }
+}
+
+/// Context for a store operation that failed before the publication attempted commit.
+pub(super) struct PublishStoreContext {
+    group_id: GroupId,
+    /// Runtime call site to report in the internal log.
+    location: Location,
+}
+
+impl PublishStoreContext {
+    /// Record where the store operation is checked for failure.
+    #[track_caller]
+    pub(super) fn new(group_id: GroupId) -> Self {
+        Self {
+            group_id,
+            location: snafu::location!(),
         }
     }
+}
+
+impl IntoError<PublishError> for PublishStoreContext {
+    type Source = StoreError;
+
+    fn into_error(self, source: StoreError) -> PublishError {
+        let Self { group_id, location } = self;
+        log::warn!("Publication store access for group {group_id} failed at {location}: {source}");
+        PublishError::FailedBeforeCommit {
+            reason: PublishFailure::Store { source },
+        }
+    }
+}
+
+/// Log a row operation failure that callers cannot resolve through the publication API.
+#[track_caller]
+pub(super) fn publish_internal_failure(row_id: &RowId, source: impl fmt::Debug) -> PublishError {
+    let location = snafu::location!();
+    log::error!("Publication failed for row {row_id} at {location}: {source:?}");
+    PublishError::FailedBeforeCommit {
+        reason: PublishFailure::Internal,
+    }
+}
+
+/// Expose actionable write-base failures and log unexpected preparation failures.
+#[track_caller]
+pub(super) fn publish_mutation_failure(row_id: &RowId, source: OperationError) -> PublishError {
+    use PublishFieldRejection as Field;
+
+    let (field_name, build_reason): (&String, fn(BoxedError) -> Field) = match &source {
+        OperationError::BackwardFiniteStateTransition { field_name, .. } => {
+            (field_name, |source| Field::BackwardFiniteStateTransition {
+                source,
+            })
+        }
+        OperationError::LosingTotalOrderRegisterWrite { field_name, .. } => {
+            (field_name, |source| Field::LosingTotalOrderRegisterWrite {
+                source,
+            })
+        }
+        OperationError::DecreasingMonotonicCounter { field_name, .. } => (field_name, |source| {
+            Field::DecreasingMonotonicCounter { source }
+        }),
+        OperationError::ModifyDeletedRow { .. } => {
+            return PublishError::Rejected {
+                reason: PublishRejection::ModifyDeletedRow {
+                    row_id: row_id.clone(),
+                },
+            };
+        }
+        OperationError::SchemaValue {
+            source: SchemaValueError::MissingField { field_name },
+        } => {
+            return PublishContext::field_rejection(
+                row_id,
+                field_name.clone(),
+                Field::MissingField,
+            )
+            .build();
+        }
+        OperationError::SchemaValue {
+            source:
+                SchemaValueError::InvalidOperationFieldValue {
+                    field_name,
+                    source: DataModelValueError::FiniteStateValueNotInSchema,
+                },
+        } => (field_name, |source| Field::InvalidFieldValue { source }),
+        _ => return publish_internal_failure(row_id, source),
+    };
+    let field_name = field_name.clone();
+    PublishContext::field_rejection(row_id, field_name, build_reason(source.into())).build()
 }
 
 #[derive(Debug, Snafu)]
@@ -958,7 +994,7 @@ pub(crate) enum InboundFailureAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{ApiError, StoreErrorClass, StoreErrorResolution, StoreErrorScope};
+    use crate::api::{StoreErrorClass, StoreErrorResolution, StoreErrorScope};
 
     /// Build one classified store error for wrapper-delegation tests.
     fn test_store_error() -> StoreError {
@@ -993,24 +1029,25 @@ mod tests {
     }
 
     #[test]
-    fn runtime_store_wrapper_preserves_classification_at_api_boundary() {
-        let publish_error = Err::<(), _>(test_store_error())
-            .context(publish::StoreAccessSnafu)
-            .expect_err("injected store failure should remain an error");
-        let error = ApiError::from_store_classification_source(publish_error);
-
-        assert_eq!(
-            error.store_error_classification(),
-            Some(
-                StoreErrorClassification::UNKNOWN
-                    .with_scope(StoreErrorScope::Connection)
-                    .with_class(StoreErrorClass::Unavailable)
-                    .with_resolution(StoreErrorResolution::WaitForResume)
-            )
-        );
-        let ApiError::StoreExternal { source, .. } = error else {
-            panic!("unexpected API error")
+    fn publication_handles_unclassified_write_base_error_conservatively() {
+        let row_id = RowId {
+            group_id: GroupId(Uuid::from_u128(1)),
+            dataset_id: "docs".parse().expect("dataset identifier should be valid"),
+            row_key: crate::api::RowKey(Uuid::from_u128(2)),
         };
-        assert!(source.downcast_ref::<PublishChangesError>().is_some());
+        let error = publish_mutation_failure(
+            &row_id,
+            OperationError::UnsupportedOperationVariant {
+                explanation: "unclassified operation failure".into(),
+                location: std::panic::Location::caller(),
+            },
+        );
+        assert_eq!(error.store_error_classification(), None);
+        assert!(matches!(
+            error,
+            PublishError::FailedBeforeCommit {
+                reason: PublishFailure::Internal,
+            }
+        ));
     }
 }

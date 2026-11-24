@@ -1,0 +1,10 @@
+id = "01a20920-4230-7363-8280-359e74ed3f59"
+ref = "flotsync-34g"
+title = "Specify provider retry and synchronisation recovery"
+body = "A6. Document retry on the same provider, terminal provider failure, and when recovery requires a fresh load. Tie these guarantees to fill_batch, next_group, complete and DataChanged. Dropping a partial provider can lead to Ok(None) while completion still fails. Explain when the application may advance its token. Verify retryable failure, exhaustion and abandonment using existing or focused tests."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.768225Z"
+updated_at = "2026-11-23T15:57:18.836975Z"

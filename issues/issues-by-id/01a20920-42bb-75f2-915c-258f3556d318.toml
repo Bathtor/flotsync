@@ -1,0 +1,10 @@
+id = "01a20920-42bb-75f2-915c-258f3556d318"
+ref = "flotsync-ucd"
+title = "Define the public shutdown completion guarantee"
+body = "A7. Document shared-handle availability during shutdown, cleanup errors and which completion permits closing the caller-owned store. Today a concurrent second shutdown can return success while the first is still cleaning up. Align the intended barrier and error semantics across clones with flotsync-zop.23, which owns concurrent shutdown implementation. Verify concurrent, repeated and failed shutdown through the public API."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.90731Z"
+updated_at = "2026-11-23T15:57:18.97767Z"

@@ -305,10 +305,12 @@ impl Default for ChangeGroupMembershipRequest {
     }
 }
 
-/// Receipt returned by `publish_changes`.
+/// Successful local publication, including acceptance of any required listener handoff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishReceipt {
+    /// Identity of the replication update committed to the local store.
     pub update_id: UpdateId,
+    /// The request's read position advanced by the committed update.
     pub read_token: GroupReadToken,
 }
 
@@ -937,6 +939,11 @@ pub enum RejectionReason {
 /// The producing runtime component awaits the returned future, so listener
 /// implementations should keep the hand-off bounded and avoid blocking work.
 /// Returning an error reports that the application did not accept the event.
+/// A return value of `Ok(())` confirms acceptance at the application boundary.
+/// If the listener queues work for later processing, the application must
+/// detect a subsequent failure and recover its materialised view before
+/// continuing ordinary work. A separate API request's rejection does not resolve a
+/// listener failure or remove the need to resynchronise the application view.
 pub trait ReplicationEventListener: Send + Sync {
     fn on_event(&self, event: ReplicationEvent) -> BoxFuture<'_, Result<(), ListenerError>>;
 }
@@ -1024,30 +1031,39 @@ pub trait ReplicationApi: Send + Sync {
     /// store.
     ///
     /// Finite-state register transitions are checked against the write base
-    /// established by the request token. A backwards transition returns
-    /// [`flotsync_data_types::OperationError::BackwardFiniteStateTransition`] in
-    /// the error's source chain before the batch commits. A forward transition
-    /// can merge into a newer local state that already has a higher index.
-    /// A total-order target that loses in the write base's declared direction
-    /// similarly returns [`flotsync_data_types::OperationError::LosingTotalOrderRegisterWrite`]
-    /// in the source chain. A target that advances the write base can lose when
-    /// merged into newer local state.
+    /// established by the request token. A backwards transition produces
+    /// [`PublishFieldRejection::BackwardFiniteStateTransition`]. A forward
+    /// transition can merge into a newer local state that already has a higher
+    /// index. A total-order target that loses in the write base's declared
+    /// direction produces [`PublishFieldRejection::LosingTotalOrderRegisterWrite`].
+    /// A target that advances the write base can lose when merged into newer
+    /// local state.
     ///
-    /// On success, the runtime has applied the mutations transactionally to the
-    /// local store, persisted the corresponding replication update, notified the
-    /// local [`ReplicationEventListener`] with the locally applied row changes,
-    /// and submitted a best-effort live update broadcast to currently configured
-    /// peers. The returned [`PublishReceipt`] identifies the local update that
-    /// was recorded in the store.
+    /// On success, the runtime has committed the update and row state in one
+    /// local transaction, submitted best-effort live broadcast, and obtained
+    /// listener acceptance for any visible row changes. A committed update
+    /// with no visible row changes can return a receipt without a callback.
+    /// Applications may record receipt cleanup immediately. The receipt
+    /// establishes only local completion. Peer acknowledgement and exactly-once
+    /// replay are outside this guarantee.
     ///
-    /// The method returns [`ApiError`] if validation, local apply, store
-    /// access, listener notification, or runtime availability fails. Failed calls
-    /// must not be treated as partially published by applications; callers should
-    /// keep their own pending changes until a receipt is returned.
+    /// The built-in runtime dispatches before returning the future. Dropping
+    /// it or ceasing to wait for it can abandon the reply while publication
+    /// continues. Recover coherent runtime and application state before replay
+    /// if the reply is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`] reports the state of the whole atomic request and how
+    /// the caller can respond. Row and field details identify where an error
+    /// arose. Rejection leaves all mutations uncommitted, including when the
+    /// batch produced no effective operations. A commit error or lost reply
+    /// can follow successful persistence. A failed listener handoff after
+    /// commit requires recovery before further ordinary work.
     fn publish_changes(
         &self,
         request: PublishChangesRequest,
-    ) -> BoxFuture<'_, Result<PublishReceipt, ApiError>>;
+    ) -> BoxFuture<'_, Result<PublishReceipt, PublishError>>;
 
     /// Ask one group member for its current group version vector.
     fn request_summary(&self, request: SummaryRequest) -> BoxFuture<'_, Result<Summary, ApiError>>;

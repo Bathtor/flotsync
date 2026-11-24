@@ -1,0 +1,10 @@
+id = "01a20920-4119-7902-a2f9-6c16dddeb162"
+ref = "flotsync-euh"
+title = "Classify public key assessment and feedback outcomes"
+body = "A4. Document read-only assessment, candidate-binding writes and trust/block feedback. Expose actionable policy refusals including trust of a blocked fingerprint and group setup with missing or ambiguous permitted keys. Distinguish pre-commit rejection from uncertain commit or reply for writes. Cover local key lookup and known-member report read failures. Verify the read/write and policy boundaries with tests."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.48904Z"
+updated_at = "2026-11-23T15:57:18.557496Z"

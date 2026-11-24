@@ -1,0 +1,25 @@
+id = "01a20e62-1e7e-7c51-8dae-449da6db7624"
+ref = "flotsync-v5i"
+title = "Unify application failure classification"
+body = """
+## P0 follow-up to flotsync-vu3
+
+Design discussion for pickup. The current publication change drops its standalone codes. Start with StoreError and PublishError. The goal is one convention for typed, user-actionable classifications and stable external references.
+
+## Candidate design and open decisions
+
+Prefer the name ErrorClassification. Explore generalising the existing store dimensions (affected scope, failure class, suggested resolution) with an attempted-operation dimension. For example, publishing is the attempted operation while a transaction or application view can be the affected scope. Consider whether this models the relationship better than separate Store and Publication payloads. Decide how to retain the publication phase, actionable typed reasons and context, and the underlying store classification when both layers matter. Trait name, representation, dimensions and code assignments remain open.
+
+Explore the stable Display convention from StoreErrorClassification. Preserve its existing seven-character assignments and prefix compatibility. At pickup, evaluate whether an appended dimension suffices and which distinctions a recorded code must carry. MaintainRS maintain-rs-f4i.1 calls for a text class and an application-owned JSON issue envelope. Revisit Serde round-trips if a concrete consumer needs to reconstruct a classification.
+
+## Recovery and validation scenarios to preserve
+
+The outer operation determines the next safe action. Contrast a transient store failure before commit (definite non-commit; store retry advice can apply) with the identical error returned by commit (unknown outcome; recover and reconcile pending edits before another attempt). Retain underlying store advice in both. A lost reply also leaves commit uncertain. A failed post-commit listener handoff requires resynchronising the view before ordinary work. Preserve distinct caller responses for pre-dispatch unavailability, invalid requests, read-only groups and no effective changes. Unknown outcomes require conservative recovery.
+
+Cover all publication phases, existing store classifications and code assignments, nested store evidence, lost replies and partial handoff. Exercise one generic application handler with access to typed detail. Include compatibility coverage for whichever Display contract is selected and for unfamiliar classifications. Re-estimate after choosing the dimensions and rendering. Provisional estimate excluding Serde: 90–150 LOC for shared dimensions and store integration, 100–170 for publication mapping, 100–180 for tests, docs and a consumer example (290–500 total)."""
+status = "open"
+status_reason = "design open for pickup"
+type = "task"
+priority = 0
+created_at = "2026-11-24T16:27:21.086662Z"
+updated_at = "2026-11-24T16:43:47.149049Z"

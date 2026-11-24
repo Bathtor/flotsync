@@ -1,0 +1,10 @@
+id = "01a20920-41a4-7762-806e-477827cdd7ea"
+ref = "flotsync-bq1"
+title = "Document summary query and diagnostics outcomes"
+body = "A5. Give request_summary actionable outcomes for unknown or closed groups, targets outside membership, store failures, runtime availability and remote timeout. A timeout establishes no peer frontier. Document the observation and availability boundaries of group snapshots and route diagnostics, including stale observations and the absence of attempt or listener-health evidence. Verify local and remote paths."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.628167Z"
+updated_at = "2026-11-23T15:57:18.697132Z"

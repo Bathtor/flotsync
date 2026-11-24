@@ -71,7 +71,8 @@
 - Use Snafu-derived error types (`#[derive(Snafu)]`) for Rust error enums.
 - Represent expected fallback or unavailable evidence with a documented named outcome. Do not collapse malformed or internally inconsistent state into `None` or an ordinary fallback; return a contextual Snafu error instead.
 - Prefer `context(...)` / `with_context(...)` over manual `map_err(...)` when the target error still wraps the original source. Use `with_context(...)` when building the context captures clones, allocations, or other non-trivial work.
-- If the only reason to introduce a new error variant is to differentiate the use-site of an existing variant, prefer adding `location: Location` to the existing variant instead.
+- Use `snafu::Location` to identify the Rust call site of a failure. Use `#[snafu(implicit)]` on location fields in derived errors and capture the caller's location in hand-written selectors and logging helpers.
+- Reserve error variants, stage and operation fields, and diagnostic messages for information that carries meaning beyond the call site.
 - Use `#[snafu(module(...))]` plus module-qualified selector names when otherwise identical selector names would collide. Do not introduce custom selector aliases like `FooBarBazSnafu` just to disambiguate use sites.
 - Keep Snafu variant names generic inside one error enum. Do not bake call-site names like `PublishStoreAccess` into the variant when the enum type or selector module already provides that context.
 - Reserve manual `map_err(...)` for real error translation cases that `context(...)` cannot express cleanly.

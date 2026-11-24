@@ -43,6 +43,7 @@ use flotsync_replication::{
     PreviousRowEvidence,
     ProvisionLocalIdentityError,
     PublishChangesRequest,
+    PublishError,
     RejectionReason,
     ReplicationApi,
     ReplicationEvent,
@@ -183,6 +184,16 @@ pub enum ReplicatedChecklistError {
     UnsupportedRuntimeLoadState,
     #[snafu(display("Replication API call failed: {source}"))]
     Replication { source: ApiError },
+    /// Publication left the checklist session unable to continue safely.
+    #[snafu(display(
+        "Publication for checklist group {group_id} requires recovery. Restart the checklist to reload the application view: {source}"
+    ))]
+    PublicationRecoveryRequired {
+        /// Group targeted by the failed publication.
+        group_id: GroupId,
+        /// Outcome that requires recovery.
+        source: PublishError,
+    },
     #[snafu(display("Failed to load checklist startup rows from replication store: {source}"))]
     SynchronisationRows { source: RowProviderError },
     #[snafu(display("{source}"))]

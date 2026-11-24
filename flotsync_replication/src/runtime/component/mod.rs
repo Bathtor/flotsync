@@ -25,7 +25,8 @@ use super::{
         InvalidMembersSnafu,
         LocalMemberMissingSnafu,
         PendingGroupActivationResumeSnafu,
-        PublishChangesError,
+        PublishContext,
+        PublishStoreContext,
         ReplayPendingDecisionSnafu,
         RuntimeStartupError,
         SecuritySnafu,
@@ -37,7 +38,6 @@ use super::{
         change_membership,
         group_lifecycle,
         inbound,
-        publish,
         summary,
     },
     group_state::SharedGroupState,
@@ -98,7 +98,11 @@ use crate::{
         PolicyDecision,
         ProviderExternalSnafu,
         PublishChangesRequest,
+        PublishError,
+        PublishGroupFailure,
+        PublishGroupRejection,
         PublishReceipt,
+        PublishUncertainty,
         RejectionReason,
         ReplicationConfig,
         ReplicationEvent,
@@ -231,6 +235,7 @@ use listeners::{
     ListenerDataChanges,
     notify_listener_batches,
     notify_listener_data_change,
+    notify_listener_data_changes,
     notify_pending_activation_data_changes,
 };
 
@@ -281,7 +286,7 @@ pub enum ReplicationRuntimeMessage {
     /// Record public key bundle feedback through the component interface.
     RecordPublicKeyBundleFeedback(Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), ApiError>>),
     /// Submit one local publish request through the component interface.
-    PublishChanges(Ask<PublishChangesRequest, Result<PublishReceipt, ApiError>>),
+    PublishChanges(Ask<PublishChangesRequest, Result<PublishReceipt, PublishError>>),
     /// Ask one group member for its current group version vector.
     RequestSummary(Ask<SummaryRequest, Result<Summary, ApiError>>),
     /// Create one new fixed-membership group through the component interface.
@@ -500,13 +505,14 @@ impl ReplicationRuntimeComponent {
         self.listener = listener;
     }
 
-    fn reply_api<T>(
+    fn reply_api<T, E>(
         &self,
-        promise: KPromise<Result<T, ApiError>>,
+        promise: KPromise<Result<T, E>>,
         operation: &'static str,
-        reply: Result<T, ApiError>,
+        reply: Result<T, E>,
     ) where
         T: Send + 'static,
+        E: Send + 'static,
     {
         if promise.fulfil(reply).is_err() {
             warn!(self.log(), "dropping {operation} reply");
@@ -2085,11 +2091,11 @@ impl ReplicationRuntimeComponent {
     fn next_local_update_id(
         local_group: &LoadedGroupMeta,
         group_id: GroupId,
-    ) -> Result<UpdateId, PublishChangesError> {
+    ) -> Result<UpdateId, PublishError> {
         let applied_version = local_group.applied_version(local_group.local_member_index);
         ensure!(
             applied_version < MAX_VERSION_VALUE,
-            publish::ExhaustedUpdateIdsSnafu { group_id }
+            PublishContext::group_failure(group_id, PublishGroupFailure::ExhaustedUpdateIds)
         );
         let next_local_version = applied_version + 1;
         Ok(UpdateId {
@@ -2115,7 +2121,7 @@ impl ReplicationRuntimeComponent {
         changes: Vec<RowMutation>,
         update_id: UpdateId,
         last_changed_versions: &VersionVector,
-    ) -> Result<PreparedLocalChanges, PublishChangesError> {
+    ) -> Result<PreparedLocalChanges, PublishError> {
         let mut encoded_operations: HashMap<
             DatasetId,
             Vec<flotsync_messages::datamodel::SchemaOperation>,
@@ -2152,7 +2158,7 @@ impl ReplicationRuntimeComponent {
 
         ensure!(
             !encoded_operations.is_empty(),
-            publish::NoEffectiveChangesSnafu { group_id }
+            PublishContext::group_rejection(group_id, PublishGroupRejection::NoEffectiveChanges)
         );
         let dataset_updates = encoded_operations
             .into_iter()
@@ -2201,12 +2207,12 @@ impl ReplicationRuntimeComponent {
     /// Publish one local change batch through one store transaction.
     #[allow(
         clippy::too_many_lines,
-        reason = "The transactional publish flow is kept together so store writes, listener notifications, and rollback boundaries stay visible."
+        reason = "Keep request validation, store writes and the commit boundary in one flow."
     )]
     async fn publish_changes_transactionally(
         &mut self,
         request: PublishChangesRequest,
-    ) -> Result<PreparedLocalPublish, PublishChangesError> {
+    ) -> Result<PreparedLocalPublish, PublishError> {
         let PublishChangesRequest {
             read_token,
             changes,
@@ -2215,55 +2221,82 @@ impl ReplicationRuntimeComponent {
             group_id,
             dataset_rows,
         } = collect_group_row_scope(&changes)?;
-        let group_schema = self
-            .group_memberships
-            .group_schema(&group_id)
-            .context(publish::UnknownGroupSnafu { group_id })?;
-        for dataset_id in dataset_rows.keys() {
-            ensure!(
-                group_schema.schema(dataset_id).is_some(),
-                publish::MissingDatasetSchemaSnafu {
-                    group_id,
-                    dataset_id: dataset_id.clone(),
-                }
-            );
-        }
+        let group_schema = self.group_memberships.group_schema(&group_id).context(
+            PublishContext::group_rejection(group_id, PublishGroupRejection::UnknownGroup),
+        )?;
         let mut transaction = self
             .store
             .begin_transaction()
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         let persisted_group = transaction
             .load_replication_group(&group_id)
             .await
-            .context(publish::StoreAccessSnafu)?;
-        let persisted_group = persisted_group.context(publish::UnknownGroupSnafu { group_id })?;
+            .context(PublishStoreContext::new(group_id))?;
+        let persisted_group = persisted_group.with_context(|| {
+            error!(
+                self.log(),
+                "Hosted publication group {group_id} is missing from the store"
+            );
+            PublishContext::group_failure(group_id, PublishGroupFailure::InconsistentGroupState)
+        })?;
         ensure!(
             persisted_group.lifecycle.is_writable(),
-            publish::GroupNotWritableSnafu { group_id }
+            PublishContext::group_rejection(group_id, PublishGroupRejection::GroupNotWritable)
         );
+        for dataset_id in dataset_rows.keys() {
+            ensure!(
+                group_schema.schema(dataset_id).is_some(),
+                PublishContext::group_rejection(
+                    group_id,
+                    PublishGroupRejection::UnknownDataset {
+                        dataset_id: dataset_id.clone(),
+                    }
+                )
+            );
+        }
         let mut local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
-                .context(publish::InvalidPersistedGroupSnafu { group_id })?;
+                .map_err(|source| {
+                    error!(
+                        self.log(),
+                        "Invalid stored metadata for publication group {group_id}: {source:?}"
+                    );
+                    PublishContext::group_failure(
+                        group_id,
+                        PublishGroupFailure::InconsistentGroupState,
+                    )
+                    .build()
+                })?;
         ensure!(
             read_token.group_id() == group_id,
-            publish::ReadTokenGroupMismatchSnafu {
+            PublishContext::group_rejection(
                 group_id,
-                read_token_group_id: read_token.group_id(),
-            }
+                PublishGroupRejection::ReadTokenGroupMismatch {
+                    read_token_group_id: read_token.group_id(),
+                }
+            )
         );
         let read_versions = read_token.version().clone();
         ensure!(
             read_versions.num_members() == local_group.member_count(),
-            publish::ReadTokenMemberCountMismatchSnafu {
+            PublishContext::group_rejection(
                 group_id,
-                read_token_member_count: read_versions.num_members().get(),
-                persisted_member_count: local_group.member_count().get(),
-            }
+                PublishGroupRejection::ReadTokenMemberCountMismatch {
+                    read_token_member_count: read_versions.num_members().get(),
+                    persisted_member_count: local_group.member_count().get(),
+                }
+            )
         );
         ensure!(
-            local_group.version_vector >= read_versions,
-            publish::ReadTokenAheadOfLocalStateSnafu { group_id }
+            matches!(
+                local_group.version_vector.partial_cmp(&read_versions),
+                Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater)
+            ),
+            PublishContext::group_rejection(
+                group_id,
+                PublishGroupRejection::ReadTokenIncludesUnappliedUpdates,
+            )
         );
         let mut dataset_state = replay::load_publish_dataset_state(
             transaction.as_mut(),
@@ -2299,20 +2332,26 @@ impl ReplicationRuntimeComponent {
             prepared_local_changes.row_patches,
         )
         .await
-        .context(publish::StoreAccessSnafu)?;
+        .context(PublishStoreContext::new(group_id))?;
         transaction
             .append_replication_update(persisted_update)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         transaction
             .update_replication_group_version_vector(&group_id, local_group.version_vector)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         let read_token = read_token.with_update_applied(update_id);
-        transaction
-            .commit()
-            .await
-            .context(publish::StoreAccessSnafu)?;
+        transaction.commit().await.map_err(|source| {
+            let location = snafu::location!();
+            error!(
+                self.log(),
+                "Commit for publication group {group_id} failed at {location}: {source:?}"
+            );
+            PublishError::OutcomeUnknown {
+                source: PublishUncertainty::Commit { source },
+            }
+        })?;
 
         let message = RuntimeMessage::Update(Box::new(UpdateMessage {
             group_id,
@@ -3291,7 +3330,7 @@ impl ReplicationRuntimeComponent {
 
     fn handle_publish_changes(
         &mut self,
-        ask: Ask<PublishChangesRequest, Result<PublishReceipt, ApiError>>,
+        ask: Ask<PublishChangesRequest, Result<PublishReceipt, PublishError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
@@ -3304,23 +3343,27 @@ impl ReplicationRuntimeComponent {
                         prepared_publish.group_id,
                         vec![UpdateRangeMessage::from(update_id)],
                     );
-                    match notify_listener_batches(
+                    let notification = notify_listener_data_changes(
                         async_self.listener.clone(),
                         smallvec![ListenerDataChanges {
                             read_token: read_token.clone(),
                             row_changes: prepared_publish.row_changes,
                         }],
                     )
-                    .await
-                    {
+                    .await;
+                    match notification {
                         Ok(()) => Ok(PublishReceipt {
                             update_id,
                             read_token,
                         }),
-                        Err(error) => Err(error).boxed().context(ApiExternalSnafu),
+                        Err(source) => Err(PublishError::CommittedListenerFailed {
+                            update_id,
+                            read_token,
+                            source,
+                        }),
                     }
                 }
-                Err(error) => Err(ApiError::from_store_classification_source(error)),
+                Err(error) => Err(error),
             };
             async_self.reply_api(promise, "publish_changes", reply);
             Handled::OK

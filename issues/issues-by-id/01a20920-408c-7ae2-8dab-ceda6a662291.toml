@@ -1,0 +1,10 @@
+id = "01a20920-408c-7ae2-8dab-ceda6a662291"
+ref = "flotsync-ett"
+title = "Distinguish stale decisions and consumed unsupported invitations"
+body = "A3. Correct the public invitation and proposal responder contracts. Stale acceptance can succeed without activation or a listener event. Accepting a metadata-only snapshot can commit removal of the decision and inactive material before reporting unsupported activation. Expose already-resolved versus activated outcomes, document one-shot accept and reject semantics and what remains pending, and cover both responder types with tests."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.348601Z"
+updated_at = "2026-11-23T15:57:18.41832Z"

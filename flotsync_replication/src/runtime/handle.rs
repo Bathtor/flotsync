@@ -35,7 +35,9 @@ use crate::{
         LoadError,
         MigrationId,
         PublishChangesRequest,
+        PublishError,
         PublishReceipt,
+        PublishUncertainty,
         ReplicationApi,
         ReplicationConfig,
         ReplicationEventListener,
@@ -1125,17 +1127,24 @@ impl ReplicationRuntime {
             .map(|lifecycle| lifecycle.runtime_ref.clone()))
     }
 
-    fn ask<T>(
+    /// Dispatch eagerly and keep handle failure distinct from loss of a dispatched reply.
+    fn ask<T, E>(
         &self,
-        build: impl FnOnce(KPromise<ApiResult<T>>) -> ReplicationRuntimeMessage + Send + 'static,
-    ) -> ApiFuture<'static, T>
+        build: impl FnOnce(KPromise<Result<T, E>>) -> ReplicationRuntimeMessage + Send + 'static,
+    ) -> BoxFuture<'static, Result<T, E>>
     where
         T: Send + 'static,
+        E: From<RuntimeRequestFailure> + Send + 'static,
     {
-        let runtime_ref = match self.runtime_ref("sending runtime request") {
-            Ok(Some(runtime_ref)) => runtime_ref,
-            Ok(None) => return future::ready(Err(ApiError::RuntimeUnavailable)).boxed(),
-            Err(error) => return future::ready(Err(error)).boxed(),
+        let runtime_ref = self
+            .runtime_ref("sending runtime request")
+            .and_then(|runtime_ref| runtime_ref.ok_or(ApiError::RuntimeUnavailable));
+        let runtime_ref = match runtime_ref {
+            Ok(runtime_ref) => runtime_ref,
+            Err(source) => {
+                let failure = RuntimeRequestFailure::BeforeDispatch { source };
+                return future::ready(Err(failure.into())).boxed();
+            }
         };
         let future = runtime_ref.ask_with(build);
         let logger = self.logger.clone();
@@ -1144,7 +1153,7 @@ impl ReplicationRuntime {
                 Ok(reply) => reply,
                 Err(error) => {
                     warn!(logger, "replication runtime ask failed: {error}");
-                    Err(ApiError::RuntimeUnavailable)
+                    Err(RuntimeRequestFailure::ReplyLost.into())
                 }
             }
         }
@@ -1162,6 +1171,35 @@ impl ReplicationRuntime {
         Ok(lifecycle
             .as_ref()
             .map(|lifecycle| lifecycle.route_establishment_ref.clone()))
+    }
+}
+
+/// Request transport failures before dispatch or while waiting for the reply.
+#[derive(Debug, Snafu)]
+enum RuntimeRequestFailure {
+    /// Lifecycle access failed or there was no live runtime handle.
+    BeforeDispatch { source: ApiError },
+    /// The dispatched request's reply channel closed. The underlying error is logged by the handle.
+    ReplyLost,
+}
+
+impl From<RuntimeRequestFailure> for ApiError {
+    fn from(error: RuntimeRequestFailure) -> Self {
+        match error {
+            RuntimeRequestFailure::BeforeDispatch { source } => source,
+            RuntimeRequestFailure::ReplyLost => Self::RuntimeUnavailable,
+        }
+    }
+}
+
+impl From<RuntimeRequestFailure> for PublishError {
+    fn from(error: RuntimeRequestFailure) -> Self {
+        match error {
+            RuntimeRequestFailure::BeforeDispatch { source } => Self::NotSubmitted { source },
+            RuntimeRequestFailure::ReplyLost => Self::OutcomeUnknown {
+                source: PublishUncertainty::ReplyLost,
+            },
+        }
     }
 }
 
@@ -1246,7 +1284,10 @@ impl ReplicationApi for ReplicationRuntime {
         self.ask(|promise| ReplicationRuntimeMessage::KnownMemberKeys(Ask::new(promise, ())))
     }
 
-    fn publish_changes(&self, request: PublishChangesRequest) -> ApiFuture<'_, PublishReceipt> {
+    fn publish_changes(
+        &self,
+        request: PublishChangesRequest,
+    ) -> BoxFuture<'_, Result<PublishReceipt, PublishError>> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::PublishChanges(Ask::new(promise, request))
         })

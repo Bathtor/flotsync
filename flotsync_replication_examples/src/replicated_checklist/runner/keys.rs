@@ -163,6 +163,7 @@ mod tests {
         ChangeGroupMembershipRequest,
         CreateGroupRequest,
         MigrationId,
+        PublishError,
         PublishReceipt,
         Summary,
         security::{KnownMemberKeysReport, PublicKeyBundleSchemeReport},
@@ -248,7 +249,8 @@ mod tests {
         fn publish_changes(
             &self,
             _request: PublishChangesRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<PublishReceipt, ApiError>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<PublishReceipt, PublishError>> + Send + '_>>
+        {
             panic!("checklist key tests must not publish changes")
         }
 

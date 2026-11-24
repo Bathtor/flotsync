@@ -117,6 +117,18 @@ pub enum OperationError {
         /// Value requested by the caller.
         target_value: Box<schema::values::NullablePrimitiveValue>,
     },
+    /// A local write tried to decrease a monotonic counter.
+    #[snafu(display(
+        "Field '{field_name}' is monotonic and cannot decrease from {current} to {target}."
+    ))]
+    DecreasingMonotonicCounter {
+        /// Counter field targeted by the write.
+        field_name: String,
+        /// Counter value at the write base.
+        current: u64,
+        /// Requested counter value.
+        target: u64,
+    },
     #[snafu(display("The requested linear string change could not be represented."))]
     LinearStringDiff { source: text::DiffError },
     #[snafu(display("The requested linear list change could not be represented."))]
