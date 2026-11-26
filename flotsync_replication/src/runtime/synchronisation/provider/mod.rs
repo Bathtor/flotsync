@@ -17,6 +17,8 @@ use crate::api::{
     DatasetRowPageBatch,
     DatasetRowsQuery,
     DatasetSchema,
+    ErrorResolution,
+    ErrorScope,
     GroupReadToken,
     PageCursor,
     ProviderExternalSnafu,
@@ -28,8 +30,6 @@ use crate::api::{
     RowProviderError,
     SnapshotRowBatch,
     StoreError,
-    StoreErrorResolution,
-    StoreErrorScope,
 };
 use flotsync_core::GroupId;
 use flotsync_data_types::schema::Schema;
@@ -642,8 +642,8 @@ impl StoreSynchronisationProviderState {
 /// transaction is not supported.
 fn store_failure_is_retryable_in_transaction(source: &StoreError) -> bool {
     let classification = source.classification();
-    classification.scope == StoreErrorScope::Operation
-        && classification.resolution == StoreErrorResolution::Retry
+    classification.scope == ErrorScope::Operation
+        && classification.resolution == ErrorResolution::Retry
 }
 
 /// Preserve an arbitrary provider source through the public provider error shape.

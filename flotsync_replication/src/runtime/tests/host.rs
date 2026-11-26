@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     ApplicationSynchronisation,
+    ErrorClassificationSource as _,
     SingleGroupSynchronisation,
-    StoreErrorClassificationSource as _,
 };
 use flotsync_utils::testing::assert_inferred_send;
 use kompact::prelude::ComponentDefinition as _;
@@ -106,11 +106,11 @@ fn prepare_runtime_startup(
 }
 
 /// Build one retryable concurrent-access classification for provider tests.
-fn retryable_store_failure(scope: StoreErrorScope) -> StoreErrorClassification {
-    StoreErrorClassification::UNKNOWN
+fn retryable_store_failure(scope: ErrorScope) -> ErrorClassification {
+    STORE_UNKNOWN
         .with_scope(scope)
-        .with_class(StoreErrorClass::ConcurrentAccess)
-        .with_resolution(StoreErrorResolution::Retry)
+        .with_class(ErrorClass::ConcurrentAccess)
+        .with_resolution(ErrorResolution::Retry)
 }
 
 /// Staged runtime and socket reservation kept together for lifecycle tests.
@@ -1400,16 +1400,13 @@ fn operation_scoped_incremental_preparation_failure_retries_the_same_group() {
         panic!("a behind group should require incremental preparation");
     };
     let loads_before_retry = store.replication_update_load_count();
-    let classification = retryable_store_failure(StoreErrorScope::Operation);
+    let classification = retryable_store_failure(ErrorScope::Operation);
     store.fail_next_replication_update_load(classification);
 
     let Err(first_error) = wait_for_test_reply(synchronisation.next_group()) else {
         panic!("the injected operation failure should surface");
     };
-    assert_eq!(
-        first_error.store_error_classification(),
-        Some(classification)
-    );
+    assert_eq!(first_error.error_classification(), Some(classification));
     assert!(matches!(first_error, RowProviderError::Store { .. }));
     assert_eq!(
         store.replication_update_load_count(),
@@ -1455,7 +1452,7 @@ fn compatibility_drain_failure_explicitly_releases_synchronisation() {
     let releases_before_load = store.read_release_count();
     let endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
     let runtime_config_toml = local_endpoint_toml(endpoint_lease.addr(0));
-    store.fail_next_snapshot_scan(retryable_store_failure(StoreErrorScope::Operation));
+    store.fail_next_snapshot_scan(retryable_store_failure(ErrorScope::Operation));
 
     let builder = ReplicationRuntime::builder(app_probe_id())
         .application_schemas(&TITLE_APPLICATION_SCHEMAS)
@@ -1520,7 +1517,7 @@ fn transaction_scoped_snapshot_scan_failure_invalidates_provider() {
     };
     let staged = load_staged_startup_with_config(store.clone(), config);
     let mut synchronisation = staged.synchronisation;
-    let classification = retryable_store_failure(StoreErrorScope::Transaction);
+    let classification = retryable_store_failure(ErrorScope::Transaction);
 
     let group = wait_for_test_reply(synchronisation.next_group())
         .expect("the prepared group should load")
@@ -1535,10 +1532,7 @@ fn transaction_scoped_snapshot_scan_failure_invalidates_provider() {
     store.fail_next_snapshot_scan(classification);
     let first_error = wait_for_test_reply(group.rows().next_batch())
         .expect_err("the injected transaction failure should surface");
-    assert_eq!(
-        first_error.store_error_classification(),
-        Some(classification)
-    );
+    assert_eq!(first_error.error_classification(), Some(classification));
     assert!(matches!(first_error, RowProviderError::Store { .. }));
     let retry_error = wait_for_test_reply(group.rows().next_batch())
         .expect_err("a transaction-scoped failure should invalidate the provider");

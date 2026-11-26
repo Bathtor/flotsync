@@ -5,13 +5,13 @@ use crate::{
         BoxError,
         EncryptedLocalMemberPrivateKeys,
         EncryptedStoreSecret,
+        ErrorClassification,
+        ErrorClassificationSource,
         LocalIdentityProvisioningStore,
         LocalMemberPrivateKeysRecord,
         MemberPublicKeysRecord,
         ReplicationSecuritySecrets,
         StoreError,
-        StoreErrorClassification,
-        StoreErrorClassificationSource,
     },
     delivery::security::{LOGICAL_LOCAL_MEMBER_TABLE, LOGICAL_LOCAL_PRIVATE_KEYS_COLUMN},
 };
@@ -152,10 +152,10 @@ pub enum ProvisionLocalIdentityError {
     },
 }
 
-impl StoreErrorClassificationSource for ProvisionLocalIdentityError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for ProvisionLocalIdentityError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source } => source.store_error_classification(),
+            Self::StoreAccess { source } => source.error_classification(),
             Self::AlreadyProvisioned { .. }
             | Self::Generate { .. }
             | Self::InvalidPrivateBundle { .. }

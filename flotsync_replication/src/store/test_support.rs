@@ -2,11 +2,11 @@
 
 use crate::{
     api::{
+        ErrorClassification,
         ReplicationStore,
         ReplicationStoreReadTransaction,
         ReplicationStoreTransaction,
         StoreError,
-        StoreErrorClassification,
     },
     delivery::{
         contracts::{
@@ -28,7 +28,7 @@ use std::{
 
 /// Construct one store error with an explicit test classification.
 pub(crate) fn classified_store_error(
-    classification: StoreErrorClassification,
+    classification: ErrorClassification,
     description: &'static str,
 ) -> StoreError {
     StoreError::new(classification, std::io::Error::other(description))
@@ -40,7 +40,7 @@ pub(crate) enum ReliableDeliveryLoadFault {
     /// Report that the selected row is unexpectedly absent.
     Missing,
     /// Return a store error with the supplied classification.
-    Error(StoreErrorClassification),
+    Error(ErrorClassification),
 }
 
 /// Store wrapper providing shared observation, fault injection, and asynchronous gates for tests.
@@ -63,7 +63,7 @@ impl<S> ControlledStore<S> {
     /// Inject an error for the first read-transaction start.
     pub(crate) fn failing_first_read_transaction(
         inner: Arc<S>,
-        classification: StoreErrorClassification,
+        classification: ErrorClassification,
     ) -> Self {
         let store = Self::new(inner);
         store
@@ -76,7 +76,7 @@ impl<S> ControlledStore<S> {
     /// Inject an error for the first reliable-delivery persistence call.
     pub(crate) fn failing_first_persistence(
         inner: Arc<S>,
-        classification: StoreErrorClassification,
+        classification: ErrorClassification,
     ) -> Self {
         let store = Self::new(inner);
         store.lock_state().store_failures.push_back(classification);
@@ -93,7 +93,7 @@ impl<S> ControlledStore<S> {
     /// Inject an error for the first reliable-delivery stored-row removal.
     pub(crate) fn failing_first_removal(
         inner: Arc<S>,
-        classification: StoreErrorClassification,
+        classification: ErrorClassification,
     ) -> Self {
         let store = Self::new(inner);
         store
@@ -274,11 +274,11 @@ where
 #[derive(Default)]
 struct ControlledStoreState {
     /// Ordered read-transaction failures injected before delegating later calls.
-    read_transaction_failures: VecDeque<StoreErrorClassification>,
+    read_transaction_failures: VecDeque<ErrorClassification>,
     /// Exact work values observed at the persistence boundary.
     store_attempts: Vec<StoredReliableDeliveryWork>,
     /// Ordered persistence failures injected before delegating later calls.
-    store_failures: VecDeque<StoreErrorClassification>,
+    store_failures: VecDeque<ErrorClassification>,
     /// Message ids supplied to every full-envelope load in call order.
     full_loads: Vec<MessageId>,
     /// Ordered full-load results injected before delegating later calls.
@@ -288,7 +288,7 @@ struct ControlledStoreState {
     /// Optional observation channel notified before each full-envelope load.
     full_load_started: Option<mpsc::Sender<MessageId>>,
     /// Ordered removal failures injected before delegating later calls.
-    removal_failures: VecDeque<StoreErrorClassification>,
+    removal_failures: VecDeque<ErrorClassification>,
     /// Number of stored-row removal calls observed by this wrapper.
     removal_calls: usize,
 }

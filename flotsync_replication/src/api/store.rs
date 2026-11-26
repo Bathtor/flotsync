@@ -1,6 +1,7 @@
 //! Replication store records and transaction contracts.
 
 use super::*;
+use crate::api::STORE_UNKNOWN;
 use flotsync_data_types::OrderedSchema;
 use futures_util::FutureExt;
 use snafu::{Snafu, ensure};
@@ -995,13 +996,13 @@ pub(crate) struct DatasetTransitionReferenceMismatchError {
     current_dataset_id: DatasetId,
 }
 
-impl StoreErrorClassificationSource for DatasetTransitionReferenceMismatchError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for DatasetTransitionReferenceMismatchError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         Some(
-            StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Operation)
-                .with_class(StoreErrorClass::Contract)
-                .with_resolution(StoreErrorResolution::FixBug),
+            STORE_UNKNOWN
+                .with_scope(ErrorScope::Operation)
+                .with_class(ErrorClass::Contract)
+                .with_resolution(ErrorResolution::FixBug),
         )
     }
 }

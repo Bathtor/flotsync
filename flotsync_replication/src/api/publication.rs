@@ -4,12 +4,16 @@ use super::{
     ApiError,
     BoxError,
     DatasetId,
+    ErrorClass,
+    ErrorClassification,
+    ErrorClassificationSource,
+    ErrorOperation,
+    ErrorResolution,
+    ErrorScope,
     GroupReadToken,
     ListenerError,
     RowId,
     StoreError,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
 };
 use flotsync_core::{GroupId, versions::UpdateId};
 use snafu::prelude::*;
@@ -35,7 +39,7 @@ pub enum PublishError {
         reason: PublishRejection,
     },
     /// An operational failure prevented commit. Keep pending changes and use
-    /// the reason and any store classification to decide how to proceed.
+    /// the publication classification to decide how to proceed.
     #[snafu(display("Publication failed before commit: {reason}"))]
     FailedBeforeCommit {
         #[snafu(source)]
@@ -62,17 +66,46 @@ pub enum PublishError {
     },
 }
 
-impl StoreErrorClassificationSource for PublishError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl PublishError {
+    /// Return the classification of the publication attempt.
+    ///
+    /// Its resolution accounts for what is known about commit and listener handoff.
+    /// The underlying store error, if present, retains its own classification.
+    #[must_use]
+    pub const fn classification(&self) -> ErrorClassification {
         match self {
+            Self::NotSubmitted { .. } => PUBLISH_UNKNOWN
+                .with_scope(ErrorScope::Runtime)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Recreate),
+            Self::Rejected { reason } => reason.classification(),
             Self::FailedBeforeCommit {
                 reason: PublishFailure::Store { source },
-            }
-            | Self::OutcomeUnknown {
+            } => source
+                .classification()
+                .with_operation(ErrorOperation::Publish),
+            Self::FailedBeforeCommit {
+                reason: PublishFailure::Group { reason, .. },
+            } => reason.classification(),
+            Self::FailedBeforeCommit {
+                reason: PublishFailure::Internal,
+            } => PUBLISH_UNKNOWN,
+            Self::OutcomeUnknown {
                 source: PublishUncertainty::Commit { source },
-            } => Some(source.classification()),
-            _ => None,
+            } => RECONCILE_PUBLICATION_REQUEST.with_class(source.classification().class),
+            Self::OutcomeUnknown {
+                source: PublishUncertainty::ReplyLost,
+            } => RECONCILE_PUBLICATION_REQUEST.with_class(ErrorClass::Unavailable),
+            Self::CommittedListenerFailed { .. } => PUBLISH_UNKNOWN
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
         }
+    }
+}
+
+impl ErrorClassificationSource for PublishError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
     }
 }
 
@@ -115,6 +148,20 @@ pub enum PublishRejection {
     DeleteMissingRow { row_id: RowId },
 }
 
+impl PublishRejection {
+    /// Classify the request problem or write-base conflict that rejected the attempt.
+    const fn classification(&self) -> ErrorClassification {
+        match self {
+            Self::EmptyChanges | Self::MixedGroups { .. } => INVALID_PUBLICATION_REQUEST,
+            Self::Group { reason, .. } => reason.classification(),
+            Self::Field { reason, .. } => reason.classification(),
+            Self::ModifyDeletedRow { .. } | Self::DeleteMissingRow { .. } => {
+                PUBLICATION_CONFLICT.with_scope(ErrorScope::Record)
+            }
+        }
+    }
+}
+
 /// Reason why a publication request could not be applied to its target group.
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
@@ -152,6 +199,25 @@ pub enum PublishGroupRejection {
     NoEffectiveChanges,
 }
 
+impl PublishGroupRejection {
+    /// Classify a rejected publication that targets one group.
+    const fn classification(&self) -> ErrorClassification {
+        match self {
+            Self::UnknownGroup
+            | Self::ReadTokenGroupMismatch { .. }
+            | Self::ReadTokenMemberCountMismatch { .. }
+            | Self::UnknownDataset { .. } => INVALID_PUBLICATION_REQUEST,
+            Self::GroupNotWritable | Self::ReadTokenIncludesUnappliedUpdates => {
+                PUBLICATION_CONFLICT.with_scope(ErrorScope::Group)
+            }
+            Self::NoEffectiveChanges => PUBLISH_UNKNOWN
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::NoEffectiveChanges)
+                .with_resolution(ErrorResolution::ReviewRequest),
+        }
+    }
+}
+
 /// Reason why a field write was rejected.
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
@@ -175,6 +241,22 @@ pub enum PublishFieldRejection {
     /// The target would decrease a monotonic counter at the write base.
     #[snafu(display("The target would decrease the monotonic counter: {source}"))]
     DecreasingMonotonicCounter { source: BoxError },
+}
+
+impl PublishFieldRejection {
+    /// Classify the rejected field request using its schema and write-base constraints.
+    const fn classification(&self) -> ErrorClassification {
+        match self {
+            Self::UnknownField | Self::InvalidFieldValue { .. } | Self::MissingField => {
+                INVALID_PUBLICATION_REQUEST.with_scope(ErrorScope::Field)
+            }
+            Self::BackwardFiniteStateTransition { .. }
+            | Self::LosingTotalOrderRegisterWrite { .. }
+            | Self::DecreasingMonotonicCounter { .. } => PUBLICATION_CONFLICT
+                .with_scope(ErrorScope::Field)
+                .with_resolution(ErrorResolution::CorrectRequest),
+        }
+    }
 }
 
 /// Operational problem encountered before publication reached commit.
@@ -213,6 +295,21 @@ pub enum PublishGroupFailure {
     Replay,
 }
 
+impl PublishGroupFailure {
+    /// Classify an operational failure affecting one group's state.
+    const fn classification(&self) -> ErrorClassification {
+        let (class, resolution) = match self {
+            Self::ExhaustedUpdateIds => (ErrorClass::ResourceExhaustion, ErrorResolution::Unknown),
+            Self::InconsistentGroupState => (ErrorClass::InvalidData, ErrorResolution::Repair),
+            Self::Replay => (ErrorClass::InvalidData, ErrorResolution::Unknown),
+        };
+        PUBLISH_UNKNOWN
+            .with_scope(ErrorScope::Group)
+            .with_class(class)
+            .with_resolution(resolution)
+    }
+}
+
 /// Why the publication outcome could not be established.
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
@@ -226,4 +323,91 @@ pub enum PublishUncertainty {
     /// The request may already have committed.
     #[snafu(display("The dispatched request did not return a reply."))]
     ReplyLost,
+}
+
+/// Classification for a publication failure whose scope, class and resolution are unknown.
+const PUBLISH_UNKNOWN: ErrorClassification =
+    ErrorClassification::UNKNOWN.with_operation(ErrorOperation::Publish);
+
+/// Default classification for an invalid publication request.
+const INVALID_PUBLICATION_REQUEST: ErrorClassification = PUBLISH_UNKNOWN
+    .with_scope(ErrorScope::Request)
+    .with_class(ErrorClass::InvalidRequest)
+    .with_resolution(ErrorResolution::CorrectRequest);
+
+/// Default classification for a publication that conflicts with current state.
+const PUBLICATION_CONFLICT: ErrorClassification = PUBLISH_UNKNOWN
+    .with_class(ErrorClass::ConflictingState)
+    .with_resolution(ErrorResolution::Reconcile);
+
+/// Classification for an uncertain outcome whose requested changes may have committed.
+const RECONCILE_PUBLICATION_REQUEST: ErrorClassification = PUBLISH_UNKNOWN
+    .with_scope(ErrorScope::Request)
+    .with_resolution(ErrorResolution::Reconcile);
+
+#[cfg(test)]
+mod tests {
+    //! Recovery advice at the publication boundary.
+
+    use super::*;
+    use crate::api::STORE_UNKNOWN;
+
+    #[test]
+    fn the_same_store_failure_needs_contextual_recovery_advice() {
+        let store_failure = || {
+            let classification = STORE_UNKNOWN
+                .with_scope(ErrorScope::Transaction)
+                .with_class(ErrorClass::ConcurrentAccess)
+                .with_resolution(ErrorResolution::Retry);
+            StoreError::new(classification, std::io::Error::other("injected contention"))
+        };
+        let store = store_failure();
+        let before_commit = PublishError::FailedBeforeCommit {
+            reason: PublishFailure::Store {
+                source: store_failure(),
+            },
+        };
+        let at_commit = PublishError::OutcomeUnknown {
+            source: PublishUncertainty::Commit {
+                source: store_failure(),
+            },
+        };
+
+        let expected_store = store.classification();
+        let cases: [(&dyn ErrorClassificationSource, ErrorClassification); 3] = [
+            (&store, expected_store),
+            (
+                &before_commit,
+                expected_store.with_operation(ErrorOperation::Publish),
+            ),
+            (
+                &at_commit,
+                expected_store
+                    .with_operation(ErrorOperation::Publish)
+                    .with_scope(ErrorScope::Request)
+                    .with_resolution(ErrorResolution::Reconcile),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.error_classification(), Some(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn lost_reply_requires_recovery_before_repeating_publication() {
+        let error = PublishError::OutcomeUnknown {
+            source: PublishUncertainty::ReplyLost,
+        };
+        let classification = error.classification();
+        assert_eq!(classification.scope, ErrorScope::Request);
+        assert_eq!(classification.resolution, ErrorResolution::Reconcile);
+    }
+
+    #[test]
+    fn internal_failure_requires_conservative_recovery() {
+        let error = PublishError::FailedBeforeCommit {
+            reason: PublishFailure::Internal,
+        };
+        assert_eq!(error.classification().resolution, ErrorResolution::Unknown);
+    }
 }

@@ -752,12 +752,12 @@ mod tests {
     use crate::{
         api::{
             DatasetRowPageMetadata,
+            ErrorClassificationSource as _,
             PreviousRowAbsence,
             ReplicationStateRowBatch,
             ReplicationStateRowTransitionBatch,
+            STORE_UNKNOWN,
             SchemaSource,
-            StoreErrorClassification,
-            StoreErrorClassificationSource as _,
         },
         runtime::{
             in_memory::LocalDataset,
@@ -933,7 +933,7 @@ mod tests {
     /// Build one test store error for provider propagation checks.
     fn test_store_error() -> StoreError {
         StoreError::new(
-            StoreErrorClassification::UNKNOWN,
+            STORE_UNKNOWN,
             std::io::Error::other("injected activation scan failure"),
         )
     }
@@ -1086,10 +1086,7 @@ mod tests {
         let Err(error) = result else {
             panic!("row scan failure must reach the listener provider");
         };
-        assert_eq!(
-            error.store_error_classification(),
-            Some(StoreErrorClassification::UNKNOWN)
-        );
+        assert_eq!(error.error_classification(), Some(STORE_UNKNOWN));
         assert!(matches!(error, RowProviderError::Store { .. }));
         drop(provider);
 
@@ -1156,10 +1153,7 @@ mod tests {
         let Err(error) = result else {
             panic!("transition scan failure must reach the listener provider");
         };
-        assert_eq!(
-            error.store_error_classification(),
-            Some(StoreErrorClassification::UNKNOWN)
-        );
+        assert_eq!(error.error_classification(), Some(STORE_UNKNOWN));
         assert!(matches!(error, RowProviderError::Store { .. }));
         drop(provider);
 

@@ -63,6 +63,10 @@ use crate::{
         DatasetRowsQuery,
         DatasetUpdateRecord,
         EncryptedGroupSecurityMaterial,
+        ErrorClass,
+        ErrorClassification,
+        ErrorResolution,
+        ErrorScope,
         GroupDatasetSchemaRef,
         GroupInvitation,
         GroupInvitationPolicy,
@@ -149,13 +153,10 @@ use crate::{
         RowMutation,
         RowProviderError,
         STORE_EXTERNAL_UNCLASSIFIED_SNAFU,
+        STORE_UNKNOWN,
         SchemaSource,
         SnapshotRef,
         StoreError,
-        StoreErrorClass,
-        StoreErrorClassification,
-        StoreErrorResolution,
-        StoreErrorScope,
         StoreSecretCryptoVersion,
         StoreSecretKeyId,
         StoreTransactionId,
@@ -402,8 +403,8 @@ struct FailingStoreControlState {
     read_transaction_failure: ReadTransactionFailure,
     fail_next_read_release: bool,
     read_release_count: usize,
-    snapshot_scan_failures: VecDeque<StoreErrorClassification>,
-    replication_update_load_failures: VecDeque<StoreErrorClassification>,
+    snapshot_scan_failures: VecDeque<ErrorClassification>,
+    replication_update_load_failures: VecDeque<ErrorClassification>,
     replication_update_load_count: usize,
     replication_update_load_requests: Vec<ReplicationUpdateLoadRequest>,
     /// Optional deterministic replacement for all-groups reads in malformed-store tests.
@@ -493,14 +494,14 @@ impl<S> FailingStore<S> {
     }
 
     /// Fail the next snapshot scan with the selected store classification.
-    fn fail_next_snapshot_scan(&self, classification: StoreErrorClassification) {
+    fn fail_next_snapshot_scan(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control)
             .snapshot_scan_failures
             .push_back(classification);
     }
 
     /// Fail the next replication-update range load with the selected classification.
-    fn fail_next_replication_update_load(&self, classification: StoreErrorClassification) {
+    fn fail_next_replication_update_load(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control)
             .replication_update_load_failures
             .push_back(classification);
@@ -969,11 +970,7 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             Some(ExactUpdateLoadFault::Missing) => futures_util::future::ready(Ok(None)).boxed(),
             Some(ExactUpdateLoadFault::StoreError) => {
                 let source = std::io::Error::other("failing store rejected an exact update lookup");
-                futures_util::future::ready(Err(StoreError::new(
-                    StoreErrorClassification::UNKNOWN,
-                    source,
-                )))
-                .boxed()
+                futures_util::future::ready(Err(StoreError::new(STORE_UNKNOWN, source))).boxed()
             }
             None => self
                 .inner
@@ -2214,7 +2211,7 @@ fn injected_update_page_failure_clears_batch_and_invalidates_cursor() {
     let mut control_state = FailingStoreControlState::default();
     control_state
         .replication_update_load_failures
-        .push_back(StoreErrorClassification::UNKNOWN);
+        .push_back(STORE_UNKNOWN);
     let control = Mutex::new(control_state);
     let query =
         ReplicationUpdatesQuery::new(GroupId(Uuid::from_u128(45)), ReplicationUpdateFilter::All);

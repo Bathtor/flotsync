@@ -1,7 +1,7 @@
 //! Local change publication, snapshots, and rebase scenarios.
 
 use super::*;
-use crate::api::StoreErrorClassificationSource;
+use crate::api::{ErrorClass, ErrorOperation, ErrorResolution, ErrorScope, STORE_UNKNOWN};
 use flotsync_data_types::{Direction, OperationError, PrimitiveType};
 use kompact::prelude::Fulfillable;
 use std::{assert_matches, error::Error};
@@ -96,6 +96,10 @@ fn publish_changes_rejects_a_read_token_for_another_group() {
         }],
     }))
     .expect_err("a group token must not authorise publication to another group");
+    assert_eq!(
+        error.classification().resolution,
+        ErrorResolution::CorrectRequest
+    );
 
     assert_matches!(
         error,
@@ -265,7 +269,6 @@ fn publish_changes_distinguishes_write_failure_from_commit_error() {
         }],
     };
     let initial_events = fixture.listener.captured_data_changes();
-
     fixture
         .store
         .fail_next_apply_dataset_row_patch(row_id.dataset_id.clone());
@@ -274,13 +277,13 @@ fn publish_changes_distinguishes_write_failure_from_commit_error() {
     assert_matches!(
         &error,
         PublishError::FailedBeforeCommit {
-            reason: PublishFailure::Store { .. },
+            reason: PublishFailure::Store { source },
             ..
-        }
+        } if source.classification() == STORE_UNKNOWN
     );
     assert_eq!(
-        error.store_error_classification(),
-        Some(StoreErrorClassification::UNKNOWN)
+        error.classification(),
+        STORE_UNKNOWN.with_operation(ErrorOperation::Publish)
     );
     assert_eq!(group_read_token(runtime, group_id), read_token);
 
@@ -290,13 +293,12 @@ fn publish_changes_distinguishes_write_failure_from_commit_error() {
     assert_matches!(
         &error,
         PublishError::OutcomeUnknown {
-            source: PublishUncertainty::Commit { .. }
-        }
+            source: PublishUncertainty::Commit { source }
+        } if source.classification() == STORE_UNKNOWN
     );
-    assert_eq!(
-        error.store_error_classification(),
-        Some(StoreErrorClassification::UNKNOWN)
-    );
+    let classification = error.classification();
+    assert_eq!(classification.scope, ErrorScope::Request);
+    assert_eq!(classification.resolution, ErrorResolution::Reconcile);
     assert_eq!(
         snapshot_string_field(
             fixture.store.as_ref(),
@@ -325,6 +327,10 @@ fn publish_changes_reports_listener_failure_after_local_commit() {
         }],
     }))
     .expect_err("listener failure should withhold the receipt");
+    let classification = error.classification();
+    assert_eq!(classification.scope, ErrorScope::ApplicationView);
+    assert_eq!(classification.class, ErrorClass::Unknown);
+    assert_eq!(classification.resolution, ErrorResolution::Reconcile);
     let PublishError::CommittedListenerFailed {
         update_id,
         read_token,
@@ -412,6 +418,7 @@ fn publish_changes_reports_unavailable_handle_before_submission() {
     wait_for_test_reply(fixture.runtime.shutdown()).expect("runtime should shut down");
     let error = wait_for_test_reply(fixture.runtime.publish_changes(request))
         .expect_err("a shut-down runtime cannot dispatch");
+    assert_eq!(error.classification().resolution, ErrorResolution::Recreate);
     assert_matches!(
         error,
         PublishError::NotSubmitted {
@@ -450,6 +457,10 @@ fn publish_changes_distinguishes_no_operations_from_no_visible_rows() {
         changes: vec![upsert],
     }))
     .expect_err("an identical upsert should produce no operations");
+    assert_eq!(
+        error.classification().resolution,
+        ErrorResolution::ReviewRequest
+    );
     assert_matches!(error, PublishError::Rejected {
         reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::NoEffectiveChanges }, ..
     } if rejected_group == group_id);
@@ -706,6 +717,10 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
         }],
     }))
     .expect_err("read-only group should reject publication");
+    assert_eq!(
+        error.classification().resolution,
+        ErrorResolution::Reconcile
+    );
     assert_matches!(
         error,
         PublishError::Rejected { reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::GroupNotWritable }, .. }

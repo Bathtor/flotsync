@@ -33,6 +33,7 @@ use std::{
     sync::Arc,
 };
 
+pub mod error_classification;
 mod errors;
 mod ids;
 mod paging;
@@ -43,6 +44,7 @@ pub mod security;
 pub mod store_error;
 mod update_paging;
 
+pub use error_classification::*;
 pub use errors::*;
 pub use flotsync_data_types::{
     Decode,

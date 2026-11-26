@@ -4,14 +4,14 @@ use crate::{
         BoxError,
         EncryptedGroupSecurityMaterial,
         EncryptedStoreSecret,
+        ErrorClassification,
+        ErrorClassificationSource,
         GroupMemberKeys,
         LocalMemberPrivateKeysRecord,
         MemberKeyId,
         MemberPublicKeysRecord,
         PermissionDenialReason,
         StoreError,
-        StoreErrorClassification,
-        StoreErrorClassificationSource,
         StoreSecretKeyId,
         security::{
             AssessPublicKeyBundleRequest,
@@ -319,11 +319,11 @@ impl DeliverySecurityError {
     }
 }
 
-impl StoreErrorClassificationSource for DeliverySecurityError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for DeliverySecurityError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
-            Self::SecurityStore { source } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
+            Self::SecurityStore { source } => source.error_classification(),
             Self::MissingLocalPrivateKeys { .. }
             | Self::MissingGroupSecurity { .. }
             | Self::GroupSetupKeyMismatch { .. }

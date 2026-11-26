@@ -2,6 +2,8 @@
 
 use crate::api::{
     AuthorityScope,
+    ErrorClassification,
+    ErrorClassificationSource,
     MemberKeyId,
     MemberKeyTrustEvidenceKind,
     MemberKeyTrustEvidenceRecord,
@@ -14,8 +16,6 @@ use crate::api::{
     ReplicationStoreReadTransaction,
     ReplicationStoreTransaction,
     StoreError,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
     TrustPolicy,
     security::{
         AssessPublicKeyBundleRequest,
@@ -481,10 +481,10 @@ pub(crate) enum SecurityStoreError {
     },
 }
 
-impl StoreErrorClassificationSource for SecurityStoreError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for SecurityStoreError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
             Self::NoPermittedMemberPublicKeys { .. }
             | Self::MemberKeyPublicKeysUnavailable { .. }
             | Self::ExactMemberKeyPublicKeysUnavailable { .. }

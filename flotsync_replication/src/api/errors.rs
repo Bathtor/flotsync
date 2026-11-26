@@ -1,7 +1,8 @@
 use super::{
+    ErrorClassification,
+    ErrorClassificationSource,
+    ErrorOperation,
     StoreError,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
     StoreSecretKeyId,
 };
 use flotsync_core::{ApplicationId, GroupId, MemberIdentity, membership::GroupMembersError};
@@ -49,7 +50,7 @@ pub enum RowProviderError {
     #[snafu(display("Row provider store operation failed [{classification}]: {source}"))]
     Store {
         /// Typed store classification retained before boxing the concrete source.
-        classification: StoreErrorClassification,
+        classification: ErrorClassification,
         /// Concrete store error retained for diagnostics and downcasting.
         source: BoxError,
     },
@@ -68,8 +69,8 @@ impl RowProviderError {
     }
 }
 
-impl StoreErrorClassificationSource for RowProviderError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for RowProviderError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::Store { classification, .. } => Some(*classification),
             Self::ProviderExternal { .. } | Self::ProviderFailed => None,
@@ -102,7 +103,7 @@ pub enum ApiError {
     #[snafu(display("Replication API store operation failed [{classification}]: {source}"))]
     StoreExternal {
         /// Typed store classification retained before boxing the concrete source.
-        classification: StoreErrorClassification,
+        classification: ErrorClassification,
         /// Concrete operation error retained for diagnostics and downcasting.
         source: BoxError,
     },
@@ -128,14 +129,16 @@ pub enum ApiError {
 impl ApiError {
     /// Box one error while preserving an explicitly exposed store classification.
     ///
-    /// Call sites opt into this conversion only for error types whose store-bearing variants
-    /// should remain programmatically visible. An unclassified source remains an ordinary
-    /// [`Self::ApiExternal`] error; it is not assigned an unknown store classification.
+    /// Sources classified as store failures become [`Self::StoreExternal`].
+    /// All other sources become [`Self::ApiExternal`].
     pub(crate) fn from_store_classification_source<E>(source: E) -> Self
     where
-        E: StoreErrorClassificationSource + Into<BoxError>,
+        E: ErrorClassificationSource + Into<BoxError>,
     {
-        if let Some(classification) = source.store_error_classification() {
+        let store_classification = source
+            .error_classification()
+            .filter(|classification| classification.operation == ErrorOperation::Store);
+        if let Some(classification) = store_classification {
             // Snapshot the small classification at this type-erasure boundary so this variant is
             // always classified while `BoxError` retains ordinary Snafu sourcing and downcasting.
             Self::StoreExternal {
@@ -150,8 +153,8 @@ impl ApiError {
     }
 }
 
-impl StoreErrorClassificationSource for ApiError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for ApiError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::StoreExternal { classification, .. } => Some(*classification),
             Self::ApiExternal { .. }
@@ -171,7 +174,7 @@ pub enum LoadSecurityError {
     #[snafu(display("Failed to access replication security records [{classification}]: {source}"))]
     StoreAccess {
         /// Typed classification retained before boxing the internal security wrapper.
-        classification: StoreErrorClassification,
+        classification: ErrorClassification,
         /// Concrete security-loading error retained for diagnostics and downcasting.
         source: BoxError,
     },
@@ -265,8 +268,8 @@ pub enum LoadSecurityError {
     },
 }
 
-impl StoreErrorClassificationSource for LoadSecurityError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for LoadSecurityError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::StoreAccess { classification, .. } => Some(*classification),
             Self::LocalStoreSecret { .. }
@@ -326,11 +329,11 @@ pub enum LoadError {
     SynchronisationIncomplete { application_id: ApplicationId },
 }
 
-impl StoreErrorClassificationSource for LoadError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for LoadError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
-            Self::Security { source, .. } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
+            Self::Security { source, .. } => source.error_classification(),
             Self::MissingBuilderInputs { .. }
             | Self::Runtime { .. }
             | Self::Unavailable { .. }
@@ -342,7 +345,7 @@ impl StoreErrorClassificationSource for LoadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{StoreErrorClass, StoreErrorResolution, StoreErrorScope};
+    use crate::api::{ErrorClass, ErrorResolution, ErrorScope, STORE_UNKNOWN};
     use std::{error::Error as StdError, fmt};
 
     /// Test error which explicitly reports that it has no store classification.
@@ -357,18 +360,18 @@ mod tests {
 
     impl StdError for UnclassifiedError {}
 
-    impl StoreErrorClassificationSource for UnclassifiedError {
-        fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+    impl ErrorClassificationSource for UnclassifiedError {
+        fn error_classification(&self) -> Option<ErrorClassification> {
             None
         }
     }
 
     /// Return one distinctive classification used to verify wrapper delegation.
-    fn test_classification() -> StoreErrorClassification {
-        StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Record)
-            .with_class(StoreErrorClass::InvalidData)
-            .with_resolution(StoreErrorResolution::Repair)
+    fn test_classification() -> ErrorClassification {
+        STORE_UNKNOWN
+            .with_scope(ErrorScope::Record)
+            .with_class(ErrorClass::InvalidData)
+            .with_resolution(ErrorResolution::Repair)
     }
 
     /// Build one classified store source without depending on a concrete backend.
@@ -381,16 +384,14 @@ mod tests {
 
     #[test]
     fn explicit_api_conversion_preserves_classification_and_concrete_source() {
-        let error = ApiError::from_store_classification_source(test_store_error());
+        let source = test_store_error();
+        let classification = source.classification();
+        let expected_display =
+            format!("Replication API store operation failed [{classification}]: {source}");
+        let error = ApiError::from_store_classification_source(source);
 
-        assert_eq!(
-            error.store_error_classification(),
-            Some(test_classification())
-        );
-        assert_eq!(
-            error.to_string(),
-            "Replication API store operation failed [RX400PX]: Replication store failed [RX400PX]: injected classified store failure"
-        );
+        assert_eq!(error.error_classification(), Some(test_classification()));
+        assert_eq!(error.to_string(), expected_display);
         match error {
             ApiError::StoreExternal {
                 classification,
@@ -407,7 +408,7 @@ mod tests {
     fn explicit_api_conversion_does_not_invent_an_unknown_classification() {
         let error = ApiError::from_store_classification_source(UnclassifiedError);
 
-        assert_eq!(error.store_error_classification(), None);
+        assert_eq!(error.error_classification(), None);
         match error {
             ApiError::ApiExternal { source } => {
                 assert!(source.downcast_ref::<UnclassifiedError>().is_some());
@@ -420,10 +421,7 @@ mod tests {
     fn row_provider_store_conversion_exposes_classification_and_source() {
         let error = RowProviderError::from_store_error(test_store_error());
 
-        assert_eq!(
-            error.store_error_classification(),
-            Some(test_classification())
-        );
+        assert_eq!(error.error_classification(), Some(test_classification()));
         match error {
             RowProviderError::Store {
                 classification,
@@ -447,9 +445,6 @@ mod tests {
             source: Box::new(security_error),
         };
 
-        assert_eq!(
-            error.store_error_classification(),
-            Some(test_classification())
-        );
+        assert_eq!(error.error_classification(), Some(test_classification()));
     }
 }

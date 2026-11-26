@@ -11,6 +11,8 @@ use crate::{
         DatasetRowTransitionQuery,
         DatasetRowsQuery,
         DatasetUpdateRecord,
+        ErrorClass,
+        ErrorClassificationSource as _,
         GroupDatasetSchemaRef,
         GroupInvitation,
         GroupSchema,
@@ -32,8 +34,6 @@ use crate::{
         RequestedDatasetRowView,
         RequestedDatasetRowsQuery,
         SnapshotRef,
-        StoreErrorClass,
-        StoreErrorClassificationSource as _,
         VecPageBatch,
         current_slice_placeholder_group_security_material,
     },
@@ -383,14 +383,14 @@ fn sqlite_store_close_is_idempotent_and_rejects_new_operations() {
         .expect_err("cached identity access should be rejected after close");
     assert_eq!(
         identity_error.classification().class,
-        StoreErrorClass::Unavailable
+        ErrorClass::Unavailable
     );
     let Err(transaction_error) = wait_for_store_future(store.begin_read_transaction()) else {
         panic!("new transactions should be rejected after close");
     };
     assert_eq!(
         transaction_error.classification().class,
-        StoreErrorClass::Unavailable
+        ErrorClass::Unavailable
     );
 }
 
@@ -492,14 +492,14 @@ fn sqlite_operation_futures_check_lifecycle_when_polled() {
             .expect_err("cached access should observe closure when polled");
         assert_eq!(
             identity_error.classification().class,
-            StoreErrorClass::Unavailable
+            ErrorClass::Unavailable
         );
         let Err(transaction_error) = new_transaction.await else {
             panic!("transaction future should observe closure when polled");
         };
         assert_eq!(
             transaction_error.classification().class,
-            StoreErrorClass::Unavailable
+            ErrorClass::Unavailable
         );
 
         blocking_transaction
@@ -520,7 +520,7 @@ fn sqlite_store_provisioner_close_is_idempotent_and_rejects_new_operations() {
 
     let error = wait_for_store_future(provisioner.local_member_identity())
         .expect_err("provisioning operations should be rejected after close");
-    assert_eq!(error.classification().class, StoreErrorClass::Unavailable);
+    assert_eq!(error.classification().class, ErrorClass::Unavailable);
 }
 
 #[test]
@@ -1890,10 +1890,7 @@ fn sqlite_store_rejects_mismatched_row_patch_schema_context() {
     .expect_err("mismatched context dataset should fail before empty-patch handling");
     wait_for_store_future(transaction.rollback()).expect("transaction should roll back");
 
-    assert_eq!(
-        group_error.classification().class,
-        StoreErrorClass::Contract
-    );
+    assert_eq!(group_error.classification().class, ErrorClass::Contract);
     assert_sqlite_store_error(&group_error, |error| {
         matches!(
             error,
@@ -1908,10 +1905,7 @@ fn sqlite_store_rejects_mismatched_row_patch_schema_context() {
                 && patch_dataset == &dataset_id
         )
     });
-    assert_eq!(
-        dataset_error.classification().class,
-        StoreErrorClass::Contract
-    );
+    assert_eq!(dataset_error.classification().class, ErrorClass::Contract);
     assert_sqlite_store_error(&dataset_error, |error| {
         matches!(
             error,
@@ -3250,10 +3244,10 @@ fn sqlite_store_transition_scan_reports_missing_dataset_and_exact_limit_exhausti
     assert!(empty_cursor.is_exhausted());
     assert_eq!(
         mismatch
-            .store_error_classification()
+            .error_classification()
             .expect("query mismatch should remain classified")
             .class,
-        StoreErrorClass::Contract
+        ErrorClass::Contract
     );
 }
 

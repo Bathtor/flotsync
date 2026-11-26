@@ -1,6 +1,8 @@
 use crate::{
     api::{
         DatasetId,
+        ErrorClassification,
+        ErrorClassificationSource,
         ListenerError,
         PublishError,
         PublishFailure,
@@ -12,8 +14,6 @@ use crate::{
         ReplicationUpdateRecord,
         RowId,
         StoreError,
-        StoreErrorClassification,
-        StoreErrorClassificationSource,
     },
     codecs::messages::RuntimeMessageError,
     delivery::security::DeliverySecurityError,
@@ -135,11 +135,11 @@ pub(crate) enum AcceptMigrationError {
     },
 }
 
-impl StoreErrorClassificationSource for AcceptMigrationError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for AcceptMigrationError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::PrepareTarget { source } => source.store_error_classification(),
-            Self::StoreAccess { source } => source.store_error_classification(),
+            Self::PrepareTarget { source } => source.error_classification(),
+            Self::StoreAccess { source } => source.error_classification(),
             Self::Lifecycle { .. } => None,
         }
     }
@@ -165,10 +165,10 @@ pub(super) enum CreateGroupError {
     BuildGroupSetup { source: RuntimeMessageError },
 }
 
-impl StoreErrorClassificationSource for CreateGroupError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for CreateGroupError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::Security { source } => source.store_error_classification(),
+            Self::Security { source } => source.error_classification(),
             Self::EmptyGroupName
             | Self::LocalMemberMissing { .. }
             | Self::CreatorNotInMembers { .. }
@@ -198,10 +198,10 @@ pub(super) enum SummaryError {
     },
 }
 
-impl StoreErrorClassificationSource for SummaryError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for SummaryError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
             Self::UnknownGroup { .. }
             | Self::GroupClosed { .. }
             | Self::TargetNotInGroup { .. } => None,
@@ -267,12 +267,12 @@ pub(crate) enum GroupInstallError {
     },
 }
 
-impl StoreErrorClassificationSource for GroupInstallError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for GroupInstallError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreGroup { source, .. } => source.store_error_classification(),
+            Self::StoreGroup { source, .. } => source.error_classification(),
             #[cfg(any(test, feature = "test-support"))]
-            Self::TestGroupSecurity { source, .. } => source.store_error_classification(),
+            Self::TestGroupSecurity { source, .. } => source.error_classification(),
             Self::ConflictingExistingGroup { .. }
             | Self::DuplicateStoredGroup { .. }
             | Self::InstallMissingLocalMember { .. }
@@ -316,12 +316,12 @@ pub(super) enum RuntimeStartupError {
     },
 }
 
-impl StoreErrorClassificationSource for RuntimeStartupError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for RuntimeStartupError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreStartup { source, .. } => source.store_error_classification(),
-            Self::InvalidGroup { source, .. } => source.store_error_classification(),
-            Self::PendingGroupActivationResume { source } => source.store_error_classification(),
+            Self::StoreStartup { source, .. } => source.error_classification(),
+            Self::InvalidGroup { source, .. } => source.error_classification(),
+            Self::PendingGroupActivationResume { source } => source.error_classification(),
             Self::ReplayPendingDecision { .. }
             | Self::PendingGroupActivationResumeUnsupported { .. } => None,
         }
@@ -386,13 +386,13 @@ pub(crate) enum ChangeGroupMembershipError {
     NotifyListener { source: ListenerError },
 }
 
-impl StoreErrorClassificationSource for ChangeGroupMembershipError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for ChangeGroupMembershipError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::InvalidPersistedGroup { source, .. } => source.store_error_classification(),
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
-            Self::Security { source } => source.store_error_classification(),
-            Self::ActivateGroup { source } => source.store_error_classification(),
+            Self::InvalidPersistedGroup { source, .. } => source.error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
+            Self::Security { source } => source.error_classification(),
+            Self::ActivateGroup { source } => source.error_classification(),
             Self::EmptyGroupName
             | Self::NilGroupId
             | Self::UnknownGroup { .. }
@@ -490,14 +490,14 @@ impl GroupActivationError {
     }
 }
 
-impl StoreErrorClassificationSource for GroupActivationError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for GroupActivationError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::InvalidPersistedGroup { source, .. } | Self::InstallGroup { source, .. } => {
-                source.store_error_classification()
+                source.error_classification()
             }
             Self::StoreAccess { source, .. } | Self::PostCommitStoreAccess { source, .. } => {
-                source.store_error_classification()
+                source.error_classification()
             }
             Self::MissingGroupMaterial { .. }
             | Self::UnsupportedInitialSnapshot { .. }
@@ -890,16 +890,16 @@ pub(crate) enum InboundDeliveryError {
     NotifyListener { source: ListenerError },
 }
 
-impl StoreErrorClassificationSource for InboundDeliveryError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for InboundDeliveryError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::GroupSetupSecurity { source } => source.store_error_classification(),
-            Self::AcceptMigration { source } => source.store_error_classification(),
+            Self::GroupSetupSecurity { source } => source.error_classification(),
+            Self::AcceptMigration { source } => source.error_classification(),
             Self::InstallGroupSetup { source, .. } | Self::InvalidPersistedGroup { source, .. } => {
-                source.store_error_classification()
+                source.error_classification()
             }
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
-            Self::PendingGroupActivation { source } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
+            Self::PendingGroupActivation { source } => source.error_classification(),
             Self::DecodeMessage { .. }
             | Self::UnexpectedReliableMessage
             | Self::ReliableMessageGroupMismatch { .. }
@@ -994,14 +994,14 @@ pub(crate) enum InboundFailureAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{StoreErrorClass, StoreErrorResolution, StoreErrorScope};
+    use crate::api::{ErrorClass, ErrorOperation, ErrorResolution, ErrorScope, STORE_UNKNOWN};
 
     /// Build one classified store error for wrapper-delegation tests.
     fn test_store_error() -> StoreError {
-        let classification = StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Connection)
-            .with_class(StoreErrorClass::Unavailable)
-            .with_resolution(StoreErrorResolution::WaitForResume);
+        let classification = STORE_UNKNOWN
+            .with_scope(ErrorScope::Connection)
+            .with_class(ErrorClass::Unavailable)
+            .with_resolution(ErrorResolution::WaitForResume);
         StoreError::new(
             classification,
             std::io::Error::other("injected runtime store failure"),
@@ -1018,12 +1018,12 @@ mod tests {
             .expect_err("injected security failure should remain an error");
 
         assert_eq!(
-            create_error.store_error_classification(),
+            create_error.error_classification(),
             Some(
-                StoreErrorClassification::UNKNOWN
-                    .with_scope(StoreErrorScope::Connection)
-                    .with_class(StoreErrorClass::Unavailable)
-                    .with_resolution(StoreErrorResolution::WaitForResume)
+                STORE_UNKNOWN
+                    .with_scope(ErrorScope::Connection)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::WaitForResume)
             )
         );
     }
@@ -1042,7 +1042,10 @@ mod tests {
                 location: std::panic::Location::caller(),
             },
         );
-        assert_eq!(error.store_error_classification(), None);
+        assert_eq!(
+            error.error_classification(),
+            Some(ErrorClassification::UNKNOWN.with_operation(ErrorOperation::Publish))
+        );
         assert!(matches!(
             error,
             PublishError::FailedBeforeCommit {
