@@ -1717,12 +1717,15 @@ fn runtime_shutdown_is_graceful_idempotent_and_marks_runtime_unavailable() {
     let builder = runtime_builder(app_alice_id(), store.clone(), listener);
     let runtime = load_runtime(builder);
 
-    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down gracefully");
-    wait_for_test_reply(runtime.shutdown()).expect("second shutdown should be a no-op");
-
-    let error = wait_for_test_reply(runtime.local_public_key_bundle())
-        .expect_err("runtime API should be unavailable after shutdown");
+    let other_handle = runtime.clone();
+    let shutdown = runtime.shutdown();
+    let error = wait_for_test_reply(other_handle.local_public_key_bundle())
+        .expect_err("runtime API should be unavailable before polling the shutdown future");
     assert!(matches!(error, ApiError::RuntimeUnavailable));
+
+    drop(shutdown);
+    wait_for_test_reply(other_handle.shutdown()).expect("runtime should shut down gracefully");
+    wait_for_test_reply(runtime.shutdown()).expect("later shutdown should return the same success");
 }
 
 #[test]

@@ -1,10 +1,38 @@
 id = "01a20920-42bb-75f2-915c-258f3556d318"
 ref = "flotsync-ucd"
 title = "Define the public shutdown completion guarantee"
-body = "A7. Document shared-handle availability during shutdown, cleanup errors and which completion permits closing the caller-owned store. Today a concurrent second shutdown can return success while the first is still cleaning up. Align the intended barrier and error semantics across clones with flotsync-zop.23, which owns concurrent shutdown implementation. Verify concurrent, repeated and failed shutdown through the public API."
-status = "open"
+body = """
+## Public contract
+
+Keep the asynchronous ReplicationApi::shutdown signature returning Result<(), ApiError>. Today the first caller takes the host out of the shared handle, so a second clone can report success while cleanup is running or after cleanup failed. All clones should observe the terminal result of one shutdown attempt.
+
+Calling shutdown immediately closes admission to new work requiring live runtime resources across all clones. Reject that work with RuntimeUnavailable. The returned future observes the shutdown result, and shutdown starts even when the future is never polled. Concurrent shutdown callers wait for cleanup. Later callers receive the same success or failure. Ok(()) confirms graceful shutdown and release of runtime store access. After Err the application may also close its store, accepting failures from runtime operations still unwinding. Document that application-held read providers remain the caller’s responsibility.
+
+## Implementation
+
+Replace the optional lifecycle with Running, which owns the live resources, and Shutdown, which holds a shared future retaining the terminal result. On the first call to shutdown(), take the lifecycle write lock, transfer the host to a shutdown task and install its shared completion before releasing the lock. Subsequent callers clone that completion under the lock. Construct the result future after the synchronous transition so it can await completion outside the lock. On a poisoned lifecycle lock, recover the guard for teardown as Drop already does, and start or join the existing attempt according to the state.
+
+Drive host cleanup as a detached task on the async-std executor, independently of both the callers and the Kompact system being stopped. Keep the blocking pool available for synchronous work the shutdown future relies on, including Kompact scheduler shutdown. Dropping or timing out any or all waiters leaves the task running. Share its result internally as Result<(), Arc<RuntimeHostError>> and map the retained error to ApiError::ApiExternal for each caller, preserving the original cause.
+
+## Verification
+
+Extend the public real-host test to call shutdown, check another handle rejects new work before polling the result, drop the first future unpolled and observe completion through a subsequent call. Run it with BLOCKING_MAX_THREADS=1 to verify that host cleanup leaves the blocking worker free. For the concurrent case, initialise the private lifecycle in Shutdown with a shared future backed by a one-shot channel. Through the public shutdown method, poll two clones and assert both are pending, drop the first waiter, then send the result. Use the captured Kompact test logger directly. After fulfilling the one-shot, check that the remaining waiter and a later caller both immediately observe that result. Exercise success and failure. This requires only test-side control of the future. Omit host pause infrastructure, timing-based assertions and a dedicated integration test of worker progress with zero waiters.
+
+## Scope and estimate
+
+This issue owns the handle, public contract and regression coverage. P0 flotsync-wl2 tracks type-level signalling for operations that start eagerly. flotsync-zop.23 owns host-level draining of in-flight work, hung listener handling and the conditions under which graceful shutdown fails. Estimate 60–105 edited lines for lifecycle and result sharing, 15–30 for documentation and 25–45 for tests, totalling 100–180 lines."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 3
+assignee = "Codex"
 parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
 created_at = "2026-11-23T15:57:18.90731Z"
-updated_at = "2026-11-23T15:57:18.97767Z"
+updated_at = "2026-11-27T09:21:05.814358Z"
+closed_at = "2026-11-27T09:21:05.814358Z"
+
+[[comments]]
+id = "01a21c4e-f316-73a1-a7fb-7d9815f42fc2"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-27T09:21:05.814358Z"

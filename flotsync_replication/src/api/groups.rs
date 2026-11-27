@@ -974,13 +974,23 @@ pub trait ReplicationApi: Send + Sync {
 
     /// Shut this runtime down gracefully.
     ///
-    /// Shutdown stops the live replication components in dependency order and
-    /// then shuts down the underlying runtime system. After shutdown starts,
-    /// other API calls on any clone of this runtime handle report
-    /// [`ApiError::RuntimeUnavailable`]. Calling shutdown again after a
-    /// previous shutdown completed is a no-op. Once this future completes, the
-    /// application may close its replication store, provided it has also
-    /// finished or dropped outstanding providers which may retain store reads.
+    /// Calling this method immediately closes admission to new work on all clones of
+    /// this handle and starts cleanup. Calls that require the live runtime report
+    /// [`ApiError::RuntimeUnavailable`], which an operation-specific error may wrap.
+    /// Cleanup stops the live replication components in dependency order and then
+    /// shuts down the underlying runtime system.
+    ///
+    /// The returned future observes the shared result. Cleanup runs even if
+    /// callers never poll their futures or drop them before completion.
+    ///
+    /// The application may close its replication store after either result, once it has
+    /// finished with or dropped any application-held providers that retain store reads.
+    /// `Ok(())` confirms that the runtime has finished using the store. If shutdown returns an
+    /// error, operations still unwinding in the runtime may fail when accessing the closed store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::ApiExternal`] if graceful shutdown fails.
     fn shutdown(&self) -> BoxFuture<'_, Result<(), ApiError>>;
 
     /// Return the local member's shareable identity-free public key bundle.

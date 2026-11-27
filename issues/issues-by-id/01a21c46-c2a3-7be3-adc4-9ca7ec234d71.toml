@@ -1,0 +1,9 @@
+id = "01a21c46-c2a3-7be3-adc4-9ca7ec234d71"
+ref = "flotsync-l7j"
+title = "Expose the authenticated author on invitation and migration proposal APIs"
+body = "MaintainRS needs to identify who invited the local member or proposed a successor when presenting a membership review. The protocol requires the authenticated group setup sender at index zero in the proposed membership. Provide a documented public author accessor or field on GroupInvitation and MigrationProposal, usable for both live and replayed decisions. Cover ordinary invitations, migration invitations and existing-member proposals. Consumers should be able to obtain the verified identity without indexing proposed_members themselves. Requested by maintain-rs-m5t.11.3."
+status = "open"
+type = "feature"
+priority = 1
+created_at = "2026-11-27T09:12:09.124011Z"
+updated_at = "2026-11-27T09:12:09.124011Z"

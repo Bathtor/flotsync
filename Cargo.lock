@@ -1653,6 +1653,7 @@ name = "flotsync_replication"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-std",
  "base64",
  "blocking",
  "borrowize",

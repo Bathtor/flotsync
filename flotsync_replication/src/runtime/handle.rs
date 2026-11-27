@@ -6,7 +6,7 @@ use super::host::DeliveryRuntimeHostTestSupportExt;
 use super::host::{DeliveryRuntimeHostTestExt, RuntimeHostTestSupport};
 use super::{
     ReplicationRuntimeMessage,
-    host::{DeliveryRuntimeHost, DeliveryRuntimeHostPrepareArgs},
+    host::{DeliveryRuntimeHost, DeliveryRuntimeHostPrepareArgs, RuntimeHostError},
     store_security_validation::{
         load_security_error_from_local_member,
         load_security_error_from_runtime,
@@ -60,6 +60,7 @@ use crate::{
     delivery::security::DeliverySecurity,
     security_store::SecurityStore,
 };
+use async_std::task;
 #[cfg(any(test, feature = "test-support"))]
 use flotsync_core::MemberIdentity;
 #[cfg(any(test, feature = "test-support"))]
@@ -68,11 +69,17 @@ use flotsync_core::{ApplicationId, GroupId};
 use flotsync_routes::route_establishment::RouteEstablishmentMessage;
 use flotsync_security::PublicKeyBundle;
 use flotsync_utils::BoxFuture;
-use futures_util::{FutureExt, future};
+use futures_util::{
+    FutureExt,
+    future::{self, Shared},
+};
 use kompact::{KompactLogger, prelude::*};
 use smallvec::SmallVec;
 use snafu::prelude::*;
-use std::sync::{Arc, RwLock, Weak};
+use std::{
+    mem,
+    sync::{Arc, RwLock, Weak},
+};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::errors::GroupInstallError;
@@ -88,6 +95,8 @@ use std::time::Duration;
 type ApiFuture<'a, T> = BoxFuture<'a, ApiResult<T>>;
 /// Unit-valued result used when adapting independent cleanup failures.
 type UnitResult<E> = Result<(), E>;
+/// Completion of the sole shutdown attempt, retained for current and future waiters.
+type ShutdownCompletion = Shared<BoxFuture<'static, UnitResult<Arc<RuntimeHostError>>>>;
 
 #[cfg(any(test, feature = "test-support"))]
 const TEST_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1061,11 +1070,11 @@ fn replication_runtime_from_host(
     Arc::new_cyclic(move |self_weak| ReplicationRuntime {
         _application_id: application_id,
         self_weak: self_weak.clone(),
-        lifecycle: RwLock::new(Some(RuntimeLifecycle {
+        lifecycle: RwLock::new(RuntimeLifecycle::Running(Box::new(RunningRuntime {
             runtime_ref,
             route_establishment_ref,
             host,
-        })),
+        }))),
         logger,
         _config: config,
     })
@@ -1079,15 +1088,33 @@ pub struct ReplicationRuntime {
     _application_id: ApplicationId,
     /// Non-owning self-view used to expose another trait object for this exact allocation.
     self_weak: Weak<Self>,
-    /// Live runtime ownership, taken exactly once during graceful shutdown.
-    lifecycle: RwLock<Option<RuntimeLifecycle>>,
+    /// Live runtime ownership or the shared result of shutting it down.
+    lifecycle: RwLock<RuntimeLifecycle>,
     /// Logger clone kept outside the lifecycle lock for hot-path diagnostics.
     logger: KompactLogger,
     _config: ReplicationConfig,
 }
 
+/// State shared by every public handle to the runtime.
+enum RuntimeLifecycle {
+    /// The runtime accepts requests and owns its host.
+    Running(Box<RunningRuntime>),
+    /// The runtime is shutting down or has finished its sole shutdown attempt.
+    Shutdown(ShutdownCompletion),
+}
+
+impl RuntimeLifecycle {
+    /// Return the live resources while running, or `None` once shutdown starts.
+    fn running(&self) -> Option<&RunningRuntime> {
+        match self {
+            Self::Running(runtime) => Some(runtime),
+            Self::Shutdown(_) => None,
+        }
+    }
+}
+
 /// Live runtime resources that are created and shut down as one unit.
-struct RuntimeLifecycle {
+struct RunningRuntime {
     /// Strong actor ref used by public API calls while the runtime is live.
     runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
     /// Strong actor reference used by read-only peer-route diagnostic queries.
@@ -1123,7 +1150,7 @@ impl ReplicationRuntime {
             return Err(ApiError::RuntimeLifecyclePoisoned { operation });
         };
         Ok(lifecycle
-            .as_ref()
+            .running()
             .map(|lifecycle| lifecycle.runtime_ref.clone()))
     }
 
@@ -1169,8 +1196,47 @@ impl ReplicationRuntime {
             return Err(ApiError::RuntimeLifecyclePoisoned { operation });
         };
         Ok(lifecycle
-            .as_ref()
+            .running()
             .map(|lifecycle| lifecycle.route_establishment_ref.clone()))
+    }
+
+    /// Transfer the live host to a detached shutdown worker or join the existing attempt.
+    fn start_or_join_shutdown(&self) -> ShutdownCompletion {
+        let mut lifecycle = self.lifecycle.write().unwrap_or_else(|poisoned| {
+            warn!(self.logger, "replication runtime lifecycle lock was poisoned during shutdown; continuing cleanup");
+            let lifecycle = poisoned.into_inner();
+            self.lifecycle.clear_poison();
+            lifecycle
+        });
+        if let RuntimeLifecycle::Shutdown(completion) = &*lifecycle {
+            return completion.clone();
+        }
+
+        let (promise, reply) = promise::<UnitResult<Arc<RuntimeHostError>>>();
+        let completion = reply
+            .map(|reply| match reply {
+                Ok(result) => result,
+                Err(_) => Err(Arc::new(RuntimeHostError::ShutdownWorkerLost)),
+            })
+            .boxed()
+            .shared();
+        let previous = mem::replace(
+            &mut *lifecycle,
+            RuntimeLifecycle::Shutdown(completion.clone()),
+        );
+        let RuntimeLifecycle::Running(runtime) = previous else {
+            unreachable!("existing shutdown attempts are joined before replacing the lifecycle");
+        };
+        let RunningRuntime { mut host, .. } = *runtime;
+        // Dropping the join handle detaches the task. Kompact needs the blocking pool
+        // to finish scheduler shutdown, so drive the future on the async executor.
+        drop(task::spawn(async move {
+            let result = host.shutdown().await.map_err(Arc::new);
+            drop(host);
+            // The reply may be discarded once every handle and waiter has been dropped.
+            let _ = promise.fulfil(result);
+        }));
+        completion
     }
 }
 
@@ -1203,22 +1269,6 @@ impl From<RuntimeRequestFailure> for PublishError {
     }
 }
 
-impl Drop for ReplicationRuntime {
-    fn drop(&mut self) {
-        let lifecycle = match self.lifecycle.get_mut() {
-            Ok(lifecycle) => lifecycle.take(),
-            Err(poisoned) => {
-                warn!(
-                    self.logger,
-                    "replication runtime lifecycle lock was poisoned during drop; continuing best-effort cleanup"
-                );
-                poisoned.into_inner().take()
-            }
-        };
-        drop(lifecycle);
-    }
-}
-
 impl ReplicationApi for ReplicationRuntime {
     fn diagnostics(&self) -> Arc<dyn FlotsyncDiagnostics> {
         self.self_weak
@@ -1233,24 +1283,14 @@ impl ReplicationApi for ReplicationRuntime {
             .map_err(|_| ApiError::RuntimeLifecyclePoisoned {
                 operation: "loading group state",
             })?;
-        let lifecycle = lifecycle.as_ref().ok_or(ApiError::RuntimeUnavailable)?;
+        let lifecycle = lifecycle.running().ok_or(ApiError::RuntimeUnavailable)?;
         Ok(lifecycle.host.group_state_snapshot())
     }
 
     fn shutdown(&self) -> ApiFuture<'_, ()> {
+        let completion = self.start_or_join_shutdown();
         async move {
-            let lifecycle = {
-                let Ok(mut lifecycle) = self.lifecycle.write() else {
-                    return Err(ApiError::RuntimeLifecyclePoisoned {
-                        operation: "shutting runtime down",
-                    });
-                };
-                lifecycle.take()
-            };
-            let Some(RuntimeLifecycle { mut host, .. }) = lifecycle else {
-                return Ok(());
-            };
-            host.shutdown()
+            completion
                 .await
                 .boxed()
                 .context(api_error::ApiExternalSnafu)
@@ -1360,7 +1400,7 @@ impl ReplicationRuntime {
             .read()
             .expect("replication runtime lifecycle lock should not be poisoned");
         let lifecycle = lifecycle
-            .as_ref()
+            .running()
             .expect("replication runtime host should be live during test access");
         read(&lifecycle.host)
     }
@@ -1525,5 +1565,72 @@ impl ReplicationRuntime {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Shared shutdown results through the public runtime API.
+
+    use super::*;
+    use crate::runtime::host::RuntimeControlError;
+    use kompact::test_support::captured_kompact_logger;
+
+    #[test]
+    fn shutdown_waits_for_and_replays_the_same_result() {
+        block_on(async {
+            let logger = captured_kompact_logger();
+
+            let failure = Arc::new(RuntimeHostError::ShutdownSystem {
+                source: RuntimeControlError::Failed {
+                    message: "injected shutdown failure".into(),
+                },
+            });
+            for result in [Ok(()), Err(failure)] {
+                let (promise, reply) = promise();
+                let completion = reply
+                    .map(|reply| reply.expect("test result"))
+                    .boxed()
+                    .shared();
+                let runtime = Arc::new_cyclic(|self_weak| ReplicationRuntime {
+                    _application_id: ApplicationId::from_array(["shutdown-test"]),
+                    self_weak: self_weak.clone(),
+                    lifecycle: RwLock::new(RuntimeLifecycle::Shutdown(completion)),
+                    logger: logger.clone(),
+                    _config: ReplicationConfig::default(),
+                });
+                let clone = runtime.clone();
+                let mut first = runtime.shutdown();
+                let mut second = clone.shutdown();
+                assert!(futures_util::poll!(&mut first).is_pending());
+                assert!(futures_util::poll!(&mut second).is_pending());
+                assert!(matches!(
+                    clone.group_state(),
+                    Err(ApiError::RuntimeUnavailable)
+                ));
+                drop(first);
+                promise
+                    .fulfil(result.clone())
+                    .expect("send shutdown result");
+
+                let joined = second
+                    .now_or_never()
+                    .expect("waiting caller should receive the completed result");
+                let replayed = runtime
+                    .shutdown()
+                    .now_or_never()
+                    .expect("later caller should receive the retained result");
+                for observed in [joined, replayed] {
+                    match (&result, observed) {
+                        (Ok(()), Ok(())) => (), // The injected shutdown succeeded.
+                        (Err(expected), Err(ApiError::ApiExternal { source })) => {
+                            let observed = source.downcast_ref().expect("shared host error");
+                            assert!(Arc::ptr_eq(expected, observed));
+                        }
+                        (_, observed) => panic!("unexpected shutdown result: {observed:?}"),
+                    }
+                }
+            }
+        });
     }
 }

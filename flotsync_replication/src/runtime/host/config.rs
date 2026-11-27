@@ -29,6 +29,9 @@ pub(crate) enum RuntimeHostError {
     },
     #[snafu(display("Failed to shut down replication runtime system: {source}"))]
     ShutdownSystem { source: RuntimeControlError },
+    /// The shutdown worker exited without reporting its result.
+    #[snafu(display("Replication runtime shutdown worker did not report a result"))]
+    ShutdownWorkerLost,
     #[snafu(display("Failed to connect runtime bridge UDP to '{component}': {message}"))]
     ConnectUdp {
         component: &'static str,

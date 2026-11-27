@@ -1,0 +1,16 @@
+id = "01a21c3d-9bfc-7e40-ac8c-61ef989699af"
+ref = "flotsync-wl2"
+title = "Signal eagerly started operations in future return types"
+body = """
+Add a named future type that signals an operation starts synchronously when its API method is called. Polling observes completion. Dropping the future ends observation, with operation-specific cancellation behaviour documented separately.
+
+Design a lightweight representation that implements Future and can be used at existing boxed, Send, dyn-friendly API boundaries. Keep this work focused on API signalling. Check which methods actually start work at call time and use the type only for those methods. Start with ReplicationApi::shutdown after flotsync-ucd makes it eager, and consider the runtime requests that already dispatch eagerly. Preserve each operation's start and cancellation semantics. Document what the type promises and validate representative trait-object call sites."""
+status = "open"
+type = "task"
+priority = 0
+created_at = "2026-11-27T09:02:09.404496Z"
+updated_at = "2026-11-27T09:02:13.378915Z"
+
+[[links]]
+target = "01a20920-42bb-75f2-915c-258f3556d318"
+label = "discovered from"
