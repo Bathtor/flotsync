@@ -15,6 +15,7 @@ use std::{convert::Infallible, error::Error, fmt, future::Future, marker::Phanto
 #[cfg(feature = "kompact-runtime")]
 pub mod claimable_promise;
 pub mod debugging;
+mod eager_future;
 pub mod err;
 #[cfg(feature = "kompact-runtime")]
 pub mod kompact_config;
@@ -30,6 +31,7 @@ pub mod testing;
 pub use async_std::future::TimeoutError;
 #[cfg(feature = "kompact-runtime")]
 pub use claimable_promise::KClaimablePromise;
+pub use eager_future::{BoxEagerFuture, EagerFuture, FutureResult};
 #[cfg(feature = "kompact-runtime")]
 pub use kompact;
 pub use projected_hash_map::{

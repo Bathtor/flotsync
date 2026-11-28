@@ -44,7 +44,6 @@
 - Document all modules, even if not public. But especially thoroughly if public.
 - Add loop labels when control flow spans non-trivial nested loops or retries.
 - Only use the early-return-pattern if it reduces branches that are over 5 lines long or 3 nesting levels deep. This includes `let ... else` branches whose `else` returns, continues, or breaks.
-- Prefer `async move {}.boxed()` over `Box::pin(async move {})` and similar for other future creating functions (e.g. `future::ready(_).boxed()` instead of `Box::pin(future::ready(_))`).
 - After imports, place all non-test module declarations before the visibility-based item groups, regardless of module visibility. Keep test modules in the final tests group; cfg-gated test-support helper modules belong with the other module declarations.
 - Prefer the following top-level grouping within Rust files unless there is a strong local reason not to:
     1. public items (`pub`)
@@ -65,6 +64,13 @@
 - Re-export dependencies exposed by a crate's public API as whole crates under `<crate>::deps::<dependency>`, using their Rust crate names and preserving feature and target gates. For dependencies exposed through another crate, follow the re-export path provided by the crate that owns the API.
 - When reviewing new or changed public APIs, check signatures, public fields, type aliases, trait implementations and typed errors for missing dependency re-exports. Report a missing path as a review finding unless an agreed exclusion covers that exposure.
 - Record each agreed exclusion in a source comment beside the exposing crate's `deps` declaration. Name the dependency, the specific public API and the reason for omitting it. Revisit the exclusion if its scope or rationale changes.
+
+### Async and futures
+
+- Prefer boxing futures with `.boxed()`, as in `async move {}.boxed()` and `future::ready(_).boxed()`.
+- Use an eager future when calling the method submits the request. Before returning, dispatch the operation, join one already in progress, or determine an immediate outcome. For example, runtime shutdown closes admission during the call, and an actor request is sent during the call.
+- Use an ordinary Rust future when the caller starts the operation by polling it or when continued polling drives a required step. Runtime loading and store operations are examples.
+- Keep eager observers optional. Polling may receive or translate the outcome. Dropping the observer, even before its first poll, must leave the submitted work able to finish. Leave eager observers and methods returning them free of `#[must_use]`.
 
 ### Snafu
 

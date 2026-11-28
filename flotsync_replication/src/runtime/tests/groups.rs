@@ -1,6 +1,7 @@
 //! Group-membership and pending-group workflow scenarios.
 
 use super::*;
+use flotsync_utils::FutureResult;
 use kompact::prelude::Fulfillable;
 
 #[test]
@@ -302,13 +303,13 @@ fn local_group_introduction_commits_before_reply_and_precedes_updates() {
 }
 
 /// Check that an introduction is committed while its callback still holds the API reply.
-fn introduction_before_reply<'a, T>(
+fn introduction_before_reply<T>(
     listener: &ListenerStub,
     store: &SqliteReplicationStore,
-    request: impl FnOnce() -> BoxFuture<'a, Result<T, ApiError>>,
+    request: impl FnOnce() -> FutureResult<T, ApiError>,
 ) -> (T, GroupReadToken) {
     let release = listener.pause_next_data_change();
-    let mut reply = request();
+    let mut reply = std::pin::pin!(request());
     assert!(
         reply.as_mut().now_or_never().is_none(),
         "request must start without replying before the introduction"
@@ -332,6 +333,30 @@ fn introduction_before_reply<'a, T>(
         .expect("listener callback should be waiting");
     let outcome = wait_for_test_reply(reply).expect("request should succeed after callback");
     (outcome, token)
+}
+
+#[test]
+#[deny(unused_must_use)]
+fn create_group_proceeds_without_a_reply_observer() {
+    let alice = alice_member();
+    let store = sqlite_store(alice.clone());
+    let listener = Arc::new(ListenerStub::default());
+    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
+    let runtime = load_runtime(builder);
+    let api: &dyn ReplicationApi = runtime.as_ref();
+
+    api.create_group(CreateGroupRequest {
+        group_name: Some("unobserved group".to_owned()),
+        members: vec![alice],
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    });
+    listener.wait_for_data_change_count(1);
+
+    let tokens = listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    let group = load_persisted_group(store.as_ref(), tokens[0].group_id());
+    assert_eq!(group.group_name.as_deref(), Some("unobserved group"));
 }
 
 #[test]

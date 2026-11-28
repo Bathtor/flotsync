@@ -842,6 +842,7 @@ pub mod test_support {
         ReplicationStore,
         current_slice_placeholder_group_security_material,
         current_slice_placeholder_group_security_material_with_key_id,
+        deps::flotsync_utils::FutureResult,
         providers::VecRowProvider,
         test_support::{
             SqliteStoreTestOwner,
@@ -851,7 +852,6 @@ pub mod test_support {
             test_replication_security_secrets,
         },
     };
-    use futures_util::future;
     use std::sync::Mutex;
 
     use crate::replicated_checklist::runner::repl::{
@@ -899,36 +899,35 @@ pub mod test_support {
     }
 
     impl GroupInvitationResponder for RecordingInvitationResponder {
-        fn accept(self: Box<Self>) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send>> {
-            async move {
-                if let Some(event) = self.accepted_event {
-                    event
-                        .listener
-                        .on_event(ReplicationEvent::DataChanged {
-                            position: event.read_position,
-                            rows: Box::new(VecRowProvider::new(event.changes)),
-                        })
-                        .await
-                        .expect("accepted test event should reach the listener");
-                }
-                self.decisions
-                    .lock()
-                    .expect("decision lock should be available")
-                    .push(RecordedInvitationDecision::Accepted);
-                Ok(())
+        fn accept(mut self: Box<Self>) -> FutureResult<(), ApiError> {
+            if let Some(event) = self.accepted_event.take() {
+                // This listener drains the in-memory provider and sends to an unbounded queue.
+                event
+                    .listener
+                    .on_event(ReplicationEvent::DataChanged {
+                        position: event.read_position,
+                        rows: Box::new(VecRowProvider::new(event.changes)),
+                    })
+                    .now_or_never()
+                    .expect("in-memory activation delivery should complete immediately")
+                    .expect("accepted test event should reach the listener");
             }
-            .boxed()
+            self.record(RecordedInvitationDecision::Accepted)
         }
 
-        fn reject(
-            self: Box<Self>,
-            reason: RejectionReason,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send>> {
+        fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError> {
+            self.record(RecordedInvitationDecision::Rejected(reason))
+        }
+    }
+
+    impl RecordingInvitationResponder {
+        /// Record the decision before returning its completion observer.
+        fn record(&self, decision: RecordedInvitationDecision) -> FutureResult<(), ApiError> {
             self.decisions
                 .lock()
                 .expect("decision lock should be available")
-                .push(RecordedInvitationDecision::Rejected(reason));
-            future::ready(Ok(())).boxed()
+                .push(decision);
+            FutureResult::ready_ok(())
         }
     }
 

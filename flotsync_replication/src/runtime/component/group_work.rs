@@ -1,6 +1,7 @@
 //! Group-setup and pending-group support local to the runtime component.
 
 use super::*;
+use flotsync_utils::FutureResult;
 
 /// Locally validated group-creation input before security material is prepared.
 pub(super) struct PreparedCreatedGroup {
@@ -107,10 +108,7 @@ impl ComponentBackedPendingGroupResponder {
     }
 
     /// Send the listener's decision back through the runtime component mailbox.
-    fn respond(
-        self,
-        response: PendingGroupDecisionResponseKind,
-    ) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn respond(self, response: PendingGroupDecisionResponseKind) -> FutureResult<(), ApiError> {
         let Self {
             runtime_ref,
             work_key,
@@ -122,38 +120,31 @@ impl ComponentBackedPendingGroupResponder {
         let future = runtime_ref.ask_with(move |promise| {
             ReplicationRuntimeMessage::PendingGroupDecisionResponse(Ask::new(promise, request))
         });
-        async move {
+        FutureResult::from_completion(async move {
             match future.await {
                 Ok(reply) => reply,
                 Err(_) => Err(ApiError::RuntimeUnavailable),
             }
-        }
-        .boxed()
+        })
     }
 }
 
 impl GroupInvitationResponder for ComponentBackedPendingGroupResponder {
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn accept(self: Box<Self>) -> FutureResult<(), ApiError> {
         (*self).respond(PendingGroupDecisionResponseKind::Accept)
     }
 
-    fn reject(
-        self: Box<Self>,
-        reason: RejectionReason,
-    ) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError> {
         (*self).respond(PendingGroupDecisionResponseKind::Reject { reason })
     }
 }
 
 impl MigrationProposalResponder for ComponentBackedPendingGroupResponder {
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn accept(self: Box<Self>) -> FutureResult<(), ApiError> {
         (*self).respond(PendingGroupDecisionResponseKind::Accept)
     }
 
-    fn reject(
-        self: Box<Self>,
-        reason: RejectionReason,
-    ) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError> {
         (*self).respond(PendingGroupDecisionResponseKind::Reject { reason })
     }
 }

@@ -1,6 +1,7 @@
 //! Group, pending-group, invitation, and lifecycle API types.
 
 use super::{load_security_error::LocalStoreSecretSnafu, *};
+use flotsync_utils::FutureResult;
 
 /// Default maximum number of rows emitted in one startup synchronisation batch.
 pub const DEFAULT_APPLICATION_SYNCHRONISATION_BATCH_SIZE: NonZeroUsize =
@@ -872,7 +873,8 @@ impl fmt::Debug for MigrationCandidateProposal {
 
 /// Callback for applications to accept or reject one group invitation.
 ///
-/// The callback is one-shot by construction: calling either method consumes the responder.
+/// Calling either method consumes the responder and submits the decision immediately.
+/// Await the returned observer to learn the outcome.
 pub trait GroupInvitationResponder: Send {
     /// Accept the invitation into local activation state.
     ///
@@ -887,17 +889,17 @@ pub trait GroupInvitationResponder: Send {
     /// metadata because a newly added member does not host the old group.
     /// Metadata-only snapshots are not fetchable by the current runtime and
     /// therefore cannot be accepted yet.
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>>;
+    fn accept(self: Box<Self>) -> FutureResult<(), ApiError>;
 
     /// Refuse to join the invited group with the supplied reason and remove the
     /// pending invitation from local storage.
-    fn reject(self: Box<Self>, reason: RejectionReason)
-    -> BoxFuture<'static, Result<(), ApiError>>;
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError>;
 }
 
 /// Callback for applications to accept or reject one migration proposal.
 ///
-/// The callback is one-shot by construction: calling either method consumes the responder.
+/// Calling either method consumes the responder and submits the decision immediately.
+/// Await the returned observer to learn the outcome.
 pub trait MigrationProposalResponder: Send {
     /// Accept the proposal into local migration activation state.
     ///
@@ -909,12 +911,11 @@ pub trait MigrationProposalResponder: Send {
     /// event with [`DataChangeLineage::GroupReplacement`]; applications should
     /// ingest the complete replacement through that event rather than
     /// independently loading the same snapshot.
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>>;
+    fn accept(self: Box<Self>) -> FutureResult<(), ApiError>;
 
     /// Refuse the proposed migration with the supplied reason and remove the
     /// pending proposal from local storage.
-    fn reject(self: Box<Self>, reason: RejectionReason)
-    -> BoxFuture<'static, Result<(), ApiError>>;
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError>;
 }
 
 /// Optional rejection reasons reported back to the framework.
@@ -954,6 +955,7 @@ pub trait ReplicationEventListener: Send + Sync {
 /// `Arc<dyn ReplicationApi>` in application state. All clones share one
 /// internal runtime and lifecycle. A graceful application exit must await
 /// [`Self::shutdown`] before closing the caller-owned replication store.
+/// Methods returning a [`FutureResult`] initiate their requests at call time.
 pub trait ReplicationApi: Send + Sync {
     /// Return a separate read-only diagnostics API for this runtime.
     ///
@@ -991,21 +993,20 @@ pub trait ReplicationApi: Send + Sync {
     /// # Errors
     ///
     /// Returns [`ApiError::ApiExternal`] if graceful shutdown fails.
-    fn shutdown(&self) -> BoxFuture<'_, Result<(), ApiError>>;
+    fn shutdown(&self) -> FutureResult<(), ApiError>;
 
     /// Return the local member's shareable identity-free public key bundle.
     ///
     /// Applications can encode this bundle for transfer to another user or
     /// device. The returned key material is public; it does not include member
     /// identity, local trust evidence, private keys, or policy state.
-    fn local_public_key_bundle(&self) -> BoxFuture<'_, Result<PublicKeyBundle, ApiError>>;
+    fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError>;
 
     /// Return stored member-key identities together with local trust summaries.
     ///
     /// This report does not evaluate authority permissions, blocked-key policy,
     /// or whether a later group-creation request will be accepted.
-    fn known_member_keys(&self)
-    -> BoxFuture<'_, Result<security::KnownMemberKeysReport, ApiError>>;
+    fn known_member_keys(&self) -> FutureResult<security::KnownMemberKeysReport, ApiError>;
 
     /// Assess one decoded public key bundle against the running system's local security state.
     ///
@@ -1018,7 +1019,7 @@ pub trait ReplicationApi: Send + Sync {
     fn assess_public_key_bundle(
         &self,
         request: security::AssessPublicKeyBundleRequest,
-    ) -> BoxFuture<'_, Result<security::PublicKeyBundleReport, ApiError>>;
+    ) -> FutureResult<security::PublicKeyBundleReport, ApiError>;
 
     /// Record user/application feedback for one decoded public key bundle.
     ///
@@ -1028,7 +1029,7 @@ pub trait ReplicationApi: Send + Sync {
     fn record_public_key_bundle_feedback(
         &self,
         request: security::RecordPublicKeyBundleFeedbackRequest,
-    ) -> BoxFuture<'_, Result<(), ApiError>>;
+    ) -> FutureResult<(), ApiError>;
 
     /// Publish one local set of row mutations from a known group read token.
     ///
@@ -1073,10 +1074,10 @@ pub trait ReplicationApi: Send + Sync {
     fn publish_changes(
         &self,
         request: PublishChangesRequest,
-    ) -> BoxFuture<'_, Result<PublishReceipt, PublishError>>;
+    ) -> FutureResult<PublishReceipt, PublishError>;
 
     /// Ask one group member for its current group version vector.
-    fn request_summary(&self, request: SummaryRequest) -> BoxFuture<'_, Result<Summary, ApiError>>;
+    fn request_summary(&self, request: SummaryRequest) -> FutureResult<Summary, ApiError>;
 
     /// Create one new fixed-membership replication group rooted at this member.
     ///
@@ -1098,7 +1099,7 @@ pub trait ReplicationApi: Send + Sync {
     ///
     /// The method returns [`ApiError`] when membership validation fails, the
     /// runtime is unavailable, or group storage fails.
-    fn create_group(&self, req: CreateGroupRequest) -> BoxFuture<'_, Result<GroupId, ApiError>>;
+    fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, ApiError>;
 
     /// Request a membership migration for an existing replication group.
     ///
@@ -1135,7 +1136,7 @@ pub trait ReplicationApi: Send + Sync {
     fn change_group_membership(
         &self,
         req: ChangeGroupMembershipRequest,
-    ) -> BoxFuture<'_, Result<MigrationId, ApiError>>;
+    ) -> FutureResult<MigrationId, ApiError>;
 }
 
 /// Current encrypted-store-secret setup for the active security-storage slice.

@@ -1781,6 +1781,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "iddqd",
  "kompact",
+ "pin-project-lite",
  "proptest",
  "snafu",
 ]

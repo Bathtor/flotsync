@@ -16,7 +16,7 @@ use flotsync_replication::{
     RowKey,
     SnapshotRef,
     security::{KnownMemberKeyReport, KnownMemberReport, MemberKeyTrustReport},
-    test_support::{data_change_read_position, replication_group_snapshot},
+    test_support::{data_change_read_position, group_read_token, replication_group_snapshot},
 };
 use indoc::indoc;
 use std::{io::Cursor, sync::Mutex};
@@ -309,6 +309,32 @@ fn listener_queues_group_invitations_without_deciding_them() {
         vec![RecordedInvitationDecision::Rejected(
             RejectionReason::UserDenied
         )]
+    );
+}
+
+#[test]
+fn recording_invitation_acceptance_proceeds_without_a_reply_observer() {
+    let (listener, receivers) = ChecklistListener::pair();
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let token = group_read_token(GroupId::new_random(), 0);
+    let responder: Box<dyn GroupInvitationResponder> = Box::new(RecordingInvitationResponder {
+        decisions: decisions.clone(),
+        accepted_event: Some(AcceptedListenerEvent {
+            read_position: data_change_read_position(DataChangeLineage::GroupIntroduced, token),
+            listener,
+            changes: Vec::new(),
+        }),
+    });
+
+    responder.accept();
+
+    receivers
+        .events
+        .try_recv()
+        .expect("activation event should be queued");
+    assert_eq!(
+        *decisions.lock().expect("decision lock should be available"),
+        vec![RecordedInvitationDecision::Accepted]
     );
 }
 

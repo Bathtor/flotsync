@@ -2,15 +2,94 @@ id = "01a21c3d-9bfc-7e40-ac8c-61ef989699af"
 ref = "flotsync-wl2"
 title = "Signal eagerly started operations in future return types"
 body = """
-Add a named future type that signals an operation starts synchronously when its API method is called. Polling observes completion. Dropping the future ends observation, with operation-specific cancellation behaviour documented separately.
+## Agreed contract
 
-Design a lightweight representation that implements Future and can be used at existing boxed, Send, dyn-friendly API boundaries. Keep this work focused on API signalling. Check which methods actually start work at call time and use the type only for those methods. Start with ReplicationApi::shutdown after flotsync-ucd makes it eager, and consider the runtime requests that already dispatch eagerly. Preserve each operation's start and cancellation semantics. Document what the type promises and validate representative trait-object call sites."""
-status = "open"
+Expose eager operations in the Rust return type. By the time a method returns, it has dispatched the requested work, joined work already in progress, or determined an immediate outcome (including dispatch failure). The executor or actor may start processing later. Polling receives the outcome and may translate it. Dropping the observer, including before its first poll, ends observation and lets the intended work proceed. Success still depends on the underlying operation. The producer owns this guarantee.
+
+Calling `runtime.shutdown();` as a bare statement is supported. Omit `#[must_use]` on the wrapper and on methods returning it. Preserve the usual behaviour of the output of `.await`, including the lint for an ignored `Result`.
+
+## Utility API
+
+Expose the following from `flotsync_utils` alongside its existing `BoxFuture`.
+
+```rust
+pub struct EagerFuture<F> { /* private pinned inner future */ }
+pub type BoxEagerFuture<'a, T> = EagerFuture<BoxFuture<'a, T>>;
+pub type FutureResult<T, E> = BoxEagerFuture<'static, Result<T, E>>;
+
+impl<F: Future> EagerFuture<F> {
+    pub fn from_started(completion: F) -> Self;
+}
+
+impl<T> EagerFuture<std::future::Ready<T>> {
+    pub fn ready(output: T) -> Self;
+}
+
+impl<F: Future> Future for EagerFuture<F> {
+    type Output = F::Output;
+    // Delegate poll to the pinned inner future.
+}
+```
+
+Support concrete and boxed observers, including borrowed and `!Unpin` futures. Preserve the inner future's auto traits. The boxed alias retains the existing `Send` and lifetime contract at dyn trait boundaries. A concrete producer can return `EagerFuture<impl Future<Output = T>>` allocation-free. Wrapping an existing box adds no allocation. Use `pin-project-lite` as a direct implementation dependency for safe pin projection (already in Cargo.lock). Document `from_started` as an explicit producer assertion. It wraps a completion observer after initiation. Creating the wrapper itself requires neither scheduling nor polling. Reuse current actor replies and shared shutdown completion.
+
+`FutureResult` is an owned observer of a fallible outcome. Expose `from_completion` to box an owned `Send` observer after dispatch, and `from_result`, `ready_ok` and `ready_err` for outcomes already available. Borrowing observers use `EagerFuture` or `BoxEagerFuture` directly. Document when to use eager or ordinary futures and the optional-observer contract in `AGENTS.md`.
+
+## Replication adoption
+
+Use `FutureResult<T, E>` in these 14 public signatures, their implementations and the test doubles. Observers own their inputs and can outlive the borrow of the API handle. Keep each result type, including `PublishError` for publication, and use the local `FutureApiResult<T>` alias for `ApiError` signatures in the runtime handle. Callers can continue to use ordinary `.await`.
+
+- `ReplicationApi` in `flotsync_replication/src/api/groups.rs`: `shutdown`, `local_public_key_bundle`, `known_member_keys`, `assess_public_key_bundle`, `record_public_key_bundle_feedback`, `publish_changes`, `request_summary`, `create_group`, `change_group_membership`. In `runtime/handle.rs`, the eight request methods use `ask`. Keep the handle check and `ask_with` dispatch synchronous. Preserve publication's distinct pre-dispatch and lost-reply errors.
+- `shutdown` synchronously calls `start_or_join_shutdown`. The first call closes admission on every clone and starts cleanup. Concurrent and later calls observe the same terminal result. Cleanup continues even if all observers are dropped. Shared observation belongs to shutdown itself.
+- `FlotsyncDiagnostics::peer_routes` in `api/diagnostics.rs` dispatches separately in `runtime/handle.rs`. Have the actor lookup return a direct `ApiResult` and construct immediate errors and asynchronous replies with the named `FutureResult` constructors.
+- `GroupInvitationResponder::{accept, reject}` and `MigrationProposalResponder::{accept, reject}` in `api/groups.rs` share a component-backed sender in `runtime/component/group_work.rs`. Submit the decision before returning the observer.
+- Share one synchronous `reply_api` helper between the runtime component and summary request manager. Log discarded observers at debug level with the caller's `snafu::Location` via `#[track_caller]`. Use it for remote summary validation failures, successful replies and timeouts. Preserve warnings about peer response failures.
+
+## Consumers and test doubles
+
+Update the nine signatures on `RecordingApi` in `flotsync_replication_examples/src/replicated_checklist/runner/keys.rs`. Its implemented methods already record synchronously or return ready results. In the sibling `runner/groups/mod.rs`, change both methods on `RecordingInvitationResponder`. Its `reject` records synchronously. Its `accept` currently performs both optional listener delivery and decision recording inside the returned future. Ensure both effects proceed when the observer is discarded and preserve event-before-decision ordering. In `flotsync_replication/src/runtime/tests/groups.rs`, adapt `introduction_before_reply` to accept the new observer and pin it locally for repeated pending checks. Document the utility test module that exercises a pinned, borrowing completion observer.
+
+## Audit boundaries
+
+Native Kompact `KFuture` is already an appropriate signal for send-now/await-reply APIs. Keep it on the I/O bridge TCP open methods, pending TCP accept/accept_tagged/reject, driver reserve/open/release/adopt/reject helpers and Kompact port-testing helpers. The port-test message constructors only build a message/receiver pair. The caller sends the message.
+
+Keep `IoRuntime::{start_notify, stop_notify, kill_notify}` as ordinary futures. Their second component transition depends on polling. The replication builder, `ApplicationSynchronisation::shutdown`, store and delivery-storage interfaces, row providers, event listener callbacks, serialisation and discovery credential callbacks also support poll-driven work. Limit adoption to the audited replication APIs above.
+
+## Verification
+
+- Compile a bare discarded call through a representative trait object under `deny(unused_must_use)`. Exercise ordinary awaiting through the boxed dyn boundary and forwarding of a concrete `!Unpin` observer. Verify that `from_completion` boxes an owned `!Unpin` observer and that readiness constructors deliver their original outcomes. Await a diagnostics observer after releasing its handle borrow.
+- At a real request boundary, discard the observer before its first poll and verify the dispatched effect independently. Wait for the group introduction through the existing listener helper before checking the read token and persisted group. Cover the recording responder's event and decision when acceptance is unobserved.
+- Reuse shutdown lifecycle coverage for immediate closure of admission, cleanup after observer drop and the shared terminal result. Use deterministic coordination without timing sleeps or pause infrastructure.
+- Run relevant utils, replication and checklist example tests and the repository formatting and pedantic Clippy checks.
+
+Estimated work: 45–75 lines for utility and docs, 75–125 for adoption and test doubles, 30–60 for verification."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 0
+assignee = "Codex"
 created_at = "2026-11-27T09:02:09.404496Z"
-updated_at = "2026-11-27T09:02:13.378915Z"
+updated_at = "2026-11-28T08:54:28.788918Z"
+closed_at = "2026-11-28T08:54:28.788918Z"
 
 [[links]]
 target = "01a20920-42bb-75f2-915c-258f3556d318"
 label = "discovered from"
+
+[[comments]]
+id = "01a21cd0-9157-7d70-b733-078104c70cad"
+author = "lkroll"
+body = "Agreed review fixes R-001 through R-003. Use debug logging for discarded remote summary replies across all outcomes, document the utility test module and observe group introduction directly in the discarded-observer test."
+created_at = "2026-11-27T11:42:40.471408Z"
+
+[[comments]]
+id = "01a22144-0fc1-7cc3-a119-3f072ad2331a"
+author = "lkroll"
+body = "Agreed review fixes R-004 through R-007. Use the owned FutureResult alias and named constructors, return a direct result from diagnostics actor lookup, and include the caller location in shared debug logging for dropped replies."
+created_at = "2026-11-28T08:27:18.337292Z"
+
+[[comments]]
+id = "01a2215c-f0b4-7be2-8f2e-b8fdcfc67aaf"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-28T08:54:28.788918Z"

@@ -68,11 +68,8 @@ use flotsync_core::membership::{GroupMembers, GroupMemberships};
 use flotsync_core::{ApplicationId, GroupId};
 use flotsync_routes::route_establishment::RouteEstablishmentMessage;
 use flotsync_security::PublicKeyBundle;
-use flotsync_utils::BoxFuture;
-use futures_util::{
-    FutureExt,
-    future::{self, Shared},
-};
+use flotsync_utils::{BoxFuture, FutureResult};
+use futures_util::{FutureExt, future::Shared};
 use kompact::{KompactLogger, prelude::*};
 use smallvec::SmallVec;
 use snafu::prelude::*;
@@ -92,7 +89,7 @@ use crate::codecs::messages::{GroupSetupMessage, UpdateBatchMessage, UpdateMessa
 #[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
-type ApiFuture<'a, T> = BoxFuture<'a, ApiResult<T>>;
+type FutureApiResult<T> = FutureResult<T, ApiError>;
 /// Unit-valued result used when adapting independent cleanup failures.
 type UnitResult<E> = Result<(), E>;
 /// Completion of the sole shutdown attempt, retained for current and future waiters.
@@ -1158,7 +1155,7 @@ impl ReplicationRuntime {
     fn ask<T, E>(
         &self,
         build: impl FnOnce(KPromise<Result<T, E>>) -> ReplicationRuntimeMessage + Send + 'static,
-    ) -> BoxFuture<'static, Result<T, E>>
+    ) -> FutureResult<T, E>
     where
         T: Send + 'static,
         E: From<RuntimeRequestFailure> + Send + 'static,
@@ -1170,12 +1167,12 @@ impl ReplicationRuntime {
             Ok(runtime_ref) => runtime_ref,
             Err(source) => {
                 let failure = RuntimeRequestFailure::BeforeDispatch { source };
-                return future::ready(Err(failure.into())).boxed();
+                return FutureResult::ready_err(failure.into());
             }
         };
         let future = runtime_ref.ask_with(build);
         let logger = self.logger.clone();
-        async move {
+        FutureResult::from_completion(async move {
             match future.await {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -1183,21 +1180,21 @@ impl ReplicationRuntime {
                     Err(RuntimeRequestFailure::ReplyLost.into())
                 }
             }
-        }
-        .boxed()
+        })
     }
 
     /// Return the live route-establishment actor used by diagnostic queries.
     fn route_establishment_ref(
         &self,
         operation: &'static str,
-    ) -> ApiResult<Option<ActorRefStrong<RouteEstablishmentMessage>>> {
+    ) -> ApiResult<ActorRefStrong<RouteEstablishmentMessage>> {
         let Ok(lifecycle) = self.lifecycle.read() else {
             return Err(ApiError::RuntimeLifecyclePoisoned { operation });
         };
-        Ok(lifecycle
+        lifecycle
             .running()
-            .map(|lifecycle| lifecycle.route_establishment_ref.clone()))
+            .map(|lifecycle| lifecycle.route_establishment_ref.clone())
+            .ok_or(ApiError::RuntimeUnavailable)
     }
 
     /// Transfer the live host to a detached shutdown worker or join the existing attempt.
@@ -1287,25 +1284,24 @@ impl ReplicationApi for ReplicationRuntime {
         Ok(lifecycle.host.group_state_snapshot())
     }
 
-    fn shutdown(&self) -> ApiFuture<'_, ()> {
+    fn shutdown(&self) -> FutureApiResult<()> {
         let completion = self.start_or_join_shutdown();
-        async move {
+        FutureResult::from_completion(async move {
             completion
                 .await
                 .boxed()
                 .context(api_error::ApiExternalSnafu)
-        }
-        .boxed()
+        })
     }
 
-    fn local_public_key_bundle(&self) -> ApiFuture<'_, PublicKeyBundle> {
+    fn local_public_key_bundle(&self) -> FutureApiResult<PublicKeyBundle> {
         self.ask(|promise| ReplicationRuntimeMessage::LocalPublicKeyBundle(Ask::new(promise, ())))
     }
 
     fn assess_public_key_bundle(
         &self,
         request: AssessPublicKeyBundleRequest,
-    ) -> ApiFuture<'_, PublicKeyBundleReport> {
+    ) -> FutureApiResult<PublicKeyBundleReport> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::AssessPublicKeyBundle(Ask::new(promise, request))
         })
@@ -1314,39 +1310,39 @@ impl ReplicationApi for ReplicationRuntime {
     fn record_public_key_bundle_feedback(
         &self,
         request: RecordPublicKeyBundleFeedbackRequest,
-    ) -> ApiFuture<'_, ()> {
+    ) -> FutureApiResult<()> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::RecordPublicKeyBundleFeedback(Ask::new(promise, request))
         })
     }
 
-    fn known_member_keys(&self) -> ApiFuture<'_, KnownMemberKeysReport> {
+    fn known_member_keys(&self) -> FutureApiResult<KnownMemberKeysReport> {
         self.ask(|promise| ReplicationRuntimeMessage::KnownMemberKeys(Ask::new(promise, ())))
     }
 
     fn publish_changes(
         &self,
         request: PublishChangesRequest,
-    ) -> BoxFuture<'_, Result<PublishReceipt, PublishError>> {
+    ) -> FutureResult<PublishReceipt, PublishError> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::PublishChanges(Ask::new(promise, request))
         })
     }
 
-    fn request_summary(&self, request: SummaryRequest) -> ApiFuture<'_, Summary> {
+    fn request_summary(&self, request: SummaryRequest) -> FutureApiResult<Summary> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::RequestSummary(Ask::new(promise, request))
         })
     }
 
-    fn create_group(&self, req: CreateGroupRequest) -> ApiFuture<'_, GroupId> {
+    fn create_group(&self, req: CreateGroupRequest) -> FutureApiResult<GroupId> {
         self.ask(move |promise| ReplicationRuntimeMessage::CreateGroup(Ask::new(promise, req)))
     }
 
     fn change_group_membership(
         &self,
         req: ChangeGroupMembershipRequest,
-    ) -> ApiFuture<'_, MigrationId> {
+    ) -> FutureApiResult<MigrationId> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::ChangeGroupMembership(Ask::new(promise, req))
         })
@@ -1354,17 +1350,17 @@ impl ReplicationApi for ReplicationRuntime {
 }
 
 impl FlotsyncDiagnostics for ReplicationRuntime {
-    fn peer_routes(&self) -> ApiFuture<'_, RouteEstablishmentDiagnostics> {
+    fn peer_routes(&self) -> FutureApiResult<RouteEstablishmentDiagnostics> {
         let route_establishment_ref =
-            match self.route_establishment_ref("requesting peer-route diagnostics") {
-                Ok(Some(route_establishment_ref)) => route_establishment_ref,
-                Ok(None) => return future::ready(Err(ApiError::RuntimeUnavailable)).boxed(),
-                Err(error) => return future::ready(Err(error)).boxed(),
-            };
+            self.route_establishment_ref("requesting peer-route diagnostics");
+        let route_establishment_ref = match route_establishment_ref {
+            Ok(route_establishment_ref) => route_establishment_ref,
+            Err(error) => return FutureResult::ready_err(error),
+        };
         let future = route_establishment_ref
             .ask_with(|promise| RouteEstablishmentMessage::Diagnostics(Ask::new(promise, ())));
         let logger = self.logger.clone();
-        async move {
+        FutureResult::from_completion(async move {
             match future.await {
                 Ok(snapshot) => Ok(snapshot),
                 Err(error) => {
@@ -1375,8 +1371,7 @@ impl FlotsyncDiagnostics for ReplicationRuntime {
                     Err(ApiError::RuntimeUnavailable)
                 }
             }
-        }
-        .boxed()
+        })
     }
 }
 

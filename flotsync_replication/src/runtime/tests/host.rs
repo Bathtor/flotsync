@@ -1744,13 +1744,15 @@ fn diagnostics_share_the_runtime_allocation_and_lifecycle() {
         Arc::as_ptr(&diagnostics).cast::<()>(),
         "replication and diagnostics trait objects should share one allocation"
     );
-    let snapshot = wait_for_test_reply(diagnostics.peer_routes())
-        .expect("live runtime should return peer-route diagnostics");
+    let snapshot = diagnostics.peer_routes();
+    drop(diagnostics);
+    let snapshot =
+        wait_for_test_reply(snapshot).expect("live runtime should return peer-route diagnostics");
     assert!(snapshot.local_endpoint.is_some());
     assert!(snapshot.routes.is_empty());
 
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down gracefully");
-    let error = wait_for_test_reply(diagnostics.peer_routes())
+    let error = wait_for_test_reply(runtime_api.diagnostics().peer_routes())
         .expect_err("diagnostics should be unavailable after shared runtime shutdown");
     assert!(matches!(error, ApiError::RuntimeUnavailable));
 }

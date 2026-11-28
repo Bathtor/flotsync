@@ -56,6 +56,7 @@ use super::{
     },
     pending_group,
     replay,
+    reply_api,
     summary_request_manager::SummaryRequestManagerMessage,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -503,20 +504,6 @@ impl ReplicationRuntimeComponent {
         listener: Arc<dyn ReplicationEventListener>,
     ) {
         self.listener = listener;
-    }
-
-    fn reply_api<T, E>(
-        &self,
-        promise: KPromise<Result<T, E>>,
-        operation: &'static str,
-        reply: Result<T, E>,
-    ) where
-        T: Send + 'static,
-        E: Send + 'static,
-    {
-        if promise.fulfil(reply).is_err() {
-            warn!(self.log(), "dropping {operation} reply");
-        }
     }
 
     /// Load one current group position without restoring the removed snapshot API.
@@ -3365,7 +3352,7 @@ impl ReplicationRuntimeComponent {
                 }
                 Err(error) => Err(error),
             };
-            async_self.reply_api(promise, "publish_changes", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
     }
@@ -3381,7 +3368,7 @@ impl ReplicationRuntimeComponent {
                 .assess_public_key_bundle(request)
                 .await
                 .map_err(ApiError::from_store_classification_source);
-            async_self.reply_api(promise, "assess_public_key_bundle", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
         Handled::OK
@@ -3398,7 +3385,7 @@ impl ReplicationRuntimeComponent {
                 .record_public_key_bundle_feedback(request)
                 .await
                 .map_err(ApiError::from_store_classification_source);
-            async_self.reply_api(promise, "record_public_key_bundle_feedback", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
         Handled::OK
@@ -3410,7 +3397,7 @@ impl ReplicationRuntimeComponent {
     ) -> HandlerResult {
         let (promise, ()) = ask.take();
         let reply = Ok(self.security.local_public_key_bundle());
-        self.reply_api(promise, "local_public_key_bundle", reply);
+        reply_api(self.log(), promise, reply);
         Handled::OK
     }
 
@@ -3425,7 +3412,7 @@ impl ReplicationRuntimeComponent {
                 .known_member_keys_report()
                 .await
                 .map_err(ApiError::from_store_classification_source);
-            async_self.reply_api(promise, "known_member_keys", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
         Handled::OK
@@ -3438,7 +3425,7 @@ impl ReplicationRuntimeComponent {
         let (promise, request) = ask.take();
         if let Err(error) = self.validate_summary_request(&request) {
             let reply = Err(ApiError::from_store_classification_source(error));
-            self.reply_api(promise, "request_summary", reply);
+            reply_api(self.log(), promise, reply);
             return Handled::OK;
         }
         Handled::block_on(self, async move |async_self| {
@@ -3470,7 +3457,7 @@ impl ReplicationRuntimeComponent {
                 Ok(has_versions) if request.target == local_member => {
                     let summary =
                         Self::summary_for_request(request.group_id, local_member, has_versions);
-                    async_self.reply_api(promise, "request_summary", Ok(summary));
+                    reply_api(async_self.log(), promise, Ok(summary));
                 }
                 Ok(_) => {
                     // Temporary glue: public runtime API requests currently enter through
@@ -3482,7 +3469,7 @@ impl ReplicationRuntimeComponent {
                 }
                 Err(error) => {
                     let reply = Err(ApiError::from_store_classification_source(error));
-                    async_self.reply_api(promise, "request_summary", reply);
+                    reply_api(async_self.log(), promise, reply);
                 }
             }
             Handled::OK
@@ -3610,7 +3597,7 @@ impl ReplicationRuntimeComponent {
             Ok(created_group) => created_group,
             Err(error) => {
                 let reply = Err(ApiError::from_store_classification_source(error));
-                self.reply_api(promise, "create_group", reply);
+                reply_api(self.log(), promise, reply);
                 return Handled::OK;
             }
         };
@@ -3633,7 +3620,7 @@ impl ReplicationRuntimeComponent {
                 Ok(prepared_setup) => prepared_setup,
                 Err(error) => {
                     let reply = Err(ApiError::from_store_classification_source(error));
-                    async_self.reply_api(promise, "create_group", reply);
+                    reply_api(async_self.log(), promise, reply);
                     return Handled::OK;
                 }
             };
@@ -3644,7 +3631,7 @@ impl ReplicationRuntimeComponent {
                 Err(source) => {
                     let error = CreateGroupError::InvalidMembers { source };
                     let reply = Err(ApiError::from_store_classification_source(error));
-                    async_self.reply_api(promise, "create_group", reply);
+                    reply_api(async_self.log(), promise, reply);
                     return Handled::OK;
                 }
             };
@@ -3678,7 +3665,7 @@ impl ReplicationRuntimeComponent {
                     &invitation_payload,
                 )
                 .await;
-            async_self.reply_api(promise, "create_group", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
     }
@@ -3737,7 +3724,7 @@ impl ReplicationRuntimeComponent {
                 }
                 Err(error) => Err(ApiError::from_store_classification_source(error)),
             };
-            async_self.reply_api(promise, "change_group_membership", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
     }
@@ -3773,7 +3760,7 @@ impl ReplicationRuntimeComponent {
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
             };
-            async_self.reply_api(promise, "pending_group_decision_response", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
     }

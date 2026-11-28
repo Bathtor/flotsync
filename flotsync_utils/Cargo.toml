@@ -15,6 +15,7 @@ futures-util = { workspace = true, optional = true }
 hashbrown = { workspace = true }
 iddqd = { workspace = true }
 kompact = { workspace = true, optional = true }
+pin-project-lite = { workspace = true }
 snafu = { workspace = true }
 
 [dev-dependencies]

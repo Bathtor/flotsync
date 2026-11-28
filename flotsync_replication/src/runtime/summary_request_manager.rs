@@ -1,6 +1,9 @@
 //! Application and route-triggered summary request protocol management.
 
-use super::errors::{InboundDeliveryError, InboundFailureAction, SummaryError, inbound, summary};
+use super::{
+    errors::{InboundDeliveryError, InboundFailureAction, SummaryError, inbound, summary},
+    reply_api,
+};
 use crate::{
     api::{ApiError, Summary, SummaryRequest},
     codecs::messages::{
@@ -190,19 +193,6 @@ impl SummaryRequestManagerComponent {
         self.available_direct_peers.contains(peer)
     }
 
-    fn reply_api<T>(
-        &self,
-        promise: KPromise<Result<T, ApiError>>,
-        operation: &'static str,
-        reply: Result<T, ApiError>,
-    ) where
-        T: Send + 'static,
-    {
-        if promise.fulfil(reply).is_err() {
-            warn!(self.log(), "dropping {operation} reply");
-        }
-    }
-
     fn validate_summary_request(&self, request: &SummaryRequest) -> Result<(), SummaryError> {
         let memberships = self.group_memberships.snapshot();
         let members =
@@ -388,9 +378,7 @@ impl SummaryRequestManagerComponent {
                 self.pending_summaries.insert(correlation_id, pending);
             } else {
                 self.cancel_timer(pending.timeout_timer);
-                if pending.promise.fulfil(Ok(summary)).is_err() {
-                    warn!(self.log(), "dropping request_summary reply");
-                }
+                reply_api(self.log(), pending.promise, Ok(summary));
             }
         } else {
             self.fulfil_internal_summary(correlation_id, &summary)?;
@@ -458,16 +446,11 @@ impl SummaryRequestManagerComponent {
             .pending_summaries
             .remove(&correlation_id)
             .whatever_unrecoverable("checked pending summary must still exist")?;
-        if pending
-            .promise
-            .fulfil(Err(ApiError::SummaryTimedOut {
-                group_id: pending.group_id,
-                target: pending.target,
-            }))
-            .is_err()
-        {
-            warn!(self.log(), "dropping request_summary timeout reply");
-        }
+        let reply = Err(ApiError::SummaryTimedOut {
+            group_id: pending.group_id,
+            target: pending.target,
+        });
+        reply_api(self.log(), pending.promise, reply);
         Handled::OK
     }
 
@@ -556,7 +539,7 @@ impl SummaryRequestManagerComponent {
         let (promise, request) = ask.take();
         if let Err(error) = self.validate_summary_request(&request) {
             let reply = Err(ApiError::from_store_classification_source(error));
-            self.reply_api(promise, "request_summary", reply);
+            reply_api(self.log(), promise, reply);
             return Handled::OK;
         }
 
