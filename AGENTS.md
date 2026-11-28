@@ -2,7 +2,32 @@
 
 - Use "durable" only for explicit persistence/crash-survival guarantees. Do not use it as a general synonym for local, stored, applied, persisted, observed, or current state.
 - Do not plan "migrations" of any kind at this point. We are still building up the project. There are no existing deployments or database state or any such thing we need to handle.
-- Do not use the term "arm <timers>". Use "set" or "schedule" or something normal.
+- Avoid “directory” for in-memory collections and query results. Name the items they contain.
+- Avoid “receipt” in names, comments and documentation. Name what the response confirms or
+  returns, such as a group change confirmation, a write acknowledgement or a committed position.
+- Avoid “settle” and its inflections when describing saves. Say which edits must be saved and
+  which acknowledgements must arrive before work can continue.
+- Avoid “retained” and its inflections in names, comments and documentation. Describe the actual
+  ownership, lifetime or data being kept instead.
+- Do not use “evidence” as a vague name for backend data. Name the actual value or operation: the
+  `saved` value, fetched task, backend response, saved base, or write acknowledgement, as applicable.
+- Avoid metaphorical “arm”/“disarm” and their inflections. Describe the action directly, such as
+  enabling failure reporting, completing a guard, or scheduling a timer.
+- Avoid “through” for a boundary. Use “until”, “up to”, or “up to and including” to state
+  whether the boundary itself is included.
+
+## Documentation
+
+- Write item, field and variant documentation in complete sentences with a verb.
+- Write item documentation for a reader with little project context. Start with what the item is or does, then add only the particulars needed to understand or use it correctly.
+- Use precise terms and explain relevant constraints or guarantees.
+- For state fields, explain what the value records and when it changes.
+- For optional fields, explain when the value is absent.
+- State caller obligations explicitly with “must”, “is required to”, or “is expected to”.
+- Explain why the current design is the way it is. Include design history only when it helps future decisions, such as explaining why a tempting alternative failed.
+- Keep documentation concise.
+
+- During review, check that documentation makes sense independently of the development conversation. Verify claims against the implementation and relevant usage.
 
 ## Local Agent Notes
 
@@ -36,8 +61,10 @@
 - Always comment intentionally empty control-flow branches to explain why doing nothing is correct.
 - Prefer `for` and `while`/`while let` over `loop` where possible; seeing the termination condition up front is usually clearer, even when the condition contains a fallible expression such as `while let Some(item) = next_item()?`.
 - When splitting a single-file Rust module into a folder module, move the original module contents to `mod.rs` in the new folder.
-- Keep a Rust type's inherent `impl` blocks in the same file as its definition.
+- Keep a type's inherent `impl` blocks in the same file as its definition. Use free functions
+  for operations that belong in a separate module.
 - Avoid nesting `?` into expressions. It's easier to read if they only occur at the end of a line. Refactor the expression into a field where needed.
+- Do not nest `match` expressions. Bind intermediate values or use combinators for simple `Result` and `Option` transformations.
 - Document non-public Rust helpers, fields, variants, and local types whenever their role, invariants, lifecycle, or preconditions are non-trivial or non-obvious. Prefer documenting what the item is supposed to do before adding code that explains how it does it.
 - Begin doc comments by describing the attached item's purpose or meaning. Document fields and variants by what they represent. Put relevant invariants, lifecycle details and context afterwards; use ordinary source comments for implementation-only rationale.
 - Document every non-obvious return outcome. For `Option`, state exactly what `Some` and `None` mean; for booleans, state what `true` and `false` mean; for multi-way result types, document every variant. Prefer a named enum when absence or a boolean encodes domain policy, fallback, or failure rather than ordinary optional data or a predicate.
@@ -58,6 +85,7 @@
     3. functions
     4. structs/enums, each followed immediately by all associated `impl` blocks
 - Imports should remain at the very top of the file/module/function.
+- Keep Rust `use` declarations contiguous so rustfmt can sort and group them together.
 
 ### Public dependencies
 
@@ -75,6 +103,8 @@
 ### Snafu
 
 - Use Snafu-derived error types (`#[derive(Snafu)]`) for Rust error enums.
+- Keep `ensure!` conditions free of side effects. Perform mutations in separate statements and
+  check their results in `ensure!`.
 - Represent expected fallback or unavailable evidence with a documented named outcome. Do not collapse malformed or internally inconsistent state into `None` or an ordinary fallback; return a contextual Snafu error instead.
 - Prefer `context(...)` / `with_context(...)` over manual `map_err(...)` when the target error still wraps the original source. Use `with_context(...)` when building the context captures clones, allocations, or other non-trivial work.
 - Use `snafu::Location` to identify the Rust call site of a failure. Use `#[snafu(implicit)]` on location fields in derived errors and capture the caller's location in hand-written selectors and logging helpers.
