@@ -792,11 +792,12 @@ pub enum ReplicationEvent {
     /// [`DataChangeLineage::GroupReplacement`] represents one atomic old-to-new
     /// application-view transition across the complete row provider. Applications
     /// must apply complete `DataChanged` transitions in listener delivery order:
-    /// consume and record every row, then pass `position` to
+    /// consume the stream through natural exhaustion and apply every row, then pass `position` to
     /// [`ApplicationReadToken::apply_data_change`]. The runtime awaits each
     /// listener callback and does not emit the next transition until the current
-    /// callback completes. Dropping the provider abandons the remainder of that
-    /// transition.
+    /// callback completes. If the stream fails or is abandoned, return a
+    /// listener error, retain the last fully applied position and reconcile
+    /// any partial application before processing later transitions.
     ///
     /// Only independent group positions obtained from startup synchronisation, publish
     /// receipts, or other compatible group-local progress may be merged out of

@@ -7,11 +7,17 @@ use crate::api::{
     DatasetRowTransitionPageBatch,
     DatasetRowTransitionQuery,
     DatasetRowsQuery,
+    ErrorClassification,
+    ErrorClassificationSource as _,
+    ErrorOperation,
+    ErrorResolution,
+    ErrorScope,
     InMemoryStateRowView,
     PageCursor,
     PreviousRow,
     PreviousRowCreator,
     PreviousRowEvidence,
+    ProviderFailedSnafu,
     ReplicationRowMetadata,
     ReplicationStateRowTransitionView,
     RowChangeBatch,
@@ -26,8 +32,8 @@ use std::{borrow::Cow, cmp::Ordering, convert::Infallible};
 
 /// Row provider for one committed activation event.
 pub(super) struct StoreActivationRowProvider {
-    /// Store view pinned after the activation transaction commits.
-    transaction: Option<Box<dyn ReplicationStoreReadTransaction>>,
+    /// Lifecycle of the pinned store view.
+    state: ActivationProviderState,
     /// Lineage-specific row projection represented by this provider.
     source: ActivationRowSource,
     /// Deterministically ordered schemas scanned from the activated group.
@@ -50,7 +56,7 @@ impl StoreActivationRowProvider {
         group_schema: &GroupSchema,
     ) -> Self {
         Self {
-            transaction: Some(transaction),
+            state: ActivationProviderState::Streaming(transaction),
             source: ActivationRowSource::Creation { group_id },
             datasets: group_schema.datasets(),
             dataset_index: 0,
@@ -73,7 +79,7 @@ impl StoreActivationRowProvider {
         final_versions: VersionVector,
     ) -> Self {
         Self {
-            transaction: Some(transaction),
+            state: ActivationProviderState::Streaming(transaction),
             source: ActivationRowSource::GroupReplacement {
                 migration_id,
                 predecessor: ReplacementPredecessor::Hosted {
@@ -100,7 +106,7 @@ impl StoreActivationRowProvider {
         group_schema: &GroupSchema,
     ) -> Self {
         Self {
-            transaction: Some(transaction),
+            state: ActivationProviderState::Streaming(transaction),
             source: ActivationRowSource::GroupReplacement {
                 migration_id,
                 predecessor: ReplacementPredecessor::Unavailable,
@@ -116,17 +122,18 @@ impl StoreActivationRowProvider {
             ),
         }
     }
-}
-
-impl StoreActivationRowProvider {
-    /// Release the pinned read transaction after the provider is exhausted.
+    /// Release the streaming read view. Only successful release signals exhaustion.
     async fn release_transaction(&mut self) -> Result<(), RowProviderError> {
-        let Some(transaction) = self.transaction.take() else {
-            return Ok(());
+        let previous = std::mem::replace(&mut self.state, ActivationProviderState::Failed);
+        let ActivationProviderState::Streaming(transaction) = previous else {
+            unreachable!("only a streaming activation provider can release a transaction");
         };
-        ReplicationStoreReadTransaction::release(transaction)
+        transaction
+            .release()
             .await
-            .map_err(RowProviderError::from_store_error)
+            .map_err(RowProviderError::from_store_error)?;
+        self.state = ActivationProviderState::Exhausted;
+        Ok(())
     }
 
     /// Return the current dataset schema, if another dataset remains.
@@ -161,10 +168,9 @@ impl StoreActivationRowProvider {
                 .datasets
                 .get(dataset_index)
                 .expect("activation provider must have a current dataset");
-            let transaction = self
-                .transaction
-                .as_mut()
-                .expect("activation provider must retain its transaction while datasets remain");
+            let ActivationProviderState::Streaming(transaction) = &mut self.state else {
+                unreachable!("only a streaming activation provider can fill a dataset batch");
+            };
 
             match &self.source {
                 ActivationRowSource::Creation { group_id } => {
@@ -260,18 +266,51 @@ impl BatchProvider for StoreActivationRowProvider {
         mut reuse: Self::Batch,
     ) -> BoxFuture<'_, Result<Option<Self::Batch>, RowProviderError>> {
         async move {
+            match self.state {
+                ActivationProviderState::Exhausted => return Ok(None),
+                ActivationProviderState::Failed => return ProviderFailedSnafu.fail(),
+                ActivationProviderState::Streaming(_) => {
+                    // Streaming may read the next page or release its completed cut.
+                }
+            }
             reuse.clear();
             while reuse.is_empty() {
                 if self.current_dataset().is_none() {
-                    self.release_transaction().await?;
+                    self.release_transaction()
+                        .await
+                        .map_err(activation_stream_failure)?;
                     return Ok(None);
                 }
-                self.fill_current_dataset(&mut reuse).await?;
+                if let Err(error) = self.fill_current_dataset(&mut reuse).await {
+                    self.state = ActivationProviderState::Failed;
+                    return Err(activation_stream_failure(error));
+                }
             }
             Ok(Some(reuse))
         }
         .boxed()
     }
+}
+
+/// Progress of the activation read view.
+enum ActivationProviderState {
+    /// The original read transaction can still produce rows.
+    Streaming(Box<dyn ReplicationStoreReadTransaction>),
+    /// Every dataset was consumed and the transaction released successfully.
+    Exhausted,
+    /// A terminal read or release failure prevents completing the transition.
+    Failed,
+}
+
+/// Classify a terminal live stream failure after earlier batches may have been applied.
+fn activation_stream_failure(error: RowProviderError) -> RowProviderError {
+    let classification = error
+        .error_classification()
+        .unwrap_or(ErrorClassification::UNKNOWN)
+        .with_operation(ErrorOperation::ReadRows)
+        .with_scope(ErrorScope::ApplicationView)
+        .with_resolution(ErrorResolution::Reconcile);
+    error.with_classification(classification)
 }
 
 /// Number of stored activation rows requested for one listener batch.
@@ -752,7 +791,6 @@ mod tests {
     use crate::{
         api::{
             DatasetRowPageMetadata,
-            ErrorClassificationSource as _,
             PreviousRowAbsence,
             ReplicationStateRowBatch,
             ReplicationStateRowTransitionBatch,
@@ -766,6 +804,7 @@ mod tests {
                 ProviderTestRowScanResult,
                 ProviderTestScanRequest,
                 ReplicationRowStateFixture,
+                assert_provider_store_failure,
                 provider_test_read_transaction,
             },
         },
@@ -938,6 +977,25 @@ mod tests {
         )
     }
 
+    /// Verify that failure keeps the event incomplete on later reads.
+    fn assert_terminal_activation_failure(provider: &mut StoreActivationRowProvider) {
+        let Err(error) = wait_for_test_future(provider.next_batch()) else {
+            panic!("the first failure must reach the listener");
+        };
+        assert_provider_store_failure(
+            &error,
+            STORE_UNKNOWN
+                .with_operation(ErrorOperation::ReadRows)
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
+            STORE_UNKNOWN,
+        );
+        assert!(matches!(
+            wait_for_test_future(provider.next_batch()),
+            Err(RowProviderError::ProviderFailed)
+        ));
+    }
+
     #[test]
     fn creation_provider_skips_invisible_pages_advances_datasets_and_releases_after_drain() {
         let versions =
@@ -981,21 +1039,11 @@ mod tests {
             ],
             [],
         );
-        let mut provider = StoreActivationRowProvider {
-            transaction: Some(transaction),
-            source: ActivationRowSource::Creation {
-                group_id: TEST_MIGRATION_ID.new_group_id,
-            },
-            datasets: group_schema(["beta", "alpha"]).datasets(),
-            dataset_index: 0,
-            dataset_cursor: None,
-            state_rows: DatasetRowPageBatch::bounded(&Schema::empty(), ACTIVATION_ROWS_PER_BATCH),
-            transition_rows: DatasetRowTransitionPageBatch::bounded(
-                &Schema::empty(),
-                &Schema::empty(),
-                ACTIVATION_ROWS_PER_BATCH,
-            ),
-        };
+        let mut provider = StoreActivationRowProvider::for_creation(
+            transaction,
+            TEST_MIGRATION_ID.new_group_id,
+            &group_schema(["beta", "alpha"]),
+        );
 
         let first = wait_for_test_future(provider.fill_batch(RowChangeBatch::new()))
             .expect("first provider batch must load")
@@ -1055,8 +1103,8 @@ mod tests {
                     "docs",
                     vec![stored_row(
                         1,
-                        "hidden",
-                        true,
+                        "first visible row",
+                        false,
                         Some(UpdateId::INITIAL_STATE_ORIGIN),
                         versions,
                     )],
@@ -1066,29 +1114,16 @@ mod tests {
             ],
             [],
         );
-        let mut provider = StoreActivationRowProvider {
-            transaction: Some(transaction),
-            source: ActivationRowSource::Creation {
-                group_id: TEST_MIGRATION_ID.new_group_id,
-            },
-            datasets: group_schema(["docs"]).datasets(),
-            dataset_index: 0,
-            dataset_cursor: None,
-            state_rows: DatasetRowPageBatch::bounded(&Schema::empty(), ACTIVATION_ROWS_PER_BATCH),
-            transition_rows: DatasetRowTransitionPageBatch::bounded(
-                &Schema::empty(),
-                &Schema::empty(),
-                ACTIVATION_ROWS_PER_BATCH,
-            ),
-        };
-
-        let result = wait_for_test_future(provider.fill_batch(RowChangeBatch::new()));
-        let Err(error) = result else {
-            panic!("row scan failure must reach the listener provider");
-        };
-        assert_eq!(error.error_classification(), Some(STORE_UNKNOWN));
-        assert!(matches!(error, RowProviderError::Store { .. }));
-        drop(provider);
+        let mut provider = StoreActivationRowProvider::for_creation(
+            transaction,
+            TEST_MIGRATION_ID.new_group_id,
+            &group_schema(["docs"]),
+        );
+        let batch = wait_for_test_future(provider.next_batch())
+            .expect("first page should load")
+            .expect("first page should contain one row");
+        assert_eq!(batch.len(), 1);
+        assert_terminal_activation_failure(&mut provider);
 
         let state = state
             .lock()
@@ -1101,61 +1136,38 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "activation provider must retain its transaction while datasets remain"
-    )]
-    fn provider_panics_if_its_transaction_is_missing_before_exhaustion() {
-        let mut provider = StoreActivationRowProvider {
-            transaction: None,
-            source: ActivationRowSource::Creation {
-                group_id: TEST_MIGRATION_ID.new_group_id,
-            },
-            datasets: group_schema(["docs"]).datasets(),
-            dataset_index: 0,
-            dataset_cursor: None,
-            state_rows: DatasetRowPageBatch::bounded(&Schema::empty(), ACTIVATION_ROWS_PER_BATCH),
-            transition_rows: DatasetRowTransitionPageBatch::bounded(
-                &Schema::empty(),
-                &Schema::empty(),
-                ACTIVATION_ROWS_PER_BATCH,
-            ),
-        };
-
-        let _batch = wait_for_test_future(provider.fill_batch(RowChangeBatch::new()));
+    fn provider_keeps_final_release_failure_terminal() {
+        let (transaction, state) = provider_test_read_transaction([], []);
+        state
+            .lock()
+            .expect("state lock should be available")
+            .release_error = Some(test_store_error());
+        let mut provider = StoreActivationRowProvider::for_creation(
+            transaction,
+            TEST_MIGRATION_ID.new_group_id,
+            &group_schema([]),
+        );
+        assert_terminal_activation_failure(&mut provider);
+        assert_eq!(
+            state
+                .lock()
+                .expect("state lock should be available")
+                .release_count,
+            1
+        );
     }
 
     #[test]
     fn provider_propagates_transition_scan_failure_and_drops_transaction() {
         let (transaction, state) = provider_test_read_transaction([], [Err(test_store_error())]);
-        let mut provider = StoreActivationRowProvider {
-            transaction: Some(transaction),
-            source: ActivationRowSource::GroupReplacement {
-                migration_id: TEST_MIGRATION_ID,
-                predecessor: ReplacementPredecessor::Hosted {
-                    local_member_index: MemberIndex::new(0),
-                    final_versions: VersionVector::initial(
-                        NonZeroUsize::new(2).expect("test group must have members"),
-                    ),
-                },
-            },
-            datasets: group_schema(["docs"]).datasets(),
-            dataset_index: 0,
-            dataset_cursor: None,
-            state_rows: DatasetRowPageBatch::bounded(&Schema::empty(), ACTIVATION_ROWS_PER_BATCH),
-            transition_rows: DatasetRowTransitionPageBatch::bounded(
-                &Schema::empty(),
-                &Schema::empty(),
-                ACTIVATION_ROWS_PER_BATCH,
-            ),
-        };
-
-        let result = wait_for_test_future(provider.fill_batch(RowChangeBatch::new()));
-        let Err(error) = result else {
-            panic!("transition scan failure must reach the listener provider");
-        };
-        assert_eq!(error.error_classification(), Some(STORE_UNKNOWN));
-        assert!(matches!(error, RowProviderError::Store { .. }));
-        drop(provider);
+        let mut provider = StoreActivationRowProvider::hosted_replacement(
+            transaction,
+            TEST_MIGRATION_ID,
+            &group_schema(["docs"]),
+            MemberIndex::new(0),
+            VersionVector::initial(NonZeroUsize::new(2).expect("test group must have members")),
+        );
+        assert_terminal_activation_failure(&mut provider);
 
         let state = state
             .lock()
@@ -1168,25 +1180,20 @@ mod tests {
     #[test]
     fn empty_provider_releases_transaction_without_scanning() {
         let (transaction, state) = provider_test_read_transaction([], []);
-        let mut provider = StoreActivationRowProvider {
-            transaction: Some(transaction),
-            source: ActivationRowSource::Creation {
-                group_id: TEST_MIGRATION_ID.new_group_id,
-            },
-            datasets: Vec::new(),
-            dataset_index: 0,
-            dataset_cursor: None,
-            state_rows: DatasetRowPageBatch::bounded(&Schema::empty(), ACTIVATION_ROWS_PER_BATCH),
-            transition_rows: DatasetRowTransitionPageBatch::bounded(
-                &Schema::empty(),
-                &Schema::empty(),
-                ACTIVATION_ROWS_PER_BATCH,
-            ),
-        };
+        let mut provider = StoreActivationRowProvider::for_creation(
+            transaction,
+            TEST_MIGRATION_ID.new_group_id,
+            &group_schema([]),
+        );
 
         assert!(
             wait_for_test_future(provider.fill_batch(RowChangeBatch::new()))
                 .expect("empty provider must release cleanly")
+                .is_none()
+        );
+        assert!(
+            wait_for_test_future(provider.next_batch())
+                .expect("repeated exhaustion should stay successful")
                 .is_none()
         );
 

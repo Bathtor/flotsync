@@ -295,6 +295,10 @@ define_error_dimension! {
         Store => "SX",
         /// Publish local changes.
         Publish => "PX",
+        /// Prepare or advance startup application synchronisation.
+        Synchronise => "YX",
+        /// Read rows from a replication provider.
+        ReadRows => "RX",
         /// The attempted operation is unspecified or unrecognised.
         Unknown => "XX",
     }

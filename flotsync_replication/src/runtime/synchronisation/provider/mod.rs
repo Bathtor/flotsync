@@ -17,6 +17,9 @@ use crate::api::{
     DatasetRowPageBatch,
     DatasetRowsQuery,
     DatasetSchema,
+    ErrorClassification,
+    ErrorClassificationSource as _,
+    ErrorOperation,
     ErrorResolution,
     ErrorScope,
     GroupReadToken,
@@ -29,7 +32,6 @@ use crate::api::{
     RowId,
     RowProviderError,
     SnapshotRowBatch,
-    StoreError,
 };
 use flotsync_core::GroupId;
 use flotsync_data_types::schema::Schema;
@@ -101,7 +103,7 @@ impl StoreSynchronisationProvider {
     /// consumed and the retained transaction has now been released.
     /// [`Self::is_exhausted`] distinguishes those cases for completion.
     ///
-    /// An operation-scoped retry error restores the pending candidate, so
+    /// An operation-scoped retry error leaves the candidate queued, so
     /// another call retries inside the same read transaction. Other errors
     /// leave the provider failed and prevent further reconciliation.
     pub(in crate::runtime) async fn claim_next_group(
@@ -118,59 +120,49 @@ impl StoreSynchronisationProvider {
     ///
     /// `Ok(Some(_))` exposes the resolved front entry. `Ok(None)` means either
     /// the previously exposed entry remains installed or no work remains after
-    /// releasing the transaction. A preparation error restores its incremental
-    /// candidate before returning; retry classification determines whether the
-    /// provider remains readable or enters the failed state.
+    /// releasing the transaction. Incremental preparation leaves its candidate
+    /// queued until success, including if the future is cancelled.
     async fn claim_streaming_group(
         &mut self,
     ) -> Result<Option<ClaimedGroupSynchronisation<'_>>, RowProviderError> {
         if self.current_group.is_some() {
             Ok(None)
+        } else if let Some(PendingGroupSynchronisation::Incremental(candidate)) =
+            self.pending_groups.front()
+        {
+            let transaction = self.state.get_streaming_transaction();
+            match prepare_incremental_group(transaction, candidate, self.max_rows_per_batch).await {
+                Ok(preparation) => {
+                    let Some(PendingGroupSynchronisation::Incremental(candidate)) =
+                        self.pending_groups.pop_front()
+                    else {
+                        unreachable!("successful preparation must have an incremental candidate");
+                    };
+                    let current = candidate.into_resolved(preparation);
+                    Ok(Some(self.install_current_group(current)))
+                }
+                Err(source) => Err(self.handle_preparation_error(source)),
+            }
         } else if let Some(pending) = self.pending_groups.pop_front() {
             match pending {
                 PendingGroupSynchronisation::Snapshot(group) => {
                     let current = group.into_resolved_snapshot();
                     Ok(Some(self.install_current_group(current)))
                 }
-                PendingGroupSynchronisation::Incremental(candidate) => {
-                    match self.prepare_incremental_candidate(&candidate).await {
-                        Ok(preparation) => {
-                            let current = candidate.into_resolved(preparation);
-                            Ok(Some(self.install_current_group(current)))
-                        }
-                        Err(source) => {
-                            let pending = PendingGroupSynchronisation::Incremental(candidate);
-                            self.pending_groups.push_front(pending);
-                            Err(self.handle_preparation_error(source))
-                        }
-                    }
+                PendingGroupSynchronisation::Incremental(_) => {
+                    unreachable!("incremental preparation is handled before dequeuing")
                 }
                 PendingGroupSynchronisation::Retired { group_id } => {
                     if self.pending_groups.is_empty() {
-                        self.finish_exhausted().await?;
+                        self.finish_exhausted(ErrorOperation::Synchronise).await?;
                     }
                     Ok(Some(ClaimedGroupSynchronisation::Retired { group_id }))
                 }
             }
         } else {
-            self.finish_exhausted().await?;
+            self.finish_exhausted(ErrorOperation::Synchronise).await?;
             Ok(None)
         }
-    }
-
-    /// Prepare one incremental candidate inside the proven streaming transaction.
-    ///
-    /// `Ok(Complete(_))` contains its coalesced current changes, while
-    /// `Ok(SnapshotRequired)` requests conversion of the same candidate to a
-    /// complete snapshot. Errors leave lifecycle handling and queue restoration
-    /// to the caller.
-    async fn prepare_incremental_candidate(
-        &mut self,
-        candidate: &IncrementalCandidate,
-    ) -> Result<IncrementalEvidence<Vec<RowChange>>, IncrementalPreparationError> {
-        let batch_size = self.max_rows_per_batch;
-        let transaction = self.state.get_streaming_transaction();
-        prepare_incremental_group(transaction, candidate, batch_size).await
     }
 
     /// Install resolved work and expose its matching borrowed provider.
@@ -232,23 +224,25 @@ impl StoreSynchronisationProvider {
     ///
     /// A retryable operation-scoped store error leaves the retained transaction
     /// streaming. Every other error changes the provider to the terminal failed
-    /// state. The returned public error preserves the store classification or
-    /// wraps the contextual preparation failure as an external provider error.
+    /// state and requires recovery from a fresh load.
     fn handle_preparation_error(
         &mut self,
         source: IncrementalPreparationError,
     ) -> RowProviderError {
-        match source {
+        let error = match source {
             IncrementalPreparationError::Store { source } => {
-                if !store_failure_is_retryable_in_transaction(&source) {
-                    self.state = StoreSynchronisationProviderState::Failed;
-                }
                 RowProviderError::from_store_error(source)
             }
-            source => {
-                self.state = StoreSynchronisationProviderState::Failed;
-                provider_external_error(source)
-            }
+            source => provider_external_error(source),
+        };
+        if let Some(classification) = error.error_classification()
+            && classification.scope == ErrorScope::Operation
+            && classification.resolution == ErrorResolution::Retry
+        {
+            error.with_classification(classification.with_operation(ErrorOperation::Synchronise))
+        } else {
+            self.state = StoreSynchronisationProviderState::Failed;
+            terminal_startup_failure(error, ErrorOperation::Synchronise)
         }
     }
 
@@ -264,16 +258,15 @@ impl StoreSynchronisationProvider {
     /// Release this provider without representing its remaining work as consumed.
     ///
     /// A streaming provider explicitly releases its transaction and returns any
-    /// release failure. An exhausted provider needs no work and succeeds. An
-    /// already failed provider returns the sticky provider-failed error.
+    /// release failure. Exhausted and failed providers have no retained
+    /// transaction to release and succeed.
     pub(in crate::runtime) async fn abort(self) -> Result<(), RowProviderError> {
         match self.state {
-            StoreSynchronisationProviderState::Streaming(transaction) => transaction
-                .release()
-                .await
-                .map_err(RowProviderError::from_store_error),
-            StoreSynchronisationProviderState::Exhausted => Ok(()),
-            StoreSynchronisationProviderState::Failed => ProviderFailedSnafu.fail(),
+            StoreSynchronisationProviderState::Streaming(transaction) => {
+                release_startup_transaction(transaction, ErrorOperation::Synchronise).await
+            }
+            StoreSynchronisationProviderState::Exhausted
+            | StoreSynchronisationProviderState::Failed => Ok(()),
         }
     }
 
@@ -283,17 +276,17 @@ impl StoreSynchronisationProvider {
     /// this again while exhausted is a successful no-op. A release failure or
     /// an already failed provider leaves the state as `Failed` and returns an
     /// error. Both group slots must be empty before this method is called.
-    async fn finish_exhausted(&mut self) -> Result<(), RowProviderError> {
+    async fn finish_exhausted(
+        &mut self,
+        operation: ErrorOperation,
+    ) -> Result<(), RowProviderError> {
         debug_assert!(self.pending_groups.is_empty());
         debug_assert!(self.current_group.is_none());
         let previous =
             std::mem::replace(&mut self.state, StoreSynchronisationProviderState::Failed);
         match previous {
             StoreSynchronisationProviderState::Streaming(transaction) => {
-                transaction
-                    .release()
-                    .await
-                    .map_err(RowProviderError::from_store_error)?;
+                release_startup_transaction(transaction, operation).await?;
                 self.state = StoreSynchronisationProviderState::Exhausted;
                 Ok(())
             }
@@ -305,11 +298,12 @@ impl StoreSynchronisationProvider {
         }
     }
 
-    /// Enter the failed state and explicitly release any retained transaction.
+    /// Enter the failed state, discard the current group and release any retained transaction.
     ///
     /// Release failures are logged because the original paging or projection
     /// failure remains the actionable error returned to the caller.
     async fn fail_and_release_transaction(&mut self) {
+        self.current_group = None;
         let previous =
             std::mem::replace(&mut self.state, StoreSynchronisationProviderState::Failed);
         if let StoreSynchronisationProviderState::Streaming(transaction) = previous
@@ -321,23 +315,34 @@ impl StoreSynchronisationProvider {
         }
     }
 
+    /// Return whether a borrowed group provider has already reached natural EOF.
+    ///
+    /// Only the current provider can borrow this state. While that borrow is
+    /// live, an absent group in a non-failed state implies successful exhaustion.
+    fn current_group_exhausted(&self) -> bool {
+        self.current_group.is_none()
+            && !matches!(self.state, StoreSynchronisationProviderState::Failed)
+    }
+
     /// Fill one full snapshot batch without advancing into a later group.
     ///
-    /// `Ok(Batch(_))` carries visible rows and restores the updated snapshot
-    /// cursor for the provider's next call. `Ok(GroupExhausted)` means every
-    /// dataset was consumed; the current entry remains absent and the retained
-    /// transaction is released when no pending group remains.
+    /// `Ok(Some(_))` carries visible rows. The snapshot stays installed across
+    /// paging awaits so cancellation cannot skip it. `Ok(None)` means every
+    /// dataset was consumed and the group was cleared. The final group also
+    /// releases the retained transaction.
     ///
-    /// Any store or projection error invalidates the in-progress page cursor,
-    /// leaves the current snapshot absent, explicitly releases the retained
-    /// transaction, and changes the provider to `Failed`.
+    /// A store or projection error discards the snapshot cursor, releases the
+    /// retained transaction, and changes the provider to `Failed`.
     async fn fill_snapshot_batch(
         &mut self,
         mut reuse: SnapshotRowBatch,
-    ) -> Result<CurrentBatchOutcome<SnapshotRowBatch>, RowProviderError> {
+    ) -> Result<Option<SnapshotRowBatch>, RowProviderError> {
+        if self.current_group_exhausted() {
+            return Ok(None);
+        }
         reuse.clear();
-        let current = self.current_group.take();
-        let Some(ResolvedGroupSynchronisation::Snapshot(mut group)) = current else {
+        let Some(ResolvedGroupSynchronisation::Snapshot(group)) = self.current_group.as_mut()
+        else {
             self.fail_and_release_transaction().await;
             return ProviderFailedSnafu.fail();
         };
@@ -345,7 +350,7 @@ impl StoreSynchronisationProvider {
         while reuse.is_empty() {
             let Some(dataset) = group.datasets.front().cloned() else {
                 self.finish_current_group().await?;
-                return Ok(CurrentBatchOutcome::GroupExhausted);
+                return Ok(None);
             };
             let group_id = group.group_id;
             let dataset_id = dataset.dataset_id.clone();
@@ -369,7 +374,7 @@ impl StoreSynchronisationProvider {
             if let Err(source) = scan_result {
                 let error = RowProviderError::from_store_error(source.into());
                 self.fail_and_release_transaction().await;
-                return Err(error);
+                return Err(terminal_startup_failure(error, ErrorOperation::ReadRows));
             }
 
             let rows = reuse.prepare(schema, self.max_rows_per_batch.get());
@@ -386,7 +391,7 @@ impl StoreSynchronisationProvider {
             }
             if let Some(error) = projection_error {
                 self.fail_and_release_transaction().await;
-                return Err(error);
+                return Err(terminal_startup_failure(error, ErrorOperation::ReadRows));
             }
 
             let cursor = group
@@ -399,26 +404,27 @@ impl StoreSynchronisationProvider {
             }
         }
 
-        self.current_group = Some(ResolvedGroupSynchronisation::Snapshot(group));
-        Ok(CurrentBatchOutcome::Batch(reuse))
+        Ok(Some(reuse))
     }
 
     /// Fill the one in-memory incremental collection.
     ///
-    /// A non-empty collection is returned once as `Ok(Batch(_))`, with emitted
-    /// state restored for the required exhaustion call. Its next call returns
-    /// `Ok(GroupExhausted)`. An empty collection is exhausted immediately.
+    /// A non-empty collection is returned once as `Ok(Some(_))`, with emitted
+    /// state retained for the required exhaustion call. Its next call returns
+    /// `Ok(None)`. An empty collection is exhausted immediately.
     /// Exhaustion leaves the current entry absent and releases the retained
     /// transaction when no pending group remains. A variant mismatch returns
     /// the sticky provider error and leaves the provider failed.
     async fn fill_change_batch(
         &mut self,
         mut reuse: RowChangeBatch,
-    ) -> Result<CurrentBatchOutcome<RowChangeBatch>, RowProviderError> {
+    ) -> Result<Option<RowChangeBatch>, RowProviderError> {
+        if self.current_group_exhausted() {
+            return Ok(None);
+        }
         reuse.clear();
-        let current = self.current_group.take();
-        let Some(ResolvedGroupSynchronisation::Changes(mut group)) = current else {
-            self.state = StoreSynchronisationProviderState::Failed;
+        let Some(ResolvedGroupSynchronisation::Changes(group)) = self.current_group.as_mut() else {
+            self.fail_and_release_transaction().await;
             return ProviderFailedSnafu.fail();
         };
         let has_batch = if group.emitted {
@@ -429,23 +435,22 @@ impl StoreSynchronisationProvider {
             !reuse.is_empty()
         };
         if has_batch {
-            self.current_group = Some(ResolvedGroupSynchronisation::Changes(group));
-            Ok(CurrentBatchOutcome::Batch(reuse))
+            Ok(Some(reuse))
         } else {
             self.finish_current_group().await?;
-            Ok(CurrentBatchOutcome::GroupExhausted)
+            Ok(None)
         }
     }
 
-    /// Finish already-removed current work and release an otherwise empty provider.
+    /// Clear completed current work and release an otherwise empty provider.
     ///
     /// Returns success without touching the transaction while pending groups
     /// remain. With no pending work, successful release exhausts the provider;
     /// release failure leaves it failed and is returned to the caller.
     async fn finish_current_group(&mut self) -> Result<(), RowProviderError> {
-        debug_assert!(self.current_group.is_none());
+        self.current_group = None;
         if self.pending_groups.is_empty() {
-            self.finish_exhausted().await
+            self.finish_exhausted(ErrorOperation::ReadRows).await
         } else {
             Ok(())
         }
@@ -469,11 +474,7 @@ impl BatchProvider for StoreGroupSnapshotProvider<'_> {
         &mut self,
         reuse: Self::Batch,
     ) -> BoxFuture<'_, Result<Option<Self::Batch>, RowProviderError>> {
-        async move {
-            let outcome = self.synchronisation.fill_snapshot_batch(reuse).await?;
-            Ok(outcome.into_provider_option())
-        }
-        .boxed()
+        self.synchronisation.fill_snapshot_batch(reuse).boxed()
     }
 }
 
@@ -494,11 +495,7 @@ impl BatchProvider for StoreGroupChangeProvider<'_> {
         &mut self,
         reuse: Self::Batch,
     ) -> BoxFuture<'_, Result<Option<Self::Batch>, RowProviderError>> {
-        async move {
-            let outcome = self.synchronisation.fill_change_batch(reuse).await?;
-            Ok(outcome.into_provider_option())
-        }
-        .boxed()
+        self.synchronisation.fill_change_batch(reuse).boxed()
     }
 }
 
@@ -542,26 +539,6 @@ struct ResolvedGroupChanges {
     rows: Vec<RowChange>,
     /// Whether the one complete in-memory batch was already returned.
     emitted: bool,
-}
-
-/// Internal result of advancing one installed group row provider.
-enum CurrentBatchOutcome<Batch> {
-    /// One non-empty application batch was produced and current work remains installed.
-    Batch(Batch),
-    /// The installed group was naturally exhausted and removed.
-    GroupExhausted,
-}
-
-impl<Batch> CurrentBatchOutcome<Batch> {
-    /// Convert the internal lifecycle result to the public batch-provider convention.
-    ///
-    /// `Batch` becomes `Some(batch)`, while `GroupExhausted` becomes `None`.
-    fn into_provider_option(self) -> Option<Batch> {
-        match self {
-            Self::Batch(batch) => Some(batch),
-            Self::GroupExhausted => None,
-        }
-    }
 }
 
 impl IncrementalCandidate {
@@ -635,15 +612,34 @@ impl StoreSynchronisationProviderState {
     }
 }
 
-/// Return whether one failed operation can be repeated inside its existing transaction.
-///
-/// `true` means the error is operation-scoped with a retry resolution, so the
-/// same retained transaction remains usable. `false` means retrying within that
-/// transaction is not supported.
-fn store_failure_is_retryable_in_transaction(source: &StoreError) -> bool {
-    let classification = source.classification();
-    classification.scope == ErrorScope::Operation
-        && classification.resolution == ErrorResolution::Retry
+/// Release the startup read transaction and classify failure for the caller's operation.
+async fn release_startup_transaction(
+    transaction: Box<dyn ReplicationStoreReadTransaction>,
+    operation: ErrorOperation,
+) -> Result<(), RowProviderError> {
+    transaction.release().await.map_err(|source| {
+        terminal_startup_failure(RowProviderError::from_store_error(source), operation)
+    })
+}
+
+/// Classify a failure that invalidated the startup read cut. Retrying a
+/// transient failure needs a new runtime. Other advice can identify work
+/// the caller must do before reloading.
+fn terminal_startup_failure(
+    error: RowProviderError,
+    operation: ErrorOperation,
+) -> RowProviderError {
+    let classification = error
+        .error_classification()
+        .unwrap_or(ErrorClassification::UNKNOWN.with_scope(ErrorScope::Runtime));
+    let classification = if classification.resolution == ErrorResolution::Retry {
+        classification
+            .with_scope(ErrorScope::Runtime)
+            .with_resolution(ErrorResolution::Recreate)
+    } else {
+        classification
+    };
+    error.with_classification(classification.with_operation(operation))
 }
 
 /// Preserve an arbitrary provider source through the public provider error shape.

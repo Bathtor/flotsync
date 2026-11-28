@@ -338,6 +338,8 @@ pub(in crate::runtime) struct DatasetRowStateTransitionPageFixture {
 /// One retained-history query observed by the failure-injecting store wrapper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReplicationUpdateLoadRequest {
+    /// Read transaction that served the request.
+    transaction_id: StoreTransactionId,
     /// Group whose update history was queried.
     group_id: GroupId,
     /// History subset requested by the caller.
@@ -401,11 +403,14 @@ struct FailingStoreControlState {
     /// A one-shot error to report after a matching underlying commit succeeds.
     commit_reply_fault: Option<CommitReplyFault>,
     read_transaction_failure: ReadTransactionFailure,
-    fail_next_read_release: bool,
+    fail_next_read_release: Option<ErrorClassification>,
     read_release_count: usize,
     snapshot_scan_failures: VecDeque<ErrorClassification>,
     replication_update_load_failures: VecDeque<ErrorClassification>,
-    replication_update_load_count: usize,
+    /// Leave the next snapshot page pending until its caller drops it.
+    suspend_next_snapshot_scan: bool,
+    /// Leave the next update page pending until its caller drops it.
+    suspend_next_replication_update_load: bool,
     replication_update_load_requests: Vec<ReplicationUpdateLoadRequest>,
     /// Optional deterministic replacement for all-groups reads in malformed-store tests.
     loaded_groups_override: Option<Vec<ReplicationGroupRecord>>,
@@ -489,8 +494,8 @@ impl<S> FailingStore<S> {
     }
 
     /// Fail the next explicit read-transaction release.
-    fn fail_next_read_release(&self) {
-        Self::lock_control(&self.control).fail_next_read_release = true;
+    fn fail_next_read_release(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).fail_next_read_release = Some(classification);
     }
 
     /// Fail the next snapshot scan with the selected store classification.
@@ -500,16 +505,21 @@ impl<S> FailingStore<S> {
             .push_back(classification);
     }
 
+    /// Start the next snapshot page attempt without resolving its future.
+    fn suspend_next_snapshot_scan(&self) {
+        Self::lock_control(&self.control).suspend_next_snapshot_scan = true;
+    }
+
+    /// Suspend the next update page load inside incremental preparation.
+    fn suspend_next_replication_update_load(&self) {
+        Self::lock_control(&self.control).suspend_next_replication_update_load = true;
+    }
+
     /// Fail the next replication-update range load with the selected classification.
     fn fail_next_replication_update_load(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control)
             .replication_update_load_failures
             .push_back(classification);
-    }
-
-    /// Return how many replication-update range loads passed through this wrapper.
-    fn replication_update_load_count(&self) -> usize {
-        Self::lock_control(&self.control).replication_update_load_count
     }
 
     /// Return every retained-history query observed by this wrapper.
@@ -985,21 +995,27 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         cursor: &'call mut PageCursor<ReplicationUpdatesQuery<'query>>,
         batch: &'call mut dyn PageBatch<Input = ReplicationUpdatePageInput, Metadata = ()>,
     ) -> BoxFuture<'call, Result<(), PageError>> {
-        let has_injected_failure = {
+        let transaction_id = self.transaction_id();
+        let (suspend, has_injected_failure) = {
             let mut control = Self::lock_control(&self.control);
-            control.replication_update_load_count += 1;
             control
                 .replication_update_load_requests
                 .push(ReplicationUpdateLoadRequest {
+                    transaction_id,
                     group_id: cursor.params().group_id(),
                     filter: cursor.params().filter(),
                     limit: batch.page_limit().into_option(),
                 });
-            !control.replication_update_load_failures.is_empty()
+            (
+                std::mem::take(&mut control.suspend_next_replication_update_load),
+                !control.replication_update_load_failures.is_empty(),
+            )
         };
-        if has_injected_failure {
+        if suspend {
+            std::future::pending().boxed()
+        } else if has_injected_failure {
             let result = execute_injected_sqlite_update_page_failure(
-                self.transaction_id(),
+                transaction_id,
                 cursor,
                 batch,
                 &self.control,
@@ -1031,9 +1047,21 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
     ) -> BoxFuture<'call, Result<(), PageError>> {
         let transaction_id = self.transaction_id();
         if self.provider_scan.is_none() {
-            let has_injected_failure = !Self::lock_control(&self.control)
-                .snapshot_scan_failures
-                .is_empty();
+            let (suspend, has_injected_failure) = {
+                let mut control = Self::lock_control(&self.control);
+                (
+                    std::mem::take(&mut control.suspend_next_snapshot_scan),
+                    !control.snapshot_scan_failures.is_empty(),
+                )
+            };
+            if suspend {
+                return async move {
+                    let _page = cursor
+                        .begin_page::<SqliteTextPageContinuation, _>(transaction_id, batch)?;
+                    std::future::pending().await
+                }
+                .boxed();
+            }
             if has_injected_failure {
                 let result = execute_injected_sqlite_row_scan_failure(
                     transaction_id,
@@ -1170,25 +1198,24 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             ..
         } = *self;
         if let Some(provider_scan) = provider_scan {
-            provider_scan
+            let mut state = provider_scan
                 .state
                 .lock()
-                .expect("provider transaction state mutex must not be poisoned")
-                .release_count += 1;
-            return futures_util::future::ready(Ok(())).boxed();
+                .expect("provider transaction state mutex must not be poisoned");
+            state.release_count += 1;
+            return futures_util::future::ready(state.release_error.take().map_or(Ok(()), Err))
+                .boxed();
         }
-        let should_fail = {
+        let release_failure = {
             let mut control = Self::lock_control(&control);
             control.read_release_count += 1;
             std::mem::take(&mut control.fail_next_read_release)
         };
-        if should_fail {
+        if let Some(classification) = release_failure {
             let source = std::io::Error::other(
                 "failing store intentionally failed read transaction release",
             );
-            let result = Err::<(), _>(source)
-                .boxed()
-                .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU);
+            let result = Err(StoreError::new(classification, source));
             return futures_util::future::ready(result).boxed();
         }
         inner
@@ -2033,8 +2060,28 @@ pub(in crate::runtime) struct ProviderTestTransactionState {
     pub(in crate::runtime) transition_requests: Vec<ProviderTestScanRequest>,
     /// Number of explicit release calls.
     pub(in crate::runtime) release_count: usize,
+    /// Failure returned by the next explicit release, if configured.
+    pub(in crate::runtime) release_error: Option<StoreError>,
     /// Number of transaction values dropped.
     pub(in crate::runtime) drop_count: usize,
+}
+
+/// Verify both the provider's recovery advice and the underlying store classification.
+pub(in crate::runtime) fn assert_provider_store_failure(
+    error: &RowProviderError,
+    expected: ErrorClassification,
+    store_classification: ErrorClassification,
+) {
+    use crate::ErrorClassificationSource as _;
+
+    assert_eq!(error.error_classification(), Some(expected));
+    let RowProviderError::Store { source, .. } = error else {
+        panic!("expected a provider store error, got {error:?}");
+    };
+    let store_error = source
+        .downcast_ref::<StoreError>()
+        .expect("provider should retain the store error");
+    assert_eq!(store_error.classification(), store_classification);
 }
 
 /// Build one valid stored update whose causal metadata is checked across a page boundary.

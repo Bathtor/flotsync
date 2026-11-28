@@ -40,16 +40,25 @@ pub enum DatasetIdError {
     },
 }
 
+/// Failure to prepare or read rows through a replication provider.
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum RowProviderError {
     /// A provider operation failed for reasons unrelated to replication storage.
     #[snafu(display("Row provider failed: {source}"))]
     ProviderExternal { source: BoxError },
+    /// A non-store failure with recovery advice for the provider's caller.
+    #[snafu(display("Row provider failed [{classification}]: {source}"))]
+    ClassifiedProviderFailure {
+        /// Classification for the caller's operation.
+        classification: ErrorClassification,
+        /// Original failure.
+        source: BoxError,
+    },
     /// A provider operation failed while accessing replication storage.
     #[snafu(display("Row provider store operation failed [{classification}]: {source}"))]
     Store {
-        /// Typed store classification retained before boxing the concrete source.
+        /// Classification for the caller's operation. The source retains the store classification.
         classification: ErrorClassification,
         /// Concrete store error retained for diagnostics and downcasting.
         source: BoxError,
@@ -60,11 +69,31 @@ pub enum RowProviderError {
 }
 
 impl RowProviderError {
-    /// Box one store error while retaining its public retry classification.
+    /// Retain a store error and its classification for translation at the provider boundary.
     pub(crate) fn from_store_error(source: StoreError) -> Self {
         Self::Store {
             classification: source.classification(),
             source: source.into(),
+        }
+    }
+
+    /// Set recovery advice for the original failure at the caller's boundary.
+    ///
+    /// The sticky failure marker carries no new advice. The first failure carries
+    /// any prerequisite the caller needs to address.
+    pub(crate) fn with_classification(self, classification: ErrorClassification) -> Self {
+        match self {
+            Self::Store { source, .. } => Self::Store {
+                classification,
+                source,
+            },
+            Self::ProviderExternal { source } | Self::ClassifiedProviderFailure { source, .. } => {
+                Self::ClassifiedProviderFailure {
+                    classification,
+                    source,
+                }
+            }
+            Self::ProviderFailed => Self::ProviderFailed,
         }
     }
 }
@@ -72,7 +101,8 @@ impl RowProviderError {
 impl ErrorClassificationSource for RowProviderError {
     fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::Store { classification, .. } => Some(*classification),
+            Self::Store { classification, .. }
+            | Self::ClassifiedProviderFailure { classification, .. } => Some(*classification),
             Self::ProviderExternal { .. } | Self::ProviderFailed => None,
         }
     }

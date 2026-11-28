@@ -445,8 +445,10 @@ impl<R> std::fmt::Debug for ReplicationRuntimeLoad<R> {
 /// Partly started runtime and coherent application reconciliation prepared from local storage.
 ///
 /// Apply each group reconciliation and record its resulting position before
-/// requesting the next group. Applications may persist positions independently
-/// per group, or persist [`Self::final_read_token`] atomically after applying
+/// requesting the next group. Record a group position only after applying
+/// the complete group entry and exhausting its row provider, including for
+/// an empty stream. Applications may persist positions independently per
+/// group, or persist [`Self::final_read_token`] atomically after applying
 /// the complete reconciliation.
 /// Call [`Self::complete`] only after every group is exhausted; completion then
 /// begins live replication operations.
@@ -480,9 +482,17 @@ impl ApplicationSynchronisation {
     /// naturally; dropping an incomplete provider also causes subsequent calls
     /// to return `Ok(None)`, but leaves this synchronisation incomplete.
     ///
-    /// An operation-scoped retryable store failure leaves the current group
-    /// unclaimed, so the caller may repeat this method inside the same retained
-    /// store transaction.
+    /// Cancelling this future during incremental preparation leaves the group
+    /// queued for the next call.
+    ///
+    /// An error classified as [`ErrorScope::Operation`](crate::ErrorScope::Operation)
+    /// with [`ErrorResolution::Retry`](crate::ErrorResolution::Retry) leaves the
+    /// current group unclaimed and the read transaction usable. Repeat this
+    /// method on the same synchronisation to attempt the same group. For other
+    /// failures, address any prerequisite indicated by the classification, shut
+    /// down this staged runtime, then load again. A fresh load can reuse fully
+    /// applied checkpoints. Roll back or reconcile partial writes before relying
+    /// on the saved position.
     ///
     /// # Errors
     ///
@@ -533,11 +543,11 @@ impl ApplicationSynchronisation {
     /// # Errors
     ///
     /// Returns [`LoadError::SynchronisationIncomplete`] if not every group
-    /// entry was consumed through natural provider exhaustion. Such a partial
-    /// application state has no defined position from which incremental events
-    /// can safely continue, so failed completion shuts down the staged runtime
-    /// and requires a fresh load. Runtime startup or cleanup failures are
-    /// returned through other [`LoadError`] variants.
+    /// entry was consumed through natural provider exhaustion, even if
+    /// [`Self::next_group`] already returned `Ok(None)`. Failed completion shuts
+    /// down the staged runtime and requires a fresh load. Recover any partially
+    /// applied group before reusing its saved position. Runtime startup or
+    /// cleanup failures are returned through other [`LoadError`] variants.
     pub async fn complete(self) -> Result<Arc<dyn ReplicationApi>, LoadError> {
         let runtime = self.complete_typed().await?;
         Ok(runtime)
@@ -756,6 +766,10 @@ impl GroupSnapshotSynchronisation<'_> {
     }
 
     /// Return this group's bounded snapshot-row provider.
+    ///
+    /// After natural exhaustion, further reads return `Ok(None)`. Cancelling
+    /// a read in progress can invalidate its store cursor. The snapshot
+    /// remains incomplete until the provider reaches natural exhaustion.
     pub fn rows(&mut self) -> &mut SnapshotRowProvider<'_> {
         &mut self.rows
     }
@@ -786,7 +800,7 @@ impl GroupChangesSynchronisation<'_> {
     ///
     /// The provider must be called through natural exhaustion even when it
     /// contains no rows, because an empty collection can still advance the
-    /// application position.
+    /// application position. Further reads after exhaustion return `Ok(None)`.
     pub fn rows(
         &mut self,
     ) -> &mut (dyn crate::api::BatchProvider<Batch = crate::api::RowChangeBatch> + '_) {

@@ -1,11 +1,7 @@
 //! Runtime-host and runtime-startup scenarios.
 
 use super::*;
-use crate::{
-    ApplicationSynchronisation,
-    ErrorClassificationSource as _,
-    SingleGroupSynchronisation,
-};
+use crate::{ApplicationSynchronisation, ErrorOperation, SingleGroupSynchronisation};
 use flotsync_utils::testing::assert_inferred_send;
 use kompact::prelude::ComponentDefinition as _;
 use smallvec::SmallVec;
@@ -514,6 +510,7 @@ fn incremental_history_loads_complete_ranges_for_multiple_producers() {
     assert_eq!(page_requests.len(), 6);
     for (producer_index, producer_pages) in [1, 2].into_iter().zip(page_requests.chunks(3)) {
         let expected = ReplicationUpdateLoadRequest {
+            transaction_id: page_requests[0].transaction_id,
             group_id,
             filter: ReplicationUpdateFilter::ProducerRange {
                 producer_index: MemberIndex::new(producer_index),
@@ -982,6 +979,11 @@ fn non_empty_store_replays_application_snapshot_before_runtime_activation() {
                 replayed_rows.push((row.row_id().clone(), title));
             }
         }
+        assert!(
+            wait_for_test_reply(group.rows().next_batch())
+                .expect("an exhausted snapshot should remain exhausted")
+                .is_none()
+        );
     }
     assert_eq!(replayed_group_ids, expected_group_ids);
     assert_eq!(
@@ -1294,7 +1296,16 @@ fn incomplete_application_synchronisation_rejects_completion_and_shuts_down() {
     let group_id = GroupId(Uuid::from_u128(70_101));
     persist_default_startup_group(store.as_ref(), &alice_member, group_id);
     let startup = load_staged_startup(store.clone());
-    let synchronisation = startup.synchronisation;
+    let mut synchronisation = startup.synchronisation;
+    let group = wait_for_test_reply(synchronisation.next_group())
+        .expect("the group should be claimable")
+        .expect("the staged runtime should have one group");
+    drop(group);
+    assert!(
+        wait_for_test_reply(synchronisation.next_group())
+            .expect("an abandoned group leaves no further claimable work")
+            .is_none()
+    );
 
     let Err(error) = wait_for_test_reply(synchronisation.complete()) else {
         panic!("completion before provider exhaustion should fail");
@@ -1322,6 +1333,39 @@ fn incomplete_application_synchronisation_rejects_completion_and_shuts_down() {
 }
 
 #[test]
+fn cancelling_a_snapshot_page_prevents_completion() {
+    let alice_member = alice_member();
+    let inner_store = sqlite_store(alice_member.clone());
+    let store = Arc::new(FailingStore::new(inner_store.clone()));
+    provision_test_security(store.as_ref(), &alice_member, []);
+    let group_id = GroupId(Uuid::from_u128(70_111));
+    persist_default_startup_group(store.as_ref(), &alice_member, group_id);
+    let staged = load_staged_startup(store.clone());
+    let mut synchronisation = staged.synchronisation;
+    let group = wait_for_test_reply(synchronisation.next_group())
+        .expect("the snapshot group should load")
+        .expect("one snapshot should be available");
+    let SingleGroupSynchronisation::Snapshot(mut group) = group else {
+        panic!("the cancellation fixture should yield a snapshot");
+    };
+    store.suspend_next_snapshot_scan();
+    wait_for_test_reply(async {
+        assert!(futures_util::poll!(group.rows().next_batch()).is_pending());
+    });
+    drop(group);
+
+    assert!(
+        wait_for_test_reply(synchronisation.next_group())
+            .expect("the unfinished snapshot should block further claims")
+            .is_none()
+    );
+    assert!(matches!(
+        wait_for_test_reply(synchronisation.complete()),
+        Err(LoadError::SynchronisationIncomplete { .. })
+    ));
+}
+
+#[test]
 fn terminal_provider_release_failure_leaves_provider_invalid() {
     let alice_member = alice_member();
     let inner_store = sqlite_store(alice_member.clone());
@@ -1331,7 +1375,8 @@ fn terminal_provider_release_failure_leaves_provider_invalid() {
     persist_default_startup_group(store.as_ref(), &alice_member, group_id);
     let staged = load_staged_startup(store.clone());
     let mut synchronisation = staged.synchronisation;
-    store.fail_next_read_release();
+    let classification = retryable_store_failure(ErrorScope::Operation);
+    store.fail_next_read_release(classification);
 
     let group = wait_for_test_reply(synchronisation.next_group())
         .expect("the prepared group should load")
@@ -1342,7 +1387,14 @@ fn terminal_provider_release_failure_leaves_provider_invalid() {
     let Err(first_error) = wait_for_test_reply(group.rows().next_batch()) else {
         panic!("terminal transaction release should fail");
     };
-    assert!(matches!(first_error, RowProviderError::Store { .. }));
+    assert_provider_store_failure(
+        &first_error,
+        classification
+            .with_operation(ErrorOperation::ReadRows)
+            .with_scope(ErrorScope::Runtime)
+            .with_resolution(ErrorResolution::Recreate),
+        classification,
+    );
     let Err(retry_error) = wait_for_test_reply(group.rows().next_batch()) else {
         panic!("an invalid provider must reject a later read");
     };
@@ -1399,20 +1451,24 @@ fn operation_scoped_incremental_preparation_failure_retries_the_same_group() {
     let ReplicationRuntimeLoad::Synchronising(mut synchronisation) = load else {
         panic!("a behind group should require incremental preparation");
     };
-    let loads_before_retry = store.replication_update_load_count();
+    let requests_before_preparation = store.replication_update_load_requests().len();
+    store.suspend_next_replication_update_load();
+    wait_for_test_reply(async {
+        let mut preparation = std::pin::pin!(synchronisation.next_group());
+        assert!(futures_util::poll!(&mut preparation).is_pending());
+    });
+
     let classification = retryable_store_failure(ErrorScope::Operation);
     store.fail_next_replication_update_load(classification);
 
     let Err(first_error) = wait_for_test_reply(synchronisation.next_group()) else {
         panic!("the injected operation failure should surface");
     };
-    assert_eq!(first_error.error_classification(), Some(classification));
-    assert!(matches!(first_error, RowProviderError::Store { .. }));
-    assert_eq!(
-        store.replication_update_load_count(),
-        loads_before_retry + 1
+    assert_provider_store_failure(
+        &first_error,
+        classification.with_operation(ErrorOperation::Synchronise),
+        classification,
     );
-
     let group = wait_for_test_reply(synchronisation.next_group())
         .expect("the operation-scoped failure should be retryable")
         .expect("the same incremental group should remain pending");
@@ -1423,10 +1479,14 @@ fn operation_scoped_incremental_preparation_failure_retries_the_same_group() {
         changes.position().group_read_token(),
         &target_receipt.read_token
     );
-    assert_eq!(
-        store.replication_update_load_count(),
-        loads_before_retry + 2,
-        "retry should repeat the failed range load in the retained transaction"
+    let requests = store.replication_update_load_requests();
+    let preparation_requests = &requests[requests_before_preparation..];
+    assert_eq!(preparation_requests.len(), 3);
+    assert!(
+        preparation_requests
+            .iter()
+            .all(|request| *request == preparation_requests[0]),
+        "cancellation and retry should each repeat the same load in the retained transaction"
     );
     while wait_for_test_reply(changes.rows().next_batch())
         .expect("retried incremental rows should drain")
@@ -1434,6 +1494,11 @@ fn operation_scoped_incremental_preparation_failure_retries_the_same_group() {
     {
         // The test only needs to prove successful preparation and exhaustion.
     }
+    assert!(
+        wait_for_test_reply(changes.rows().next_batch())
+            .expect("exhausted changes should remain exhausted")
+            .is_none()
+    );
     drop(changes);
     let runtime = wait_for_test_reply(synchronisation.complete())
         .expect("successful incremental retry should permit activation");
@@ -1477,11 +1542,18 @@ fn compatibility_drain_failure_explicitly_releases_synchronisation() {
 }
 
 #[test]
-fn transaction_scoped_snapshot_scan_failure_invalidates_provider() {
+#[allow(
+    clippy::too_many_lines,
+    reason = "the same scenario verifies the failed read, staged shutdown, and recovery from a fully applied checkpoint"
+)]
+fn operation_scoped_snapshot_scan_failure_requires_a_fresh_runtime() {
     let alice_member = alice_member();
     let inner_store = sqlite_store(alice_member.clone());
     let store = Arc::new(FailingStore::new(inner_store.clone()));
     provision_test_security(store.as_ref(), &alice_member, []);
+    // The smallest valid identifier sorts before the generated group ID.
+    let checkpointed_group_id = GroupId(Uuid::from_u128(1));
+    persist_default_startup_group(store.as_ref(), &alice_member, checkpointed_group_id);
     let seed_runtime = load_runtime(runtime_builder(
         app_probe_id(),
         store.clone(),
@@ -1494,18 +1566,14 @@ fn transaction_scoped_snapshot_scan_failure_invalidates_provider() {
     }))
     .expect("failure fixture group should be created");
     let initial_token = seed_runtime.group_read_token_for_test(group_id);
-    publish_changes(
+    let first_row_id = test_row_id(group_id, docs_dataset_id(), 70_126_001);
+    let second_row_id = test_row_id(group_id, docs_dataset_id(), 70_126_002);
+    let receipt = publish_changes(
         seed_runtime.as_ref(),
         initial_token,
         vec![
-            title_upsert(
-                test_row_id(group_id, docs_dataset_id(), 70_126_001),
-                "first page",
-            ),
-            title_upsert(
-                test_row_id(group_id, docs_dataset_id(), 70_126_002),
-                "failing page",
-            ),
+            title_upsert(first_row_id.clone(), "first page"),
+            title_upsert(second_row_id.clone(), "failing page"),
         ],
     );
     wait_for_test_reply(seed_runtime.shutdown()).expect("seed runtime should shut down");
@@ -1515,9 +1583,24 @@ fn transaction_scoped_snapshot_scan_failure_invalidates_provider() {
             .expect("failure fixture batch size must be non-zero"),
         ..Default::default()
     };
-    let staged = load_staged_startup_with_config(store.clone(), config);
+    let staged = load_staged_startup_with_config(store.clone(), config.clone());
     let mut synchronisation = staged.synchronisation;
-    let classification = retryable_store_failure(ErrorScope::Transaction);
+    let classification = retryable_store_failure(ErrorScope::Operation);
+
+    let checkpointed_group = wait_for_test_reply(synchronisation.next_group())
+        .expect("the earlier group should load")
+        .expect("the earlier group should be present in the cut");
+    let SingleGroupSynchronisation::Snapshot(mut checkpointed_group) = checkpointed_group else {
+        panic!("the earlier group should yield a snapshot");
+    };
+    assert_eq!(checkpointed_group.group_id(), checkpointed_group_id);
+    assert!(
+        wait_for_test_reply(checkpointed_group.rows().next_batch())
+            .expect("the earlier group should drain")
+            .is_none()
+    );
+    let mut checkpoint = ApplicationReadToken::from(checkpointed_group.read_token().clone());
+    drop(checkpointed_group);
 
     let group = wait_for_test_reply(synchronisation.next_group())
         .expect("the prepared group should load")
@@ -1525,28 +1608,63 @@ fn transaction_scoped_snapshot_scan_failure_invalidates_provider() {
     let SingleGroupSynchronisation::Snapshot(mut group) = group else {
         panic!("the failure fixture should yield a snapshot");
     };
+    assert_eq!(group.group_id(), group_id);
     let first_batch = wait_for_test_reply(group.rows().next_batch())
         .expect("the first SQLite page should load")
         .expect("the first SQLite page should contain one row");
     assert_eq!(first_batch.row_count(), 1);
     store.fail_next_snapshot_scan(classification);
     let first_error = wait_for_test_reply(group.rows().next_batch())
-        .expect_err("the injected transaction failure should surface");
-    assert_eq!(first_error.error_classification(), Some(classification));
-    assert!(matches!(first_error, RowProviderError::Store { .. }));
+        .expect_err("the injected scan failure should surface");
+    assert_provider_store_failure(
+        &first_error,
+        classification
+            .with_operation(ErrorOperation::ReadRows)
+            .with_scope(ErrorScope::Runtime)
+            .with_resolution(ErrorResolution::Recreate),
+        classification,
+    );
     let retry_error = wait_for_test_reply(group.rows().next_batch())
-        .expect_err("a transaction-scoped failure should invalidate the provider");
+        .expect_err("a failed scan invalidates the provider");
     assert!(matches!(retry_error, RowProviderError::ProviderFailed));
     drop(group);
 
-    let Err(completion_error) = wait_for_test_reply(synchronisation.complete()) else {
-        panic!("an invalid provider must reject completion");
+    wait_for_test_reply(synchronisation.shutdown())
+        .expect("an earlier scan failure should not prevent successful shutdown");
+
+    let PreparedRuntimeStartup {
+        endpoint_lease: _endpoint_lease,
+        load,
+    } = prepare_runtime_startup(store.clone(), Some(checkpoint.clone()), config);
+    let ReplicationRuntimeLoad::Synchronising(mut reloaded) = load else {
+        panic!("the interrupted group should require synchronisation after reload");
     };
-    assert!(matches!(
-        completion_error,
-        LoadError::SynchronisationIncomplete { application_id }
-            if application_id == app_probe_id()
-    ));
+    let replay = wait_for_test_reply(reloaded.next_group())
+        .expect("the interrupted group should load")
+        .expect("the interrupted group should still require a snapshot");
+    let SingleGroupSynchronisation::Snapshot(mut replay) = replay else {
+        panic!("the interrupted group should replay its snapshot");
+    };
+    assert_eq!(replay.group_id(), group_id);
+    assert_eq!(replay.read_token(), &receipt.read_token);
+    let mut replayed_rows = Vec::new();
+    while let Some(batch) =
+        wait_for_test_reply(replay.rows().next_batch()).expect("the snapshot should drain")
+    {
+        replayed_rows.extend(batch.rows().map(|row| row.row_id().clone()));
+    }
+    assert_eq!(replayed_rows, [first_row_id, second_row_id]);
+    checkpoint.merge_applied(replay.read_token());
+    drop(replay);
+    assert_eq!(&checkpoint, reloaded.final_read_token());
+    assert!(
+        wait_for_test_reply(reloaded.next_group())
+            .expect("the reloaded synchronisation should drain")
+            .is_none()
+    );
+    let runtime =
+        wait_for_test_reply(reloaded.complete()).expect("the replay should permit activation");
+    wait_for_test_reply(runtime.shutdown()).expect("the reloaded runtime should shut down");
 }
 
 #[test]
@@ -1559,7 +1677,7 @@ fn explicit_synchronisation_shutdown_surfaces_provider_release_failure() {
     persist_default_startup_group(store.as_ref(), &alice_member, group_id);
     let staged = load_staged_startup(store.clone());
     let synchronisation = staged.synchronisation;
-    store.fail_next_read_release();
+    store.fail_next_read_release(STORE_UNKNOWN);
 
     let error = wait_for_test_reply(synchronisation.shutdown())
         .expect_err("explicit shutdown should surface provider release failure");
