@@ -414,6 +414,8 @@ struct FailingStoreControlState {
     replication_update_load_requests: Vec<ReplicationUpdateLoadRequest>,
     /// Optional deterministic replacement for all-groups reads in malformed-store tests.
     loaded_groups_override: Option<Vec<ReplicationGroupRecord>>,
+    /// Report an absent record on the next lookup of this group.
+    hide_next_group_lookup: Option<GroupId>,
 }
 
 /// Test-only store wrapper that can fail selected future writes while
@@ -537,6 +539,11 @@ impl<S> FailingStore<S> {
     /// Return the supplied records from every delegated all-groups read.
     fn override_loaded_groups(&self, groups: Vec<ReplicationGroupRecord>) {
         Self::lock_control(&self.control).loaded_groups_override = Some(groups);
+    }
+
+    /// Hide one stored group from a targeted read while retaining its membership.
+    fn hide_next_group_lookup(&self, group_id: GroupId) {
+        Self::lock_control(&self.control).hide_next_group_lookup = Some(group_id);
     }
 }
 
@@ -753,6 +760,13 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         group_id: &'a GroupId,
     ) -> BoxFuture<'a, Result<Option<ReplicationGroupRecord>, StoreError>> {
+        {
+            let mut control = Self::lock_control(&self.control);
+            if control.hide_next_group_lookup.as_ref() == Some(group_id) {
+                control.hide_next_group_lookup = None;
+                return futures_util::future::ready(Ok(None)).boxed();
+            }
+        }
         self.inner
             .as_mut()
             .expect("failing store transaction must remain open during delegated reads")

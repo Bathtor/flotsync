@@ -1,14 +1,17 @@
 use super::{
+    ErrorClass,
     ErrorClassification,
     ErrorClassificationSource,
     ErrorOperation,
+    ErrorResolution,
+    ErrorScope,
     StoreError,
     StoreSecretKeyId,
 };
 use flotsync_core::{ApplicationId, GroupId, MemberIdentity, membership::GroupMembersError};
 use flotsync_security::LocalStoreSecretError;
 pub use flotsync_utils::BoxError;
-use snafu::{Location, prelude::*};
+use snafu::prelude::*;
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -147,11 +150,6 @@ pub enum ApiError {
     RuntimeUnavailable,
     #[snafu(display("Replication runtime lifecycle state was poisoned while {operation}."))]
     RuntimeLifecyclePoisoned { operation: &'static str },
-    #[snafu(display("Timed out waiting for summary from member {target} in group {group_id}."))]
-    SummaryTimedOut {
-        group_id: GroupId,
-        target: MemberIdentity,
-    },
     #[snafu(display("Replication runtime operation '{operation}' is not implemented yet."))]
     UnsupportedOperation { operation: &'static str },
 }
@@ -190,9 +188,91 @@ impl ErrorClassificationSource for ApiError {
             Self::ApiExternal { .. }
             | Self::RuntimeUnavailable
             | Self::RuntimeLifecyclePoisoned { .. }
-            | Self::SummaryTimedOut { .. }
             | Self::UnsupportedOperation { .. } => None,
         }
+    }
+}
+
+/// Failure to obtain a group version-vector observation.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum SummaryError {
+    /// The runtime does not host the requested group. Check the group ID before retrying.
+    #[snafu(display("Group {group_id} is not hosted by this runtime."))]
+    UnknownGroup { group_id: GroupId },
+    /// The group is closed to application summary requests. Refresh local group state.
+    #[snafu(display("Group {group_id} is closed to application summary requests."))]
+    GroupClosed { group_id: GroupId },
+    /// The target is outside the group's membership. Choose a member of the group.
+    #[snafu(display("Summary target {target} is not a member of group {group_id}."))]
+    TargetNotInGroup {
+        group_id: GroupId,
+        target: MemberIdentity,
+    },
+    /// Local membership lists the group, but its required store record is missing.
+    #[snafu(display("Hosted group {group_id} has no replication-store record."))]
+    MissingStoredGroup { group_id: GroupId },
+    /// Opening, reading or releasing the local read transaction failed.
+    #[snafu(display("Replication-store access failed: {source}"))]
+    StoreAccess {
+        /// The store reported this failure during the summary request.
+        source: StoreError,
+    },
+    /// The runtime handle could not dispatch the request. Restore a usable handle.
+    #[snafu(display("Summary request was not submitted: {source}"))]
+    NotSubmitted { source: ApiError },
+    /// The runtime stopped being able to return a result for the dispatched request.
+    #[snafu(display("The dispatched summary request did not return a runtime reply."))]
+    ReplyLost,
+    /// No matching remote reply arrived before the response deadline.
+    ///
+    /// The query can be retried. Keep any earlier frontier observation at its original freshness.
+    #[snafu(display("Timed out waiting for summary from member {target} in group {group_id}."))]
+    TimedOut {
+        group_id: GroupId,
+        target: MemberIdentity,
+    },
+}
+
+impl SummaryError {
+    /// Return recovery advice for the summary request, including any store prerequisite.
+    #[must_use]
+    pub const fn classification(&self) -> ErrorClassification {
+        const REQUEST: ErrorClassification =
+            ErrorClassification::UNKNOWN.with_operation(ErrorOperation::RequestSummary);
+        const INVALID_REQUEST: ErrorClassification = REQUEST
+            .with_class(ErrorClass::InvalidRequest)
+            .with_resolution(ErrorResolution::CorrectRequest);
+        match self {
+            Self::UnknownGroup { .. } => INVALID_REQUEST.with_scope(ErrorScope::Group),
+            Self::TargetNotInGroup { .. } => INVALID_REQUEST.with_scope(ErrorScope::Request),
+            Self::GroupClosed { .. } => REQUEST
+                .with_scope(ErrorScope::Group)
+                .with_class(ErrorClass::ConflictingState)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::MissingStoredGroup { .. } => REQUEST
+                .with_scope(ErrorScope::Record)
+                .with_class(ErrorClass::InvalidData)
+                .with_resolution(ErrorResolution::Repair),
+            Self::StoreAccess { source } => source
+                .classification()
+                .with_operation(ErrorOperation::RequestSummary),
+            Self::NotSubmitted { .. } | Self::ReplyLost => REQUEST
+                .with_scope(ErrorScope::Runtime)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Recreate),
+            Self::TimedOut { .. } => REQUEST
+                .with_scope(ErrorScope::Operation)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Retry),
+        }
+    }
+}
+
+impl ErrorClassificationSource for SummaryError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
     }
 }
 
@@ -290,11 +370,10 @@ pub enum LoadSecurityError {
         actual: usize,
     },
     /// Security loading failed for an internal reason that is not caller-actionable.
-    #[snafu(display("Replication security loading failed at {location}: {source}"))]
+    #[snafu(display("Replication security loading failed: {source}"))]
     Other {
+        /// The original failure provides diagnostic details.
         source: BoxError,
-        #[snafu(implicit)]
-        location: Location,
     },
 }
 

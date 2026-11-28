@@ -166,6 +166,7 @@ mod tests {
         PublishError,
         PublishReceipt,
         Summary,
+        SummaryError,
         deps::flotsync_utils::FutureResult,
         security::{KnownMemberKeysReport, PublicKeyBundleSchemeReport},
         test_support::test_public_member_keys,
@@ -247,7 +248,7 @@ mod tests {
             panic!("checklist key tests must not publish changes")
         }
 
-        fn request_summary(&self, _request: SummaryRequest) -> FutureResult<Summary, ApiError> {
+        fn request_summary(&self, _request: SummaryRequest) -> FutureResult<Summary, SummaryError> {
             panic!("checklist key tests must not request summaries")
         }
 

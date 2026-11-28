@@ -32,13 +32,12 @@ use super::{
         SecuritySnafu,
         StoreGroupSnafu,
         StoreStartupSnafu,
-        SummaryError,
+        SummaryStoreAccessSnafu,
         accept_migration,
         activation,
         change_membership,
         group_lifecycle,
         inbound,
-        summary,
     },
     group_state::SharedGroupState,
     in_memory::{
@@ -57,7 +56,7 @@ use super::{
     pending_group,
     replay,
     reply_api,
-    summary_request_manager::SummaryRequestManagerMessage,
+    summary_request_manager::{SummaryRequestManagerMessage, validate_summary_membership},
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::api::MemberKeyId;
@@ -125,6 +124,7 @@ use crate::{
         RowProviderError,
         StoreError,
         Summary,
+        SummaryError,
         SummaryRequest,
         VecPageBatch,
         api_error::ApiExternalSnafu,
@@ -135,6 +135,7 @@ use crate::{
             PublicKeyBundleReport,
             RecordPublicKeyBundleFeedbackRequest,
         },
+        summary_error,
     },
     codecs::messages::{
         BootstrapMemberKeyMessage,
@@ -289,7 +290,7 @@ pub enum ReplicationRuntimeMessage {
     /// Submit one local publish request through the component interface.
     PublishChanges(Ask<PublishChangesRequest, Result<PublishReceipt, PublishError>>),
     /// Ask one group member for its current group version vector.
-    RequestSummary(Ask<SummaryRequest, Result<Summary, ApiError>>),
+    RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
     /// Create one new fixed-membership group through the component interface.
     CreateGroup(Ask<CreateGroupRequest, Result<GroupId, ApiError>>),
     /// Request one group-membership change through the component interface.
@@ -1096,24 +1097,6 @@ impl ReplicationRuntimeComponent {
                 group_id,
                 final_versions,
             });
-    }
-
-    fn validate_summary_request(&self, request: &SummaryRequest) -> Result<(), SummaryError> {
-        let memberships = self.group_memberships.snapshot();
-        let members =
-            memberships
-                .members(&request.group_id)
-                .context(summary::UnknownGroupSnafu {
-                    group_id: request.group_id,
-                })?;
-        ensure!(
-            members.contains(&request.target),
-            summary::TargetNotInGroupSnafu {
-                group_id: request.group_id,
-                target: request.target.clone(),
-            }
-        );
-        Ok(())
     }
 
     async fn load_summary_versions_from_store(
@@ -3420,12 +3403,11 @@ impl ReplicationRuntimeComponent {
 
     fn handle_request_summary(
         &mut self,
-        ask: Ask<SummaryRequest, Result<Summary, ApiError>>,
+        ask: Ask<SummaryRequest, Result<Summary, SummaryError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
-        if let Err(error) = self.validate_summary_request(&request) {
-            let reply = Err(ApiError::from_store_classification_source(error));
-            reply_api(self.log(), promise, reply);
+        if let Err(error) = validate_summary_membership(self.group_memberships.as_ref(), &request) {
+            reply_api(self.log(), promise, Err(error));
             return Handled::OK;
         }
         Handled::block_on(self, async move |async_self| {
@@ -3436,19 +3418,19 @@ impl ReplicationRuntimeComponent {
                 let mut transaction = store
                     .begin_read_transaction()
                     .await
-                    .context(summary::StoreAccessSnafu)?;
+                    .context(SummaryStoreAccessSnafu { group_id })?;
                 let group = transaction
                     .load_replication_group(&group_id)
                     .await
-                    .context(summary::StoreAccessSnafu)?
-                    .context(summary::UnknownGroupSnafu { group_id })?;
+                    .context(SummaryStoreAccessSnafu { group_id })?;
                 transaction
                     .release()
                     .await
-                    .context(summary::StoreAccessSnafu)?;
+                    .context(SummaryStoreAccessSnafu { group_id })?;
+                let group = group.context(summary_error::MissingStoredGroupSnafu { group_id })?;
                 ensure!(
                     group.lifecycle.is_readable(),
-                    summary::GroupClosedSnafu { group_id }
+                    summary_error::GroupClosedSnafu { group_id }
                 );
                 Ok::<_, SummaryError>(group.version_vector)
             }
@@ -3468,8 +3450,7 @@ impl ReplicationRuntimeComponent {
                     );
                 }
                 Err(error) => {
-                    let reply = Err(ApiError::from_store_classification_source(error));
-                    reply_api(async_self.log(), promise, reply);
+                    reply_api(async_self.log(), promise, Err(error));
                 }
             }
             Handled::OK

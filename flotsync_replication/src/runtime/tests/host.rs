@@ -1940,7 +1940,7 @@ fn load_replication_runtime_reports_unsupported_identity_without_private_keys() 
     };
 
     let error = security_load_error(error, &application_id);
-    let LoadSecurityError::Other { source, .. } = error else {
+    let LoadSecurityError::Other { source } = error else {
         panic!("unsupported broken store state should remain an internal error: {error:?}");
     };
     assert!(matches!(

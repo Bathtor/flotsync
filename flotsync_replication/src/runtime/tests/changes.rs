@@ -1,7 +1,15 @@
 //! Local change publication, snapshots, and rebase scenarios.
 
 use super::*;
-use crate::api::{ErrorClass, ErrorOperation, ErrorResolution, ErrorScope, STORE_UNKNOWN};
+use crate::api::{
+    ErrorClass,
+    ErrorClassificationSource as _,
+    ErrorOperation,
+    ErrorResolution,
+    ErrorScope,
+    STORE_UNKNOWN,
+    SummaryError,
+};
 use flotsync_data_types::{Direction, OperationError, PrimitiveType};
 use kompact::prelude::Fulfillable;
 use std::{assert_matches, error::Error};
@@ -202,6 +210,110 @@ fn request_summary_reports_local_versions() {
         VersionVector::initial(NonZeroUsize::new(1).expect("one member"))
             .with_update_applied(receipt.update_id)
     );
+}
+
+#[test]
+fn request_summary_distinguishes_invalid_requests_from_local_state_failures() {
+    let alice = alice_member();
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice.clone(), ApplicationSchemas::EMPTY);
+    let runtime = fixture.runtime.as_ref();
+    let group_id = create_title_group(runtime, alice.clone());
+    let absent_group = GroupId(Uuid::new_v4());
+    let outsider = bob_member();
+    let request = |group_id, target| {
+        wait_for_test_reply(runtime.request_summary(SummaryRequest { group_id, target }))
+            .expect_err("the summary request should fail")
+    };
+    let unknown = request(absent_group, alice.clone());
+    assert_matches!(unknown, SummaryError::UnknownGroup { group_id } if group_id == absent_group);
+    let invalid_target = request(group_id, outsider.clone());
+    assert_matches!(
+        invalid_target,
+        SummaryError::TargetNotInGroup { group_id: rejected, ref target }
+            if rejected == group_id && *target == outsider
+    );
+    assert_eq!(
+        unknown.classification().resolution,
+        ErrorResolution::CorrectRequest
+    );
+    assert_eq!(
+        invalid_target.classification().resolution,
+        ErrorResolution::CorrectRequest
+    );
+
+    fixture.store.hide_next_group_lookup(group_id);
+    let missing = request(group_id, alice.clone());
+    assert_matches!(missing, SummaryError::MissingStoredGroup { group_id: missing } if missing == group_id);
+    assert_eq!(missing.classification().resolution, ErrorResolution::Repair);
+
+    persist_group_lifecycle(
+        fixture.store.as_ref(),
+        &group_id,
+        ReplicationGroupLifecycle::Closed {
+            successor_group_id: GroupId(Uuid::new_v4()),
+            final_versions: VersionVector::initial(NonZeroUsize::MIN),
+        },
+    );
+    let closed = request(group_id, alice.clone());
+    assert_matches!(closed, SummaryError::GroupClosed { group_id: closed } if closed == group_id);
+    assert_eq!(
+        closed.classification().resolution,
+        ErrorResolution::Reconcile
+    );
+
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+    let unavailable = request(group_id, alice);
+    assert_matches!(
+        unavailable,
+        SummaryError::NotSubmitted {
+            source: ApiError::RuntimeUnavailable
+        }
+    );
+    assert_eq!(
+        unavailable.classification().resolution,
+        ErrorResolution::Recreate
+    );
+}
+
+#[test]
+fn remote_summary_requires_a_local_store_read_and_times_out_without_an_observation() {
+    let alice = alice_member();
+    let bob = bob_member();
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice.clone(), ApplicationSchemas::EMPTY);
+    provision_test_security(fixture.store.as_ref(), &alice, [bob.clone()]);
+    let group_id = wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+        members: vec![alice, bob.clone()],
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    }))
+    .expect("the remote target should be in the group");
+    let request = SummaryRequest {
+        group_id,
+        target: bob.clone(),
+    };
+    let store_classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Connection)
+        .with_class(ErrorClass::Unavailable)
+        .with_resolution(ErrorResolution::WaitForResume);
+    fixture.store.fail_next_read_release(store_classification);
+    let error = wait_for_test_reply(fixture.runtime.request_summary(request.clone()))
+        .expect_err("the local store failure should end the request");
+    assert_matches!(&error, SummaryError::StoreAccess { source }
+        if source.classification() == store_classification);
+    assert_eq!(
+        error.error_classification(),
+        Some(store_classification.with_operation(ErrorOperation::RequestSummary))
+    );
+
+    let timeout = wait_for_test_reply(fixture.runtime.request_summary(request))
+        .expect_err("a target with no running peer should produce no frontier");
+    assert_matches!(timeout, SummaryError::TimedOut { group_id: timed_out, ref target }
+        if timed_out == group_id && *target == bob);
+    let classification = timeout.classification();
+    assert_eq!(classification.operation, ErrorOperation::RequestSummary);
+    assert_eq!(classification.resolution, ErrorResolution::Retry);
 }
 
 #[test]

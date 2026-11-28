@@ -47,6 +47,7 @@ use crate::{
         RouteEstablishmentDiagnostics,
         SnapshotRowProvider,
         Summary,
+        SummaryError,
         SummaryRequest,
         api_error,
         load_error,
@@ -1280,6 +1281,15 @@ impl From<RuntimeRequestFailure> for PublishError {
     }
 }
 
+impl From<RuntimeRequestFailure> for SummaryError {
+    fn from(error: RuntimeRequestFailure) -> Self {
+        match error {
+            RuntimeRequestFailure::BeforeDispatch { source } => Self::NotSubmitted { source },
+            RuntimeRequestFailure::ReplyLost => Self::ReplyLost,
+        }
+    }
+}
+
 impl ReplicationApi for ReplicationRuntime {
     fn diagnostics(&self) -> Arc<dyn FlotsyncDiagnostics> {
         self.self_weak
@@ -1343,7 +1353,7 @@ impl ReplicationApi for ReplicationRuntime {
         })
     }
 
-    fn request_summary(&self, request: SummaryRequest) -> FutureApiResult<Summary> {
+    fn request_summary(&self, request: SummaryRequest) -> FutureResult<Summary, SummaryError> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::RequestSummary(Ask::new(promise, request))
         })

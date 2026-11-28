@@ -14,6 +14,7 @@ use crate::{
         ReplicationUpdateRecord,
         RowId,
         StoreError,
+        SummaryError,
     },
     codecs::messages::RuntimeMessageError,
     delivery::security::DeliverySecurityError,
@@ -174,37 +175,6 @@ impl ErrorClassificationSource for CreateGroupError {
             | Self::CreatorNotInMembers { .. }
             | Self::InvalidMembers { .. }
             | Self::BuildGroupSetup { .. } => None,
-        }
-    }
-}
-
-#[derive(Debug, Snafu)]
-#[snafu(visibility(pub(crate)), module(summary))]
-pub(super) enum SummaryError {
-    #[snafu(display("Group {group_id} is not hosted by this runtime."))]
-    UnknownGroup { group_id: GroupId },
-    #[snafu(display("Group {group_id} is closed to application summary requests."))]
-    GroupClosed { group_id: GroupId },
-    #[snafu(display("Summary target {target} is not a member of group {group_id}."))]
-    TargetNotInGroup {
-        group_id: GroupId,
-        target: MemberIdentity,
-    },
-    #[snafu(display("Replication-store access failed at {location}: {source}"))]
-    StoreAccess {
-        source: StoreError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-}
-
-impl ErrorClassificationSource for SummaryError {
-    fn error_classification(&self) -> Option<ErrorClassification> {
-        match self {
-            Self::StoreAccess { source, .. } => source.error_classification(),
-            Self::UnknownGroup { .. }
-            | Self::GroupClosed { .. }
-            | Self::TargetNotInGroup { .. } => None,
         }
     }
 }
@@ -563,6 +533,28 @@ impl IntoError<PublishError> for PublishContext {
 
     fn into_error(self, _: Self::Source) -> PublishError {
         self.build()
+    }
+}
+
+/// Identifies the group and call site of a summary transaction failure.
+#[derive(Debug, Snafu)]
+#[snafu(
+    visibility(pub(super)),
+    display("Summary store access for group {group_id} failed at {location}: {source}")
+)]
+pub(super) struct SummaryStoreAccessError {
+    group_id: GroupId,
+    source: StoreError,
+    #[snafu(implicit)]
+    location: Location,
+}
+
+impl From<SummaryStoreAccessError> for SummaryError {
+    fn from(error: SummaryStoreAccessError) -> Self {
+        log::warn!("{error}");
+        Self::StoreAccess {
+            source: error.source,
+        }
     }
 }
 

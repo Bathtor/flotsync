@@ -299,6 +299,8 @@ define_error_dimension! {
         Synchronise => "YX",
         /// Read rows from a replication provider.
         ReadRows => "RX",
+        /// Query a group member's observed version vector.
+        RequestSummary => "QX",
         /// The attempted operation is unspecified or unrecognised.
         Unknown => "XX",
     }

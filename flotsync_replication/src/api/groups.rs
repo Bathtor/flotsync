@@ -965,9 +965,10 @@ pub trait ReplicationApi: Send + Sync {
 
     /// Return the immutable local group-state snapshot current at this instant.
     ///
-    /// The returned snapshot remains internally consistent while its [`Arc`] is held, but may
-    /// become stale as soon as the runtime publishes a later group transition. This operation
-    /// performs no store access or peer catch-up.
+    /// The returned snapshot remains readable and internally consistent while its [`Arc`] is
+    /// held, including after shutdown. Acquire a fresh snapshot when current membership or
+    /// lifecycle matters. This is a local metadata view. A peer frontier, a particular request's
+    /// progress, and application listener health cannot be inferred from it.
     ///
     /// # Errors
     ///
@@ -1077,8 +1078,21 @@ pub trait ReplicationApi: Send + Sync {
         request: PublishChangesRequest,
     ) -> FutureResult<PublishReceipt, PublishError>;
 
-    /// Ask one group member for its current group version vector.
-    fn request_summary(&self, request: SummaryRequest) -> FutureResult<Summary, ApiError>;
+    /// Ask one group member to report its replication progress for a group.
+    ///
+    /// Both local and remote requests check local membership and stored group readability.
+    /// A local request returns the version vector from that store read. A remote request
+    /// returns the target member's vector from a matching reply. If the target has recorded
+    /// final versions for a group migration, it caps each entry at the corresponding final
+    /// version. Either observation can already be stale when the caller receives it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SummaryError`] for request validation, store or runtime failures, and remote
+    /// response timeout. A timeout establishes no peer frontier or evidence of delivery or
+    /// reachability. Keep any previous observation at its original freshness. The query can
+    /// be retried.
+    fn request_summary(&self, request: SummaryRequest) -> FutureResult<Summary, SummaryError>;
 
     /// Create one new fixed-membership replication group rooted at this member.
     ///

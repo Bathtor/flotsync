@@ -300,6 +300,12 @@ fn local_group_introduction_commits_before_reply_and_precedes_updates() {
         runtime.group_state(),
         Err(ApiError::RuntimeUnavailable)
     ));
+    assert_eq!(
+        after_creation
+            .group(&group_id)
+            .and_then(|group| group.group_name()),
+        Some("project notes")
+    );
 }
 
 /// Check that an introduction is committed while its callback still holds the API reply.

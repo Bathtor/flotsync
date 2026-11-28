@@ -184,11 +184,13 @@ fn invalid_local_private_keys(
     load_security_error::InvalidLocalPrivateKeysSnafu { member_id }.into_error(source)
 }
 
-/// Preserve non-actionable internals as source context without making them public API.
+/// Log the conversion site and preserve the original security-loading failure as a boxed source.
 #[track_caller]
 fn other_load_security_error(
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> LoadSecurityError {
+    let location = snafu::location!();
+    log::warn!("Replication security loading failed at {location}: {source}");
     let source: BoxError = source.into();
     load_security_error::OtherSnafu.into_error(source)
 }

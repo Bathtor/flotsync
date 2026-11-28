@@ -13,7 +13,12 @@ pub use flotsync_routes::route_establishment::{
 
 /// Read-only operational diagnostics separated from replication control operations.
 pub trait FlotsyncDiagnostics: Send + Sync {
-    /// Request one point-in-time snapshot of peer-route establishment immediately.
+    /// Request a snapshot of the route manager's local view.
+    ///
+    /// The request is dispatched immediately and observes the route manager's state when it
+    /// processes the query. A route observation can become stale immediately. It provides no
+    /// evidence of a particular request's attempt or delivery, a peer's replication frontier,
+    /// or application listener health.
     ///
     /// Socket addresses are local diagnostic information. Applications should sanitise them
     /// before exporting this snapshot into telemetry or other externally visible reports.
