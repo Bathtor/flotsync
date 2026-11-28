@@ -389,7 +389,7 @@ impl ChecklistRepl {
     {
         self.replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)
+            .context(repl_error::ReplicationAccessSnafu)
     }
 
     /// Count groups whose rows remain application-readable in the current runtime view.
@@ -744,7 +744,10 @@ impl ChecklistRepl {
                 Err(ChecklistGroupSyncError::Replication { source })
                     if !matches!(
                         source,
-                        PublishError::Rejected { .. } | PublishError::FailedBeforeCommit { .. }
+                        ApiError::OperationFailed {
+                            source: PublicationFailure::Rejected { .. }
+                                | PublicationFailure::FailedBeforeCommit { .. },
+                        }
                     ) =>
                 {
                     return Err(source)
@@ -1202,7 +1205,7 @@ Run `sync` again to publish them.
         let snapshot = diagnostics_api
             .peer_routes()
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let groups = self.group_state()?;
         let report = ChecklistPeerDiagnostics::new(snapshot, groups.as_ref());
         println!("{report}");
@@ -1484,6 +1487,11 @@ mod tests {
     };
     use flotsync_replication::{
         BatchProvider,
+        ErrorClass,
+        ErrorClassification,
+        ErrorOperation,
+        ErrorResolution,
+        ErrorScope,
         MigrationId,
         PreviousRow,
         PreviousRowAbsence,
@@ -2493,7 +2501,7 @@ mod tests {
             error,
             ReplicatedChecklistError::PublicationRecoveryRequired {
                 group_id,
-                source: PublishError::CommittedListenerFailed { .. },
+                source: ApiError::OperationFailed { source: PublicationFailure::CommittedListenerFailed { .. } },
             } if group_id == first_group
         ));
         assert_eq!(
@@ -2585,8 +2593,14 @@ mod tests {
             group_outcomes: vec![ChecklistGroupSyncOutcome::Failed {
                 group_id: known_group,
                 error: ChecklistGroupSyncError::Replication {
-                    source: PublishError::NotSubmitted {
-                        source: ApiError::RuntimeUnavailable,
+                    source: ApiError::RuntimeUnavailable {
+                        classification: Some(
+                            ErrorClassification::UNKNOWN
+                                .with_scope(ErrorScope::Runtime)
+                                .with_class(ErrorClass::Unavailable)
+                                .with_resolution(ErrorResolution::Recreate)
+                                .with_operation(ErrorOperation::Publish),
+                        ),
                     },
                 },
             }],

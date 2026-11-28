@@ -4,7 +4,7 @@ use crate::{
         ErrorClassification,
         ErrorClassificationSource,
         ListenerError,
-        PublishError,
+        PublicationFailure,
         PublishFailure,
         PublishFieldRejection,
         PublishGroupFailure,
@@ -14,7 +14,7 @@ use crate::{
         ReplicationUpdateRecord,
         RowId,
         StoreError,
-        SummaryError,
+        SummaryFailure,
     },
     codecs::messages::RuntimeMessageError,
     delivery::security::DeliverySecurityError,
@@ -484,12 +484,12 @@ impl ErrorClassificationSource for GroupActivationError {
 }
 
 /// Select the public error for a failed publication check or missing request context.
-pub(super) struct PublishContext(PublishError);
+pub(super) struct PublishContext(PublicationFailure);
 
 impl PublishContext {
     /// Reject a publication request for the given reason.
     pub(super) fn rejected(reason: PublishRejection) -> Self {
-        Self(PublishError::Rejected { reason })
+        Self(PublicationFailure::Rejected { reason })
     }
 
     /// Attach the addressed group to a request rejection.
@@ -512,26 +512,26 @@ impl PublishContext {
 
     /// Identify the group whose local state prevented publication.
     pub(super) fn group_failure(group_id: GroupId, reason: PublishGroupFailure) -> Self {
-        Self(PublishError::FailedBeforeCommit {
+        Self(PublicationFailure::FailedBeforeCommit {
             reason: PublishFailure::Group { group_id, reason },
         })
     }
 
     /// Return the selected error after the caller has logged any internal details.
-    pub(super) fn build(self) -> PublishError {
+    pub(super) fn build(self) -> PublicationFailure {
         self.0
     }
 
     /// Return the selected error from a failed Snafu guard.
-    pub(super) fn fail<T>(self) -> Result<T, PublishError> {
+    pub(super) fn fail<T>(self) -> Result<T, PublicationFailure> {
         Err(self.build())
     }
 }
 
-impl IntoError<PublishError> for PublishContext {
+impl IntoError<PublicationFailure> for PublishContext {
     type Source = NoneError;
 
-    fn into_error(self, _: Self::Source) -> PublishError {
+    fn into_error(self, _: Self::Source) -> PublicationFailure {
         self.build()
     }
 }
@@ -549,7 +549,7 @@ pub(super) struct SummaryStoreAccessError {
     location: Location,
 }
 
-impl From<SummaryStoreAccessError> for SummaryError {
+impl From<SummaryStoreAccessError> for SummaryFailure {
     fn from(error: SummaryStoreAccessError) -> Self {
         log::warn!("{error}");
         Self::StoreAccess {
@@ -576,13 +576,13 @@ impl PublishStoreContext {
     }
 }
 
-impl IntoError<PublishError> for PublishStoreContext {
+impl IntoError<PublicationFailure> for PublishStoreContext {
     type Source = StoreError;
 
-    fn into_error(self, source: StoreError) -> PublishError {
+    fn into_error(self, source: StoreError) -> PublicationFailure {
         let Self { group_id, location } = self;
         log::warn!("Publication store access for group {group_id} failed at {location}: {source}");
-        PublishError::FailedBeforeCommit {
+        PublicationFailure::FailedBeforeCommit {
             reason: PublishFailure::Store { source },
         }
     }
@@ -590,17 +590,23 @@ impl IntoError<PublishError> for PublishStoreContext {
 
 /// Log a row operation failure that callers cannot resolve through the publication API.
 #[track_caller]
-pub(super) fn publish_internal_failure(row_id: &RowId, source: impl fmt::Debug) -> PublishError {
+pub(super) fn publish_internal_failure(
+    row_id: &RowId,
+    source: impl fmt::Debug,
+) -> PublicationFailure {
     let location = snafu::location!();
     log::error!("Publication failed for row {row_id} at {location}: {source:?}");
-    PublishError::FailedBeforeCommit {
+    PublicationFailure::FailedBeforeCommit {
         reason: PublishFailure::Internal,
     }
 }
 
 /// Expose actionable write-base failures and log unexpected preparation failures.
 #[track_caller]
-pub(super) fn publish_mutation_failure(row_id: &RowId, source: OperationError) -> PublishError {
+pub(super) fn publish_mutation_failure(
+    row_id: &RowId,
+    source: OperationError,
+) -> PublicationFailure {
     use PublishFieldRejection as Field;
 
     let (field_name, build_reason): (&String, fn(BoxedError) -> Field) = match &source {
@@ -618,7 +624,7 @@ pub(super) fn publish_mutation_failure(row_id: &RowId, source: OperationError) -
             Field::DecreasingMonotonicCounter { source }
         }),
         OperationError::ModifyDeletedRow { .. } => {
-            return PublishError::Rejected {
+            return PublicationFailure::Rejected {
                 reason: PublishRejection::ModifyDeletedRow {
                     row_id: row_id.clone(),
                 },
@@ -1040,7 +1046,7 @@ mod tests {
         );
         assert!(matches!(
             error,
-            PublishError::FailedBeforeCommit {
+            PublicationFailure::FailedBeforeCommit {
                 reason: PublishFailure::Internal,
             }
         ));

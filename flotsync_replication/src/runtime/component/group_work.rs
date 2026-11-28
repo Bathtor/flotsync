@@ -123,7 +123,9 @@ impl ComponentBackedPendingGroupResponder {
         FutureResult::from_completion(async move {
             match future.await {
                 Ok(reply) => reply,
-                Err(_) => Err(ApiError::RuntimeUnavailable),
+                Err(_) => Err(ApiError::RuntimeUnavailable {
+                    classification: None,
+                }),
             }
         })
     }

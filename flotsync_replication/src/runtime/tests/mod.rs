@@ -46,6 +46,7 @@ use crate::{
     SqliteReplicationStoreProvisioner,
     api::{
         ApiError,
+        ApiOperationFailure,
         ApplicationReadToken,
         ApplicationSchemas,
         AuthorityScope,
@@ -110,8 +111,8 @@ use crate::{
         PermissionDenialReason,
         PolicyDecision,
         ProviderExternalSnafu,
+        PublicationFailure,
         PublishChangesRequest,
-        PublishError,
         PublishFailure,
         PublishFieldRejection,
         PublishGroupFailure,

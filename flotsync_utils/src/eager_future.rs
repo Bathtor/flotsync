@@ -39,6 +39,32 @@ impl<F: Future> EagerFuture<F> {
     pub fn from_started(completion: F) -> Self {
         Self { completion }
     }
+
+    /// Box the completion future while preserving the eager observer.
+    pub fn boxed<'a>(self) -> BoxEagerFuture<'a, F::Output>
+    where
+        F: Send + 'a,
+    {
+        EagerFuture::from_started(Box::pin(self.completion))
+    }
+}
+
+impl<T, E, F: Future<Output = Result<T, E>>> EagerFuture<F> {
+    /// Transform a successful result when it is observed.
+    pub fn map_ok<U>(
+        self,
+        map: impl FnOnce(T) -> U,
+    ) -> EagerFuture<impl Future<Output = Result<U, E>>> {
+        EagerFuture::from_started(async move { self.await.map(map) })
+    }
+
+    /// Transform a failed result when it is observed.
+    pub fn map_err<U>(
+        self,
+        map: impl FnOnce(E) -> U,
+    ) -> EagerFuture<impl Future<Output = Result<T, U>>> {
+        EagerFuture::from_started(async move { self.await.map_err(map) })
+    }
 }
 
 impl<T> EagerFuture<Ready<T>> {
@@ -56,7 +82,7 @@ impl<T, E> FutureResult<T, E> {
     pub fn from_completion(
         completion: impl Future<Output = Result<T, E>> + Send + 'static,
     ) -> Self {
-        Self::from_started(Box::pin(completion))
+        EagerFuture::from_started(completion).boxed()
     }
 }
 
@@ -125,5 +151,30 @@ mod tests {
                 Poll::Ready(outcome)
             );
         }
+    }
+
+    #[test]
+    fn maps_only_the_matching_result_branch_when_observed() {
+        let value = String::from("borrowed");
+        let mut context = Context::from_waker(Waker::noop());
+        for (outcome, expected) in [(Ok(value.as_str()), Ok(8)), (Err("error"), Err(5))] {
+            let mut observer = EagerFuture::ready(outcome)
+                .map_ok(str::len)
+                .map_err(str::len)
+                .boxed();
+            assert_eq!(
+                Pin::new(&mut observer).poll(&mut context),
+                Poll::Ready(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_mapped_observers_skips_the_callbacks() {
+        let success =
+            FutureResult::<(), ()>::ready_ok(()).map_ok(|()| panic!("unexpected mapping"));
+        let failure =
+            FutureResult::<(), ()>::ready_err(()).map_err(|()| panic!("unexpected mapping"));
+        drop((success, failure));
     }
 }

@@ -1839,7 +1839,12 @@ fn runtime_shutdown_is_graceful_idempotent_and_marks_runtime_unavailable() {
     let shutdown = runtime.shutdown();
     let error = wait_for_test_reply(other_handle.local_public_key_bundle())
         .expect_err("runtime API should be unavailable before polling the shutdown future");
-    assert!(matches!(error, ApiError::RuntimeUnavailable));
+    assert!(matches!(
+        error,
+        ApiError::RuntimeUnavailable {
+            classification: None
+        }
+    ));
 
     drop(shutdown);
     wait_for_test_reply(other_handle.shutdown()).expect("runtime should shut down gracefully");
@@ -1872,7 +1877,12 @@ fn diagnostics_share_the_runtime_allocation_and_lifecycle() {
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down gracefully");
     let error = wait_for_test_reply(runtime_api.diagnostics().peer_routes())
         .expect_err("diagnostics should be unavailable after shared runtime shutdown");
-    assert!(matches!(error, ApiError::RuntimeUnavailable));
+    assert!(matches!(
+        error,
+        ApiError::RuntimeUnavailable {
+            classification: None
+        }
+    ));
 }
 
 #[test]

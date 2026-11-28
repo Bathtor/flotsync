@@ -42,6 +42,7 @@ use flotsync_replication::{
     PreviousRowCreator,
     PreviousRowEvidence,
     ProvisionLocalIdentityError,
+    PublicationFailure,
     PublishChangesRequest,
     PublishError,
     RejectionReason,
@@ -85,6 +86,7 @@ use sha2::{Digest, Sha256};
 use snafu::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fs,
     future::Future,
     io::{self, BufRead, Write},
@@ -184,6 +186,8 @@ pub enum ReplicatedChecklistError {
     UnsupportedRuntimeLoadState,
     #[snafu(display("Replication API call failed: {source}"))]
     Replication { source: ApiError },
+    #[snafu(display("Replication API call failed: {source}"))]
+    ReplicationAccess { source: ApiError<Infallible> },
     /// Publication left the checklist session unable to continue safely.
     #[snafu(display(
         "Publication for checklist group {group_id} requires recovery. Restart the checklist to reload the application view: {source}"

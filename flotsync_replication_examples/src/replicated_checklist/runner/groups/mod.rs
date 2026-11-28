@@ -338,7 +338,7 @@ impl ChecklistRepl {
                 let groups = self
                     .replication
                     .group_state()
-                    .context(repl_error::ReplicationSnafu)?;
+                    .context(repl_error::ReplicationAccessSnafu)?;
                 let group_id = self.session.set_default(groups.as_ref(), &selector)?;
                 println!(
                     "default group: {}",
@@ -358,7 +358,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         match self.session.repair_default_group(groups.as_ref()) {
             DefaultGroupRepair::Unchanged => {
                 // No default is selected, or the selected default remains open;
@@ -432,7 +432,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         println!(
             "created group: {}",
             ChecklistSession::group_label(groups.as_ref(), group_id)
@@ -505,7 +505,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         println!(
             "accepted group invitation: {}",
             ChecklistSession::group_label(groups.as_ref(), group_id)
@@ -549,7 +549,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let group = self.session.default_group(groups.as_ref())?;
         println!(
             "group {}",
@@ -573,7 +573,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let group = self.session.default_group(groups.as_ref())?;
         let group_id = group.group_id();
         let mut members = group.members().collect::<Vec<_>>();
@@ -614,7 +614,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let mut readable_groups = groups.readable_groups().collect::<Vec<_>>();
         if readable_groups.is_empty() {
             println!("groups: none");

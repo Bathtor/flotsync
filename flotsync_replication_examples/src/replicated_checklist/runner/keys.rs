@@ -42,7 +42,7 @@ async fn export_local_keys(
     let bundle = replication
         .local_public_key_bundle()
         .await
-        .context(repl_error::ReplicationSnafu)?;
+        .context(repl_error::ReplicationAccessSnafu)?;
     print_local_public_bundle_without_member(&bundle);
     Ok(())
 }
@@ -171,7 +171,7 @@ mod tests {
         security::{KnownMemberKeysReport, PublicKeyBundleSchemeReport},
         test_support::test_public_member_keys,
     };
-    use std::{io::Cursor, sync::Mutex};
+    use std::{convert::Infallible, io::Cursor, sync::Mutex};
 
     struct RecordingApi {
         local_bundle: PublicKeyBundle,
@@ -196,7 +196,8 @@ mod tests {
 
         fn group_state(
             &self,
-        ) -> Result<Arc<dyn flotsync_replication::ReplicationGroupSnapshot>, ApiError> {
+        ) -> Result<Arc<dyn flotsync_replication::ReplicationGroupSnapshot>, ApiError<Infallible>>
+        {
             panic!("checklist key tests must not request group state")
         }
 
@@ -204,7 +205,7 @@ mod tests {
             FutureResult::ready_ok(())
         }
 
-        fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError> {
+        fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError<Infallible>> {
             FutureResult::ready_ok(self.local_bundle.clone())
         }
 

@@ -1,10 +1,16 @@
 id = "01a20920-3ffe-79f1-aa1d-a2969769aa9f"
 ref = "flotsync-5du"
 title = "Expose membership replacement checkpoints to applications"
-body = "A2. Distinguish rejection before staging, source read-only with activation pending, and successor activation committed. Preserve known group identities and distinguish post-commit failure to open the listener row transaction from failed delivery after setup submission. Document how callers recover at each checkpoint and test the intermediate states and lost reply."
+body = """
+A2. Distinguish rejection before staging, source read-only with activation pending, and successor activation committed. Preserve known group identities and distinguish post-commit failure to open the listener row transaction from failed delivery after setup submission. Document how callers recover at each checkpoint and test the intermediate states and lost reply.
+
+## Scope after flotsync-qc7
+
+Implement membership-specific payloads of ApiError<E> for the checkpoints above, including group and successor identities when established. Classify uncertain commit and a dispatched request with a lost reply conservatively. The caller must be able to distinguish reconciliation of an already staged replacement from safe correction of a rejected request. Use the shared runtime variants for dispatch and reply failures."""
 status = "open"
 type = "task"
 priority = 3
+blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
 parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
 created_at = "2026-11-23T15:57:18.206459Z"
-updated_at = "2026-11-23T15:57:18.276274Z"
+updated_at = "2026-11-28T14:04:27.541971Z"

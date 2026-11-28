@@ -2,6 +2,7 @@
 
 use super::{load_security_error::LocalStoreSecretSnafu, *};
 use flotsync_utils::FutureResult;
+use std::convert::Infallible;
 
 /// Default maximum number of rows emitted in one startup synchronisation batch.
 pub const DEFAULT_APPLICATION_SYNCHRONISATION_BATCH_SIZE: NonZeroUsize =
@@ -974,13 +975,13 @@ pub trait ReplicationApi: Send + Sync {
     ///
     /// Returns [`ApiError::RuntimeUnavailable`] after shutdown and
     /// [`ApiError::RuntimeLifecyclePoisoned`] if runtime lifecycle access fails.
-    fn group_state(&self) -> Result<Arc<dyn ReplicationGroupSnapshot>, ApiError>;
+    fn group_state(&self) -> ApiResult<Arc<dyn ReplicationGroupSnapshot>, Infallible>;
 
     /// Shut this runtime down gracefully.
     ///
     /// Calling this method immediately closes admission to new work on all clones of
     /// this handle and starts cleanup. Calls that require the live runtime report
-    /// [`ApiError::RuntimeUnavailable`], which an operation-specific error may wrap.
+    /// [`ApiError::RuntimeUnavailable`].
     /// Cleanup stops the live replication components in dependency order and then
     /// shuts down the underlying runtime system.
     ///
@@ -994,7 +995,7 @@ pub trait ReplicationApi: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`ApiError::ApiExternal`] if graceful shutdown fails.
+    /// Returns [`ApiError::OperationFailed`] if graceful shutdown fails.
     fn shutdown(&self) -> FutureResult<(), ApiError>;
 
     /// Return the local member's shareable identity-free public key bundle.
@@ -1002,7 +1003,7 @@ pub trait ReplicationApi: Send + Sync {
     /// Applications can encode this bundle for transfer to another user or
     /// device. The returned key material is public; it does not include member
     /// identity, local trust evidence, private keys, or policy state.
-    fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError>;
+    fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError<Infallible>>;
 
     /// Return stored member-key identities together with local trust summaries.
     ///
@@ -1069,10 +1070,11 @@ pub trait ReplicationApi: Send + Sync {
     ///
     /// [`PublishError`] reports the state of the whole atomic request and how
     /// the caller can respond. Row and field details identify where an error
-    /// arose. Rejection leaves all mutations uncommitted, including when the
-    /// batch produced no effective operations. A commit error or lost reply
-    /// can follow successful persistence. A failed listener handoff after
-    /// commit requires recovery before further ordinary work.
+    /// arose. [`ApiError::RuntimeUnavailable`] and [`ApiError::RuntimeLifecyclePoisoned`]
+    /// occur before dispatch, so the attempt applied no mutations. Rejection leaves all
+    /// mutations uncommitted, including when the batch produced no effective operations.
+    /// A commit error or lost reply can follow successful persistence. A failed listener
+    /// handoff after commit requires recovery before further ordinary work.
     fn publish_changes(
         &self,
         request: PublishChangesRequest,

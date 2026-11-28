@@ -1,10 +1,16 @@
 id = "01a20920-408c-7ae2-8dab-ceda6a662291"
 ref = "flotsync-ett"
 title = "Distinguish stale decisions and consumed unsupported invitations"
-body = "A3. Correct the public invitation and proposal responder contracts. Stale acceptance can succeed without activation or a listener event. Accepting a metadata-only snapshot can commit removal of the decision and inactive material before reporting unsupported activation. Expose already-resolved versus activated outcomes, document one-shot accept and reject semantics and what remains pending, and cover both responder types with tests."
+body = """
+A3. Correct the public invitation and proposal responder contracts. Stale acceptance can succeed without activation or a listener event. Accepting a metadata-only snapshot can commit removal of the decision and inactive material before reporting unsupported activation. Expose already-resolved versus activated outcomes, document one-shot accept and reject semantics and what remains pending, and cover both responder types with tests.
+
+## Scope after flotsync-qc7
+
+Use ApiError<E> with decision-specific failures for invitation and proposal responders. Establish whether the decision was consumed, is still pending or was already resolved where the runtime can tell. Represent successful stale or resolved outcomes in the response as appropriate. A lost reply after submitting a one-shot decision requires checking current state before further action. Use the shared dispatch variants and verify caller-visible results against persisted decisions and listener effects."""
 status = "open"
 type = "task"
 priority = 3
+blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
 parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
 created_at = "2026-11-23T15:57:18.348601Z"
-updated_at = "2026-11-23T15:57:18.41832Z"
+updated_at = "2026-11-28T14:04:27.644461Z"

@@ -1,10 +1,18 @@
 id = "01a20920-4119-7902-a2f9-6c16dddeb162"
 ref = "flotsync-euh"
 title = "Classify public key assessment and feedback outcomes"
-body = "A4. Document read-only assessment, candidate-binding writes and trust/block feedback. Expose actionable policy refusals including trust of a blocked fingerprint and group setup with missing or ambiguous permitted keys. Distinguish pre-commit rejection from uncertain commit or reply for writes. Cover local key lookup and known-member report read failures. Verify the read/write and policy boundaries with tests."
-status = "open"
+body = """
+A4. Document read-only assessment, candidate-binding writes and trust/block feedback. Expose actionable policy refusals including trust of a blocked fingerprint and group setup with missing or ambiguous permitted keys. Distinguish pre-commit rejection from uncertain commit or reply for writes. Cover local key lookup and known-member report read failures. Verify the read/write and policy boundaries with tests.
+
+## Scope after flotsync-qc7
+
+Use ApiError<E> from the prerequisite for local key lookup, known-member reports, bundle assessment and trust/block feedback. Put key-policy refusal and read, pre-commit and uncertain-commit causes in typed operation payloads. Expose the member and fingerprint for blocked trust, and share missing/ambiguous permitted-key reasons (member, authority scope, denial reasons or permitted count) with group setup in flotsync-hb4. Distinguish a successful read-only assessment reporting a blocked key from refused trust. Candidate writes commit bindings without granting trust. Classify shared ReplyLost at dispatch observation using the invocation mode: restore read access for queries; reconcile current key state before repeating an uncertain write. Preserve the concrete store cause and applicable recovery prerequisites. Verify local bundle access, report reads, policy decisions, and failures on either side of the commit boundary at the public API. Estimated 180–300 changed lines across domain types, transaction and dispatch conversions, consumers and tests."""
+status = "in-progress"
+status_reason = "planning"
 type = "task"
 priority = 3
+assignee = "Codex"
+blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
 parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
 created_at = "2026-11-23T15:57:18.48904Z"
-updated_at = "2026-11-23T15:57:18.557496Z"
+updated_at = "2026-11-28T14:04:27.754444Z"

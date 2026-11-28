@@ -18,7 +18,11 @@ use super::{
 use flotsync_core::{GroupId, versions::UpdateId};
 use snafu::prelude::*;
 
-/// Failure to obtain an ordinary publication receipt.
+/// Reports a failure of the publication API.
+pub type PublishError = ApiError<PublicationFailure>;
+
+/// Describes a publication rejection, a failure before commit, an uncertain commit,
+/// or a listener failure after commit.
 ///
 /// Each outcome applies to the whole atomic request. Row and field identifiers
 /// locate the problem. For an unfamiliar outcome, retain pending edits and row
@@ -26,11 +30,7 @@ use snafu::prelude::*;
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 #[snafu(visibility(pub(crate)))]
-pub enum PublishError {
-    /// The runtime handle could not dispatch the request. This attempt applied no mutations.
-    /// Restore a usable handle before trying again.
-    #[snafu(display("Publication was not submitted: {source}"))]
-    NotSubmitted { source: ApiError },
+pub enum PublicationFailure {
     /// The whole request was rejected before commit. Correct or reconcile the pending
     /// changes according to the reason, or set them aside. Other requests may proceed.
     #[snafu(display("Publication was rejected: {reason}"))]
@@ -66,7 +66,7 @@ pub enum PublishError {
     },
 }
 
-impl PublishError {
+impl PublicationFailure {
     /// Return the classification of the publication attempt.
     ///
     /// Its resolution accounts for what is known about commit and listener handoff.
@@ -74,10 +74,6 @@ impl PublishError {
     #[must_use]
     pub const fn classification(&self) -> ErrorClassification {
         match self {
-            Self::NotSubmitted { .. } => PUBLISH_UNKNOWN
-                .with_scope(ErrorScope::Runtime)
-                .with_class(ErrorClass::Unavailable)
-                .with_resolution(ErrorResolution::Recreate),
             Self::Rejected { reason } => reason.classification(),
             Self::FailedBeforeCommit {
                 reason: PublishFailure::Store { source },
@@ -93,9 +89,6 @@ impl PublishError {
             Self::OutcomeUnknown {
                 source: PublishUncertainty::Commit { source },
             } => RECONCILE_PUBLICATION_REQUEST.with_class(source.classification().class),
-            Self::OutcomeUnknown {
-                source: PublishUncertainty::ReplyLost,
-            } => RECONCILE_PUBLICATION_REQUEST.with_class(ErrorClass::Unavailable),
             Self::CommittedListenerFailed { .. } => PUBLISH_UNKNOWN
                 .with_scope(ErrorScope::ApplicationView)
                 .with_resolution(ErrorResolution::Reconcile),
@@ -103,7 +96,7 @@ impl PublishError {
     }
 }
 
-impl ErrorClassificationSource for PublishError {
+impl ErrorClassificationSource for PublicationFailure {
     fn error_classification(&self) -> Option<ErrorClassification> {
         Some(self.classification())
     }
@@ -319,10 +312,6 @@ pub enum PublishUncertainty {
     /// storage problem. The request may already have committed.
     #[snafu(display("Store commit returned an error: {source}"))]
     Commit { source: StoreError },
-    /// The request was dispatched, but the runtime did not return a reply.
-    /// The request may already have committed.
-    #[snafu(display("The dispatched request did not return a reply."))]
-    ReplyLost,
 }
 
 /// Classification for a publication failure whose scope, class and resolution are unknown.
@@ -341,7 +330,7 @@ const PUBLICATION_CONFLICT: ErrorClassification = PUBLISH_UNKNOWN
     .with_resolution(ErrorResolution::Reconcile);
 
 /// Classification for an uncertain outcome whose requested changes may have committed.
-const RECONCILE_PUBLICATION_REQUEST: ErrorClassification = PUBLISH_UNKNOWN
+pub(crate) const RECONCILE_PUBLICATION_REQUEST: ErrorClassification = PUBLISH_UNKNOWN
     .with_scope(ErrorScope::Request)
     .with_resolution(ErrorResolution::Reconcile);
 
@@ -362,16 +351,16 @@ mod tests {
             StoreError::new(classification, std::io::Error::other("injected contention"))
         };
         let store = store_failure();
-        let before_commit = PublishError::FailedBeforeCommit {
+        let before_commit = PublishError::from(PublicationFailure::FailedBeforeCommit {
             reason: PublishFailure::Store {
                 source: store_failure(),
             },
-        };
-        let at_commit = PublishError::OutcomeUnknown {
+        });
+        let at_commit = PublishError::from(PublicationFailure::OutcomeUnknown {
             source: PublishUncertainty::Commit {
                 source: store_failure(),
             },
-        };
+        });
 
         let expected_store = store.classification();
         let cases: [(&dyn ErrorClassificationSource, ErrorClassification); 3] = [
@@ -394,20 +383,10 @@ mod tests {
     }
 
     #[test]
-    fn lost_reply_requires_recovery_before_repeating_publication() {
-        let error = PublishError::OutcomeUnknown {
-            source: PublishUncertainty::ReplyLost,
-        };
-        let classification = error.classification();
-        assert_eq!(classification.scope, ErrorScope::Request);
-        assert_eq!(classification.resolution, ErrorResolution::Reconcile);
-    }
-
-    #[test]
     fn internal_failure_requires_conservative_recovery() {
-        let error = PublishError::FailedBeforeCommit {
+        let error = PublishError::from(PublicationFailure::FailedBeforeCommit {
             reason: PublishFailure::Internal,
-        };
-        assert_eq!(error.classification().resolution, ErrorResolution::Unknown);
+        });
+        assert_eq!(error.error_classification(), Some(PUBLISH_UNKNOWN));
     }
 }

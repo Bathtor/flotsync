@@ -18,7 +18,7 @@ use crate::api::{
     DatasetRowStateSlice,
     GroupDatasetSchemaRef,
     GroupSchema,
-    PublishError,
+    PublicationFailure,
     PublishGroupFailure,
     ReplicationStoreTransaction,
     ReplicationUpdateFilter,
@@ -55,7 +55,7 @@ impl PublishDatasetState {
         row_id: &RowId,
         row: RowValuesPatch,
         update_id: UpdateId,
-    ) -> Result<Option<AppliedLocalOperation>, PublishError> {
+    ) -> Result<Option<AppliedLocalOperation>, PublicationFailure> {
         let latest_dataset = self
             .latest_datasets
             .get_mut(&row_id.dataset_id)
@@ -74,7 +74,7 @@ impl PublishDatasetState {
         &mut self,
         row_id: &RowId,
         update_id: UpdateId,
-    ) -> Result<AppliedLocalOperation, PublishError> {
+    ) -> Result<AppliedLocalOperation, PublicationFailure> {
         let latest_dataset = self
             .latest_datasets
             .get_mut(&row_id.dataset_id)
@@ -146,7 +146,7 @@ pub(super) async fn load_publish_dataset_state(
     member_count: NonZeroUsize,
     dataset_rows: HashMap<DatasetId, HashSet<RowKey>>,
     read_versions: &VersionVector,
-) -> Result<PublishDatasetState, PublishError> {
+) -> Result<PublishDatasetState, PublicationFailure> {
     let latest_slices =
         load_touched_dataset_slices(transaction, group_schema, group_id, &dataset_rows)
             .await
@@ -193,7 +193,7 @@ pub(super) async fn load_publish_dataset_state(
 
 /// Report unusable history while keeping internal replay details in the logs.
 #[track_caller]
-fn publish_replay_failure(group_id: GroupId, source: &ReplayError) -> PublishError {
+fn publish_replay_failure(group_id: GroupId, source: &ReplayError) -> PublicationFailure {
     let location = snafu::location!();
     log::error!("Publication replay for group {group_id} failed at {location}: {source:?}");
     PublishContext::group_failure(group_id, PublishGroupFailure::Replay).build()
@@ -209,7 +209,7 @@ async fn replay_datasets_at_versions(
     group_schema: &GroupSchema,
     target_versions: &VersionVector,
     row_scope: &HashMap<DatasetId, HashSet<RowKey>>,
-) -> Result<HashMap<DatasetId, LocalDataset>, PublishError> {
+) -> Result<HashMap<DatasetId, LocalDataset>, PublicationFailure> {
     let dependencies =
         load_update_dependencies(transaction, group_id, ReplicationUpdateFilter::Applied)
             .await

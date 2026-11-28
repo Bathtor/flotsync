@@ -20,7 +20,7 @@ use crate::api::{
     DatasetUpdateRecord,
     GroupSchema,
     PageCursor,
-    PublishError,
+    PublicationFailure,
     PublishFieldRejection,
     PublishRejection,
     ReplicationGroupRecord,
@@ -476,7 +476,7 @@ impl RowValuesPatch {
         self,
         schema: &'schema Schema,
         row_id: &RowId,
-    ) -> Result<Vec<InitialFieldValue<'schema>>, PublishError> {
+    ) -> Result<Vec<InitialFieldValue<'schema>>, PublicationFailure> {
         let mut initial_values = Vec::with_capacity(self.fields.len());
         for (field_name, value) in self.fields {
             let field = resolve_publish_field(schema, row_id, &field_name)?;
@@ -492,7 +492,7 @@ impl RowValuesPatch {
         self,
         schema: &'schema Schema,
         row_id: &RowId,
-    ) -> Result<Vec<PendingFieldUpdate<'schema>>, PublishError> {
+    ) -> Result<Vec<PendingFieldUpdate<'schema>>, PublicationFailure> {
         let mut pending_updates = Vec::with_capacity(self.fields.len());
         for (field_name, value) in self.fields {
             let field = resolve_publish_field(schema, row_id, &field_name)?;
@@ -510,7 +510,7 @@ fn resolve_publish_field<'schema>(
     schema: &'schema Schema,
     row_id: &RowId,
     field_name: &str,
-) -> Result<&'schema flotsync_data_types::schema::Field, PublishError> {
+) -> Result<&'schema flotsync_data_types::schema::Field, PublicationFailure> {
     schema.field(field_name).with_context(|| {
         PublishContext::field_rejection(
             row_id,
@@ -525,7 +525,7 @@ fn invalid_publish_field_value(
     row_id: &RowId,
     field_name: String,
     source: flotsync_data_types::schema::FieldValueBuildError,
-) -> PublishError {
+) -> PublicationFailure {
     let reason = PublishFieldRejection::InvalidFieldValue {
         source: source.into(),
     };
@@ -543,7 +543,7 @@ pub(super) struct TouchedGroupRows {
 /// original mutation list.
 pub(super) fn collect_group_row_scope(
     changes: &[RowMutation],
-) -> Result<TouchedGroupRows, PublishError> {
+) -> Result<TouchedGroupRows, PublicationFailure> {
     let first_change = changes
         .first()
         .context(PublishContext::rejected(PublishRejection::EmptyChanges))?;
@@ -815,7 +815,7 @@ pub(super) fn apply_local_upsert(
     row_id: &RowId,
     row: RowValuesPatch,
     update_id: UpdateId,
-) -> Result<Option<AppliedLocalOperation>, PublishError> {
+) -> Result<Option<AppliedLocalOperation>, PublicationFailure> {
     let schema = dataset.data.schema().clone();
     let encoded_operation = {
         let Some(operation) = apply_local_upsert_operation(dataset, row_id, row, update_id)? else {
@@ -844,7 +844,7 @@ pub(super) fn apply_local_delete(
     dataset: &mut LocalDataset,
     row_id: &RowId,
     update_id: UpdateId,
-) -> Result<AppliedLocalOperation, PublishError> {
+) -> Result<AppliedLocalOperation, PublicationFailure> {
     let schema = dataset.data.schema().clone();
     let encoded_operation = {
         let operation = apply_local_delete_operation(dataset, row_id, update_id)?;
@@ -872,7 +872,7 @@ pub(super) fn apply_rebased_local_upsert(
     row_id: &RowId,
     row: RowValuesPatch,
     update_id: UpdateId,
-) -> Result<Option<AppliedLocalOperation>, PublishError> {
+) -> Result<Option<AppliedLocalOperation>, PublicationFailure> {
     let schema = base_dataset.data.schema().clone();
     let Some(operation) = apply_local_upsert_operation(base_dataset, row_id, row, update_id)?
     else {
@@ -889,7 +889,7 @@ pub(super) fn apply_rebased_local_delete(
     current_dataset: &mut LocalDataset,
     row_id: &RowId,
     update_id: UpdateId,
-) -> Result<AppliedLocalOperation, PublishError> {
+) -> Result<AppliedLocalOperation, PublicationFailure> {
     let schema = base_dataset.data.schema().clone();
     let operation = apply_local_delete_operation(base_dataset, row_id, update_id)?;
     let encoded_operation = encode_publish_operation(row_id, &schema, &operation)?;
@@ -901,7 +901,7 @@ fn apply_local_upsert_operation<'dataset>(
     row_id: &RowId,
     row: RowValuesPatch,
     update_id: UpdateId,
-) -> Result<Option<flotsync_messages::SchemaOperation<'dataset>>, PublishError> {
+) -> Result<Option<flotsync_messages::SchemaOperation<'dataset>>, PublicationFailure> {
     let schema = dataset.data.schema().clone();
     if dataset.data.get_row(&row_id.row_key.0).is_some() {
         let pending_updates = row.into_pending_updates(&schema, row_id)?;
@@ -927,12 +927,12 @@ fn apply_local_delete_operation<'dataset>(
     dataset: &'dataset mut LocalDataset,
     row_id: &RowId,
     update_id: UpdateId,
-) -> Result<flotsync_messages::SchemaOperation<'dataset>, PublishError> {
+) -> Result<flotsync_messages::SchemaOperation<'dataset>, PublicationFailure> {
     dataset
         .data
         .delete_row(update_id, row_id.row_key.0)
         .map_err(|source| match source {
-            OperationError::UnknownRowId { .. } => PublishError::Rejected {
+            OperationError::UnknownRowId { .. } => PublicationFailure::Rejected {
                 reason: PublishRejection::DeleteMissingRow {
                     row_id: row_id.clone(),
                 },
@@ -945,7 +945,7 @@ fn encode_publish_operation(
     row_id: &RowId,
     schema: &Schema,
     operation: &flotsync_messages::SchemaOperation<'_>,
-) -> Result<flotsync_messages::datamodel::SchemaOperation, PublishError> {
+) -> Result<flotsync_messages::datamodel::SchemaOperation, PublicationFailure> {
     encode_schema_operation(operation, schema)
         .map_err(|source| publish_internal_failure(row_id, source))
 }
@@ -955,7 +955,7 @@ fn apply_decoded_publish_operation(
     row_id: &RowId,
     operation: flotsync_messages::SchemaOperation<'_>,
     encoded_operation: flotsync_messages::datamodel::SchemaOperation,
-) -> Result<AppliedLocalOperation, PublishError> {
+) -> Result<AppliedLocalOperation, PublicationFailure> {
     let was_tombstoned = dataset.row_is_tombstoned(row_id.row_key).unwrap_or(false);
 
     dataset.data = dataset

@@ -298,7 +298,9 @@ fn local_group_introduction_commits_before_reply_and_precedes_updates() {
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
     assert!(matches!(
         runtime.group_state(),
-        Err(ApiError::RuntimeUnavailable)
+        Err(ApiError::RuntimeUnavailable {
+            classification: None
+        })
     ));
     assert_eq!(
         after_creation
@@ -464,7 +466,12 @@ fn post_commit_activation_read_failure_faults_runtime_and_requires_restart_resyn
         },
     ))
     .expect_err("post-commit provider failure should fault the runtime");
-    assert!(matches!(error, ApiError::RuntimeUnavailable));
+    assert!(matches!(
+        error,
+        ApiError::RuntimeUnavailable {
+            classification: None
+        }
+    ));
 
     let groups = load_persisted_groups(sqlite_store.as_ref());
     assert_eq!(groups.len(), 2);
@@ -517,7 +524,9 @@ fn create_group_rejects_empty_name_after_trimming() {
     .expect_err("empty-after-trim name should fail");
 
     match error {
-        ApiError::ApiExternal { source } => {
+        ApiError::OperationFailed {
+            source: ApiOperationFailure::ApiExternal { source },
+        } => {
             assert!(matches!(
                 source.downcast_ref::<CreateGroupError>(),
                 Some(CreateGroupError::EmptyGroupName)
@@ -542,7 +551,9 @@ fn create_group_default_is_rejected_as_incomplete() {
     let error = wait_for_test_reply(runtime.create_group(CreateGroupRequest::default()))
         .expect_err("default request should be incomplete");
     match error {
-        ApiError::ApiExternal { source } => assert!(matches!(
+        ApiError::OperationFailed {
+            source: ApiOperationFailure::ApiExternal { source },
+        } => assert!(matches!(
             source.downcast_ref::<CreateGroupError>(),
             Some(CreateGroupError::CreatorNotInMembers { .. })
         )),
@@ -1472,7 +1483,12 @@ fn assert_metadata_work_accept_rejects_without_activation(record: PendingGroupDe
     let result = wait_for_test_reply(accept);
 
     assert!(
-        matches!(result, Err(ApiError::ApiExternal { .. })),
+        matches!(
+            result,
+            Err(ApiError::OperationFailed {
+                source: ApiOperationFailure::ApiExternal { .. }
+            })
+        ),
         "metadata accept should fail before activation is persisted: {result:?}"
     );
     assert!(load_pending_group_decisions(store.as_ref()).is_empty());
@@ -1528,7 +1544,12 @@ fn stopped_runtime_stale_invitation_accept_reports_unavailable_after_reject() {
         .expect("reject should resolve the decision");
     let stale_result = wait_for_test_reply(stale_accept.accept());
     assert!(
-        matches!(stale_result, Err(ApiError::RuntimeUnavailable)),
+        matches!(
+            stale_result,
+            Err(ApiError::RuntimeUnavailable {
+                classification: None
+            })
+        ),
         "unexpected stale accept result: {stale_result:?}"
     );
 
@@ -1549,7 +1570,12 @@ fn stopped_runtime_stale_invitation_reject_reports_unavailable_after_accept() {
     wait_for_test_reply(accept.accept()).expect("accept should resolve the decision");
     let stale_result = wait_for_test_reply(stale_reject.reject(RejectionReason::UserDenied));
     assert!(
-        matches!(stale_result, Err(ApiError::RuntimeUnavailable)),
+        matches!(
+            stale_result,
+            Err(ApiError::RuntimeUnavailable {
+                classification: None
+            })
+        ),
         "unexpected stale reject result: {stale_result:?}"
     );
 

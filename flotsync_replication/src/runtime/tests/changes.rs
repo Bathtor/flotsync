@@ -8,7 +8,7 @@ use crate::api::{
     ErrorResolution,
     ErrorScope,
     STORE_UNKNOWN,
-    SummaryError,
+    SummaryFailure,
 };
 use flotsync_data_types::{Direction, OperationError, PrimitiveType};
 use kompact::prelude::Fulfillable;
@@ -105,16 +105,19 @@ fn publish_changes_rejects_a_read_token_for_another_group() {
     }))
     .expect_err("a group token must not authorise publication to another group");
     assert_eq!(
-        error.classification().resolution,
+        error
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
         ErrorResolution::CorrectRequest
     );
 
     assert_matches!(
         error,
-        PublishError::Rejected {
+        ApiError::OperationFailed { source: PublicationFailure::Rejected {
             reason: PublishRejection::Group { group_id, reason: PublishGroupRejection::ReadTokenGroupMismatch { read_token_group_id } },
             ..
-        } if group_id == second_group && read_token_group_id == first_group
+        } } if group_id == second_group && read_token_group_id == first_group
     );
 }
 
@@ -226,26 +229,38 @@ fn request_summary_distinguishes_invalid_requests_from_local_state_failures() {
             .expect_err("the summary request should fail")
     };
     let unknown = request(absent_group, alice.clone());
-    assert_matches!(unknown, SummaryError::UnknownGroup { group_id } if group_id == absent_group);
+    assert_matches!(unknown, ApiError::OperationFailed { source: SummaryFailure::UnknownGroup { group_id } } if group_id == absent_group);
     let invalid_target = request(group_id, outsider.clone());
     assert_matches!(
         invalid_target,
-        SummaryError::TargetNotInGroup { group_id: rejected, ref target }
+        ApiError::OperationFailed { source: SummaryFailure::TargetNotInGroup { group_id: rejected, ref target } }
             if rejected == group_id && *target == outsider
     );
     assert_eq!(
-        unknown.classification().resolution,
+        unknown
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
         ErrorResolution::CorrectRequest
     );
     assert_eq!(
-        invalid_target.classification().resolution,
+        invalid_target
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
         ErrorResolution::CorrectRequest
     );
 
     fixture.store.hide_next_group_lookup(group_id);
     let missing = request(group_id, alice.clone());
-    assert_matches!(missing, SummaryError::MissingStoredGroup { group_id: missing } if missing == group_id);
-    assert_eq!(missing.classification().resolution, ErrorResolution::Repair);
+    assert_matches!(missing, ApiError::OperationFailed { source: SummaryFailure::MissingStoredGroup { group_id: missing } } if missing == group_id);
+    assert_eq!(
+        missing
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
+        ErrorResolution::Repair
+    );
 
     persist_group_lifecycle(
         fixture.store.as_ref(),
@@ -256,23 +271,31 @@ fn request_summary_distinguishes_invalid_requests_from_local_state_failures() {
         },
     );
     let closed = request(group_id, alice.clone());
-    assert_matches!(closed, SummaryError::GroupClosed { group_id: closed } if closed == group_id);
+    assert_matches!(closed, ApiError::OperationFailed { source: SummaryFailure::GroupClosed { group_id: closed } } if closed == group_id);
     assert_eq!(
-        closed.classification().resolution,
+        closed
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
         ErrorResolution::Reconcile
     );
 
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
     let unavailable = request(group_id, alice);
-    assert_matches!(
-        unavailable,
-        SummaryError::NotSubmitted {
-            source: ApiError::RuntimeUnavailable
-        }
+    assert_matches!(unavailable, ApiError::RuntimeUnavailable { .. });
+    assert_eq!(
+        unavailable.error_classification(),
+        Some(
+            ErrorClassification::UNKNOWN
+                .with_scope(ErrorScope::Runtime)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Recreate)
+                .with_operation(ErrorOperation::RequestSummary)
+        )
     );
     assert_eq!(
-        unavailable.classification().resolution,
-        ErrorResolution::Recreate
+        unavailable.to_string(),
+        "Summary request was not submitted: Replication runtime component became unavailable."
     );
 }
 
@@ -300,7 +323,7 @@ fn remote_summary_requires_a_local_store_read_and_times_out_without_an_observati
     fixture.store.fail_next_read_release(store_classification);
     let error = wait_for_test_reply(fixture.runtime.request_summary(request.clone()))
         .expect_err("the local store failure should end the request");
-    assert_matches!(&error, SummaryError::StoreAccess { source }
+    assert_matches!(&error, ApiError::OperationFailed { source: SummaryFailure::StoreAccess { source } }
         if source.classification() == store_classification);
     assert_eq!(
         error.error_classification(),
@@ -309,9 +332,11 @@ fn remote_summary_requires_a_local_store_read_and_times_out_without_an_observati
 
     let timeout = wait_for_test_reply(fixture.runtime.request_summary(request))
         .expect_err("a target with no running peer should produce no frontier");
-    assert_matches!(timeout, SummaryError::TimedOut { group_id: timed_out, ref target }
+    assert_matches!(timeout, ApiError::OperationFailed { source: SummaryFailure::TimedOut { group_id: timed_out, ref target } }
         if timed_out == group_id && *target == bob);
-    let classification = timeout.classification();
+    let classification = timeout
+        .error_classification()
+        .expect("runtime should classify this outcome");
     assert_eq!(classification.operation, ErrorOperation::RequestSummary);
     assert_eq!(classification.resolution, ErrorResolution::Retry);
 }
@@ -388,13 +413,15 @@ fn publish_changes_distinguishes_write_failure_from_commit_error() {
         .expect_err("row patch should fail before commit");
     assert_matches!(
         &error,
-        PublishError::FailedBeforeCommit {
+        ApiError::OperationFailed { source: PublicationFailure::FailedBeforeCommit {
             reason: PublishFailure::Store { source },
             ..
-        } if source.classification() == STORE_UNKNOWN
+        } } if source.classification() == STORE_UNKNOWN
     );
     assert_eq!(
-        error.classification(),
+        error
+            .error_classification()
+            .expect("runtime should classify this outcome"),
         STORE_UNKNOWN.with_operation(ErrorOperation::Publish)
     );
     assert_eq!(group_read_token(runtime, group_id), read_token);
@@ -404,11 +431,13 @@ fn publish_changes_distinguishes_write_failure_from_commit_error() {
         .expect_err("the store should report a commit error");
     assert_matches!(
         &error,
-        PublishError::OutcomeUnknown {
+        ApiError::OperationFailed { source: PublicationFailure::OutcomeUnknown {
             source: PublishUncertainty::Commit { source }
-        } if source.classification() == STORE_UNKNOWN
+        } } if source.classification() == STORE_UNKNOWN
     );
-    let classification = error.classification();
+    let classification = error
+        .error_classification()
+        .expect("runtime should classify this outcome");
     assert_eq!(classification.scope, ErrorScope::Request);
     assert_eq!(classification.resolution, ErrorResolution::Reconcile);
     assert_eq!(
@@ -439,14 +468,19 @@ fn publish_changes_reports_listener_failure_after_local_commit() {
         }],
     }))
     .expect_err("listener failure should withhold the receipt");
-    let classification = error.classification();
+    let classification = error
+        .error_classification()
+        .expect("runtime should classify this outcome");
     assert_eq!(classification.scope, ErrorScope::ApplicationView);
     assert_eq!(classification.class, ErrorClass::Unknown);
     assert_eq!(classification.resolution, ErrorResolution::Reconcile);
-    let PublishError::CommittedListenerFailed {
-        update_id,
-        read_token,
-        source,
+    let ApiError::OperationFailed {
+        source:
+            PublicationFailure::CommittedListenerFailed {
+                update_id,
+                read_token,
+                source,
+            },
     } = error
     else {
         panic!("expected committed publication, got {error:?}");
@@ -506,10 +540,10 @@ fn publish_reports_incomplete_replay_when_the_final_update_is_missing() {
     .expect_err("publication should fail when replay cannot reach the read token");
     assert_matches!(
         error,
-        PublishError::FailedBeforeCommit {
+        ApiError::OperationFailed { source: PublicationFailure::FailedBeforeCommit {
             reason: PublishFailure::Group { group_id: failed_group, reason: PublishGroupFailure::Replay },
             ..
-        } if failed_group == group_id
+        } } if failed_group == group_id
     );
     assert_eq!(group_read_token(runtime, group_id), latest.read_token);
 }
@@ -530,12 +564,20 @@ fn publish_changes_reports_unavailable_handle_before_submission() {
     wait_for_test_reply(fixture.runtime.shutdown()).expect("runtime should shut down");
     let error = wait_for_test_reply(fixture.runtime.publish_changes(request))
         .expect_err("a shut-down runtime cannot dispatch");
-    assert_eq!(error.classification().resolution, ErrorResolution::Recreate);
-    assert_matches!(
-        error,
-        PublishError::NotSubmitted {
-            source: ApiError::RuntimeUnavailable
-        }
+    assert_matches!(error, ApiError::RuntimeUnavailable { .. });
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            ErrorClassification::UNKNOWN
+                .with_scope(ErrorScope::Runtime)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Recreate)
+                .with_operation(ErrorOperation::Publish)
+        )
+    );
+    assert_eq!(
+        error.to_string(),
+        "Publication was not submitted: Replication runtime component became unavailable."
     );
 }
 
@@ -554,8 +596,10 @@ fn publish_changes_distinguishes_no_operations_from_no_visible_rows() {
     .expect_err("an empty request should be rejected before checking the write base");
     assert_matches!(
         error,
-        PublishError::Rejected {
-            reason: PublishRejection::EmptyChanges
+        ApiError::OperationFailed {
+            source: PublicationFailure::Rejected {
+                reason: PublishRejection::EmptyChanges
+            }
         }
     );
 
@@ -570,12 +614,15 @@ fn publish_changes_distinguishes_no_operations_from_no_visible_rows() {
     }))
     .expect_err("an identical upsert should produce no operations");
     assert_eq!(
-        error.classification().resolution,
+        error
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
         ErrorResolution::ReviewRequest
     );
-    assert_matches!(error, PublishError::Rejected {
+    assert_matches!(error, ApiError::OperationFailed { source: PublicationFailure::Rejected {
         reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::NoEffectiveChanges }, ..
-    } if rejected_group == group_id);
+    } } if rejected_group == group_id);
     assert_eq!(group_read_token(runtime, group_id), inserted.read_token);
 
     let delete = RowMutation::Delete { row_id };
@@ -677,7 +724,7 @@ fn change_group_membership_emits_inline_snapshot_upserts_for_new_group() {
     .expect_err("the replaced group must reject publication");
     assert_matches!(
         error,
-        PublishError::Rejected { reason: PublishRejection::Group { group_id, reason: PublishGroupRejection::GroupNotWritable }, .. }
+        ApiError::OperationFailed { source: PublicationFailure::Rejected { reason: PublishRejection::Group { group_id, reason: PublishGroupRejection::GroupNotWritable }, .. } }
         if group_id == old_group_id
     );
     assert_eq!(
@@ -725,7 +772,9 @@ fn membership_change_rejects_empty_replacement_name_and_can_clear_metadata() {
     ))
     .expect_err("empty-after-trim replacement name should fail");
     match error {
-        ApiError::ApiExternal { source } => assert!(matches!(
+        ApiError::OperationFailed {
+            source: ApiOperationFailure::ApiExternal { source },
+        } => assert!(matches!(
             source.downcast_ref::<ChangeGroupMembershipError>(),
             Some(ChangeGroupMembershipError::EmptyGroupName)
         )),
@@ -777,7 +826,9 @@ fn membership_change_default_rejects_nil_group_id() {
     )
     .expect_err("default request should be incomplete");
     match error {
-        ApiError::ApiExternal { source } => assert!(matches!(
+        ApiError::OperationFailed {
+            source: ApiOperationFailure::ApiExternal { source },
+        } => assert!(matches!(
             source.downcast_ref::<ChangeGroupMembershipError>(),
             Some(ChangeGroupMembershipError::NilGroupId)
         )),
@@ -830,12 +881,15 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
     }))
     .expect_err("read-only group should reject publication");
     assert_eq!(
-        error.classification().resolution,
+        error
+            .error_classification()
+            .expect("runtime should classify this outcome")
+            .resolution,
         ErrorResolution::Reconcile
     );
     assert_matches!(
         error,
-        PublishError::Rejected { reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::GroupNotWritable }, .. }
+        ApiError::OperationFailed { source: PublicationFailure::Rejected { reason: PublishRejection::Group { group_id: rejected_group, reason: PublishGroupRejection::GroupNotWritable }, .. } }
         if rejected_group == group_id
     );
     assert_eq!(runtime.group_read_token_for_test(group_id), read_token);
@@ -1071,10 +1125,10 @@ fn publish_finite_state_register_validates_against_the_read_token_base() {
         .expect_err("an undeclared state should be rejected on insert and update");
         assert_matches!(
             error,
-            PublishError::Rejected {
+            ApiError::OperationFailed { source: PublicationFailure::Rejected {
                 reason: PublishRejection::Field { row_id: invalid_row, field_name, reason: PublishFieldRejection::InvalidFieldValue { .. } },
                 ..
-            } if &invalid_row == target_row && field_name == "status"
+            } } if &invalid_row == target_row && field_name == "status"
         );
     }
     let error = wait_for_test_reply(fixture.runtime.publish_changes(PublishChangesRequest {
@@ -1093,10 +1147,10 @@ fn publish_finite_state_register_validates_against_the_read_token_base() {
     .expect_err("done to review should be rejected");
     assert_matches!(
         &error,
-        PublishError::Rejected {
+        ApiError::OperationFailed { source: PublicationFailure::Rejected {
             reason: PublishRejection::Field { row_id: failed_row, reason: PublishFieldRejection::BackwardFiniteStateTransition { .. }, .. },
             ..
-        } if failed_row == &row_id
+        } } if failed_row == &row_id
     );
     let cause = std::iter::successors(error.source(), |&source| source.source())
         .find_map(|source| source.downcast_ref::<OperationError>());
@@ -1195,10 +1249,10 @@ fn publish_changes_error_display_includes_local_operation_source() {
     .expect_err("counter decrease should fail publish");
     assert_matches!(
         &error,
-        PublishError::Rejected {
+        ApiError::OperationFailed { source: PublicationFailure::Rejected {
             reason: PublishRejection::Field { field_name, reason: PublishFieldRejection::DecreasingMonotonicCounter { .. }, .. },
             ..
-        } if field_name == "edit_count"
+        } } if field_name == "edit_count"
     );
     let message = error.to_string();
 
@@ -1252,9 +1306,9 @@ fn publish_changes_rejects_reserved_local_update_version() {
 
     assert_matches!(
         error,
-        PublishError::FailedBeforeCommit { reason: PublishFailure::Group {
+        ApiError::OperationFailed { source: PublicationFailure::FailedBeforeCommit { reason: PublishFailure::Group {
             group_id: exhausted_group, reason: PublishGroupFailure::ExhaustedUpdateIds
-        }, .. } if exhausted_group == group_id
+        }, .. } } if exhausted_group == group_id
     );
     assert_eq!(
         load_persisted_group(store.as_ref(), group_id).version_vector,

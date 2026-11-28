@@ -64,7 +64,11 @@
 - Keep a type's inherent `impl` blocks in the same file as its definition. Use free functions
   for operations that belong in a separate module.
 - Avoid nesting `?` into expressions. It's easier to read if they only occur at the end of a line. Refactor the expression into a field where needed.
-- Do not nest `match` expressions. Bind intermediate values or use combinators for simple `Result` and `Option` transformations.
+- For `Result<(), E>`, match on `Ok(())` and `Err(error)` when both outcomes have explicit
+  handling. Use `if let Err(error)` when success simply falls through, and use `?` or a combinator
+  for direct propagation or transformation.
+- Use `option_when!(condition, value)` to construct an `Option` from a boolean condition.
+  Do not use `bool::then_some`.
 - Document non-public Rust helpers, fields, variants, and local types whenever their role, invariants, lifecycle, or preconditions are non-trivial or non-obvious. Prefer documenting what the item is supposed to do before adding code that explains how it does it.
 - Begin doc comments by describing the attached item's purpose or meaning. Document fields and variants by what they represent. Put relevant invariants, lifecycle details and context afterwards; use ordinary source comments for implementation-only rationale.
 - Document every non-obvious return outcome. For `Option`, state exactly what `Some` and `None` mean; for booleans, state what `true` and `false` mean; for multi-way result types, document every variant. Prefer a named enum when absence or a boolean encodes domain policy, fallback, or failure rather than ordinary optional data or a predicate.
@@ -86,6 +90,42 @@
     4. structs/enums, each followed immediately by all associated `impl` blocks
 - Imports should remain at the very top of the file/module/function.
 - Keep Rust `use` declarations contiguous so rustfmt can sort and group them together.
+
+### Match expressions
+
+When a `match` supplies a function or method argument, a constructor argument, or a struct field
+value, bind its result to a named local first. A `match` may appear directly as a binding's
+right-hand side, a return value, a tail expression, or a match arm's body. Prefer at most two
+levels of nested `match` expressions. Treat deeper nesting as a prompt to check readability.
+
+For example, bind the status before passing it to a function or constructor:
+
+```rust
+// Avoid this form.
+send(Outcome::Report(match message {
+    Message::Ready => Status::Ready,
+    Message::Failed => Status::Failed,
+}));
+
+// Name the result first.
+let status = match message {
+    Message::Ready => Status::Ready,
+    Message::Failed => Status::Failed,
+};
+send(Outcome::Report(status));
+```
+
+An outer arm can directly contain another match when the inner decision belongs to that arm:
+
+```rust
+match lifecycle {
+    Lifecycle::Open => match saved_state {
+        Some(state) => state.write_availability(),
+        None => WriteAvailability::Preparing,
+    },
+    Lifecycle::Closed => WriteAvailability::ReadOnly,
+}
+```
 
 ### Public dependencies
 
@@ -126,7 +166,6 @@
 ### Flotsync
 
 - Any test that binds TCP or UDP sockets must declare its full socket requirement up front via `flotsync_io::test_support::reserve_sockets(...)` or a harness built on top of that broker. Do not bind ad hoc sockets or rely on unmanaged ephemeral ports in parallel tests.
-- Prefer the `option_when` macro over `<cond>.then_some(...)`.
 - For protobuf conversion code, prefer the established `flotsync_messages::proto` traits (`EncodeProto`, `DecodeProto`, contextual decode traits, borrowed view decode traits, and borrowed source adapters) over ad hoc `to_proto`/`from_proto` helpers; call out necessary deviations explicitly for approval.
 
 <!-- BEGIN GITRACK MANAGED INSTRUCTIONS -->

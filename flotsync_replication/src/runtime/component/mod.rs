@@ -97,6 +97,7 @@ use crate::{
         PendingGroupWorkKey,
         PolicyDecision,
         ProviderExternalSnafu,
+        PublicationFailure,
         PublishChangesRequest,
         PublishError,
         PublishGroupFailure,
@@ -125,9 +126,10 @@ use crate::{
         StoreError,
         Summary,
         SummaryError,
+        SummaryFailure,
         SummaryRequest,
         VecPageBatch,
-        api_error::ApiExternalSnafu,
+        api_operation_failure::ApiExternalSnafu,
         providers::VecRowProvider,
         security::{
             AssessPublicKeyBundleRequest,
@@ -135,7 +137,7 @@ use crate::{
             PublicKeyBundleReport,
             RecordPublicKeyBundleFeedbackRequest,
         },
-        summary_error,
+        summary_failure,
     },
     codecs::messages::{
         BootstrapMemberKeyMessage,
@@ -198,6 +200,7 @@ use smallvec::{SmallVec, smallvec};
 use snafu::{IntoError, prelude::*};
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -278,7 +281,7 @@ pub(crate) enum PendingGroupDecisionResponseKind {
 #[derive(Debug)]
 pub enum ReplicationRuntimeMessage {
     /// Return the local member's shareable public key bundle through the component interface.
-    LocalPublicKeyBundle(Ask<(), Result<PublicKeyBundle, ApiError>>),
+    LocalPublicKeyBundle(Ask<(), Result<PublicKeyBundle, ApiError<Infallible>>>),
     /// Return stored member-key bindings and local trust through the component interface.
     KnownMemberKeys(Ask<(), Result<KnownMemberKeysReport, ApiError>>),
     /// Assess one decoded public key bundle through the component interface.
@@ -1458,7 +1461,8 @@ impl ReplicationRuntimeComponent {
             return activation::UnsupportedInitialSnapshotSnafu { group_id }
                 .fail::<Option<Box<PendingGroupActivationRecord>>>()
                 .boxed()
-                .context(ApiExternalSnafu);
+                .context(ApiExternalSnafu)
+                .map_err(ApiError::from);
         }
         Ok(accepted_activation)
     }
@@ -2061,7 +2065,7 @@ impl ReplicationRuntimeComponent {
     fn next_local_update_id(
         local_group: &LoadedGroupMeta,
         group_id: GroupId,
-    ) -> Result<UpdateId, PublishError> {
+    ) -> Result<UpdateId, PublicationFailure> {
         let applied_version = local_group.applied_version(local_group.local_member_index);
         ensure!(
             applied_version < MAX_VERSION_VALUE,
@@ -2091,7 +2095,7 @@ impl ReplicationRuntimeComponent {
         changes: Vec<RowMutation>,
         update_id: UpdateId,
         last_changed_versions: &VersionVector,
-    ) -> Result<PreparedLocalChanges, PublishError> {
+    ) -> Result<PreparedLocalChanges, PublicationFailure> {
         let mut encoded_operations: HashMap<
             DatasetId,
             Vec<flotsync_messages::datamodel::SchemaOperation>,
@@ -2182,7 +2186,7 @@ impl ReplicationRuntimeComponent {
     async fn publish_changes_transactionally(
         &mut self,
         request: PublishChangesRequest,
-    ) -> Result<PreparedLocalPublish, PublishError> {
+    ) -> Result<PreparedLocalPublish, PublicationFailure> {
         let PublishChangesRequest {
             read_token,
             changes,
@@ -2318,7 +2322,7 @@ impl ReplicationRuntimeComponent {
                 self.log(),
                 "Commit for publication group {group_id} failed at {location}: {source:?}"
             );
-            PublishError::OutcomeUnknown {
+            PublicationFailure::OutcomeUnknown {
                 source: PublishUncertainty::Commit { source },
             }
         })?;
@@ -3326,7 +3330,7 @@ impl ReplicationRuntimeComponent {
                             update_id,
                             read_token,
                         }),
-                        Err(source) => Err(PublishError::CommittedListenerFailed {
+                        Err(source) => Err(PublicationFailure::CommittedListenerFailed {
                             update_id,
                             read_token,
                             source,
@@ -3335,7 +3339,7 @@ impl ReplicationRuntimeComponent {
                 }
                 Err(error) => Err(error),
             };
-            reply_api(async_self.log(), promise, reply);
+            reply_api(async_self.log(), promise, reply.map_err(ApiError::from));
             Handled::OK
         })
     }
@@ -3376,7 +3380,7 @@ impl ReplicationRuntimeComponent {
 
     fn handle_local_public_key_bundle(
         &mut self,
-        ask: Ask<(), Result<PublicKeyBundle, ApiError>>,
+        ask: Ask<(), Result<PublicKeyBundle, ApiError<Infallible>>>,
     ) -> HandlerResult {
         let (promise, ()) = ask.take();
         let reply = Ok(self.security.local_public_key_bundle());
@@ -3407,7 +3411,7 @@ impl ReplicationRuntimeComponent {
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         if let Err(error) = validate_summary_membership(self.group_memberships.as_ref(), &request) {
-            reply_api(self.log(), promise, Err(error));
+            reply_api(self.log(), promise, Err(error.into()));
             return Handled::OK;
         }
         Handled::block_on(self, async move |async_self| {
@@ -3427,12 +3431,12 @@ impl ReplicationRuntimeComponent {
                     .release()
                     .await
                     .context(SummaryStoreAccessSnafu { group_id })?;
-                let group = group.context(summary_error::MissingStoredGroupSnafu { group_id })?;
+                let group = group.context(summary_failure::MissingStoredGroupSnafu { group_id })?;
                 ensure!(
                     group.lifecycle.is_readable(),
-                    summary_error::GroupClosedSnafu { group_id }
+                    summary_failure::GroupClosedSnafu { group_id }
                 );
-                Ok::<_, SummaryError>(group.version_vector)
+                Ok::<_, SummaryFailure>(group.version_vector)
             }
             .await;
             match reply {
@@ -3450,7 +3454,7 @@ impl ReplicationRuntimeComponent {
                     );
                 }
                 Err(error) => {
-                    reply_api(async_self.log(), promise, Err(error));
+                    reply_api(async_self.log(), promise, Err(error.into()));
                 }
             }
             Handled::OK
@@ -3728,7 +3732,9 @@ impl ReplicationRuntimeComponent {
                                 outcome,
                             )
                             .await;
-                            res.boxed().context(ApiExternalSnafu)
+                            res.boxed()
+                                .context(ApiExternalSnafu)
+                                .map_err(ApiError::from)
                         }
                         Err(error) if error.is_unrecoverable() => {
                             return Err(error).whatever_unrecoverable(

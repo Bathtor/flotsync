@@ -23,7 +23,9 @@ fn create_group_rejects_missing_permitted_keys_without_storing_group() {
     .expect_err("missing permitted keys should reject group creation");
 
     match error {
-        ApiError::ApiExternal { source } => match source.downcast_ref::<CreateGroupError>() {
+        ApiError::OperationFailed {
+            source: ApiOperationFailure::ApiExternal { source },
+        } => match source.downcast_ref::<CreateGroupError>() {
             Some(CreateGroupError::Security { source }) => {
                 assert!(
                     matches!(

@@ -2,6 +2,7 @@
 
 use super::ApiError;
 use flotsync_utils::FutureResult;
+use std::convert::Infallible;
 
 pub use flotsync_routes::route_establishment::{
     ConfiguredRouteMembers,
@@ -27,5 +28,5 @@ pub trait FlotsyncDiagnostics: Send + Sync {
     ///
     /// Returns [`ApiError::RuntimeUnavailable`] after shutdown or when route establishment can no
     /// longer answer the query. Returns another [`ApiError`] when runtime lifecycle access fails.
-    fn peer_routes(&self) -> FutureResult<RouteEstablishmentDiagnostics, ApiError>;
+    fn peer_routes(&self) -> FutureResult<RouteEstablishmentDiagnostics, ApiError<Infallible>>;
 }

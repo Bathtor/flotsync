@@ -5,7 +5,7 @@ use super::{
     reply_api,
 };
 use crate::{
-    api::{Summary, SummaryError, SummaryRequest, summary_error},
+    api::{Summary, SummaryError, SummaryFailure, SummaryRequest, summary_failure},
     codecs::messages::{
         RuntimeMessage,
         RuntimeMessageDecodeContext,
@@ -52,17 +52,17 @@ pub(super) enum SummaryRequestManagerMessage {
 pub(super) fn validate_summary_membership(
     group_memberships: &dyn SharedGroupMemberships,
     request: &SummaryRequest,
-) -> Result<(), SummaryError> {
+) -> Result<(), SummaryFailure> {
     let memberships = group_memberships.snapshot();
     let members =
         memberships
             .members(&request.group_id)
-            .context(summary_error::UnknownGroupSnafu {
+            .context(summary_failure::UnknownGroupSnafu {
                 group_id: request.group_id,
             })?;
     ensure!(
         members.contains(&request.target),
-        summary_error::TargetNotInGroupSnafu {
+        summary_failure::TargetNotInGroupSnafu {
             group_id: request.group_id,
             target: request.target.clone(),
         }
@@ -450,10 +450,11 @@ impl SummaryRequestManagerComponent {
             .pending_summaries
             .remove(&correlation_id)
             .whatever_unrecoverable("checked pending summary must still exist")?;
-        let reply = Err(SummaryError::TimedOut {
+        let reply = Err(SummaryFailure::TimedOut {
             group_id: pending.group_id,
             target: pending.target,
-        });
+        }
+        .into());
         reply_api(self.log(), pending.promise, reply);
         Handled::OK
     }
@@ -542,7 +543,7 @@ impl SummaryRequestManagerComponent {
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         if let Err(error) = validate_summary_membership(self.group_memberships.as_ref(), &request) {
-            reply_api(self.log(), promise, Err(error));
+            reply_api(self.log(), promise, Err(error.into()));
             return Handled::OK;
         }
 

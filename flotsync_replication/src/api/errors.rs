@@ -12,8 +12,10 @@ use flotsync_core::{ApplicationId, GroupId, MemberIdentity, membership::GroupMem
 use flotsync_security::LocalStoreSecretError;
 pub use flotsync_utils::BoxError;
 use snafu::prelude::*;
+use std::{convert::Infallible, error::Error as StdError};
 
-pub type ApiResult<T> = Result<T, ApiError>;
+/// Returns a runtime API result with the operation's failure type.
+pub type ApiResult<T, E = ApiOperationFailure> = Result<T, ApiError<E>>;
 
 /// Invalid replication dataset identifier.
 #[derive(Debug, Snafu)]
@@ -126,9 +128,111 @@ impl From<BoxError> for ListenerError {
     }
 }
 
+/// Reports a runtime API failure with an operation-specific error source.
+///
+/// The default source type preserves boxed diagnostics for APIs that report
+/// store and external failures without a dedicated error type.
 #[derive(Debug, Snafu)]
-#[snafu(visibility(pub(crate)), module(api_error))]
-pub enum ApiError {
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)))]
+pub enum ApiError<E: StdError + 'static = ApiOperationFailure> {
+    /// The runtime could not handle the operation or became unavailable while it was in flight.
+    ///
+    /// Restore a usable runtime. An operation that reports unavailability after dispatch may
+    /// have already committed. Resynchronise group and row state before repeating such a write.
+    #[snafu(display(
+        "{}Replication runtime component became unavailable.",
+        Self::dispatch_failure_prefix(*classification)
+    ))]
+    RuntimeUnavailable {
+        /// The operation supplies recovery advice when its contract classifies this outcome.
+        classification: Option<ErrorClassification>,
+    },
+    /// Access to the runtime's lifecycle state failed.
+    #[snafu(display(
+        "{}Replication runtime lifecycle state was poisoned.",
+        Self::dispatch_failure_prefix(*classification)
+    ))]
+    RuntimeLifecyclePoisoned {
+        /// The operation supplies recovery advice when its contract classifies this outcome.
+        classification: Option<ErrorClassification>,
+    },
+    /// The request was dispatched and the runtime did not return the result.
+    ///
+    /// For a write, the operation may already have committed.
+    #[snafu(display("{}", Self::reply_lost_message(classification.operation)))]
+    ReplyLost {
+        /// This classification gives recovery advice for the dispatched operation.
+        classification: ErrorClassification,
+    },
+    /// The runtime does not implement the requested operation.
+    #[snafu(display("Replication runtime operation '{operation}' is not implemented yet."))]
+    UnsupportedOperation {
+        /// This identifies the unsupported operation.
+        operation: &'static str,
+    },
+    /// The operation reported its own failure.
+    #[snafu(display("{source}"))]
+    OperationFailed {
+        /// This error describes the operation-specific outcome.
+        source: E,
+    },
+}
+
+impl<E: StdError + 'static> ApiError<E> {
+    /// Identify requests whose dispatch failures are reported separately from lost replies.
+    fn dispatch_failure_prefix(classification: Option<ErrorClassification>) -> &'static str {
+        match classification.map(|classification| classification.operation) {
+            Some(ErrorOperation::Publish) => "Publication was not submitted: ",
+            Some(ErrorOperation::RequestSummary) => "Summary request was not submitted: ",
+            _ => "",
+        }
+    }
+
+    /// Describe what losing the runtime reply means for the attempted operation.
+    fn reply_lost_message(operation: ErrorOperation) -> &'static str {
+        match operation {
+            ErrorOperation::Publish => {
+                "Publication outcome is unknown: The dispatched request did not return a reply. It may have committed."
+            }
+            ErrorOperation::RequestSummary => {
+                "The dispatched summary request did not return a runtime reply."
+            }
+            _ => "The dispatched request did not return a runtime reply.",
+        }
+    }
+}
+
+impl<E: StdError + 'static> From<E> for ApiError<E> {
+    fn from(source: E) -> Self {
+        Self::OperationFailed { source }
+    }
+}
+
+impl<E: ErrorClassificationSource + 'static> ErrorClassificationSource for ApiError<E> {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        match self {
+            Self::RuntimeUnavailable { classification }
+            | Self::RuntimeLifecyclePoisoned { classification } => *classification,
+            Self::ReplyLost { classification } => Some(*classification),
+            Self::UnsupportedOperation { .. } => None,
+            Self::OperationFailed { source } => source.error_classification(),
+        }
+    }
+}
+
+impl ErrorClassificationSource for Infallible {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        match *self {}
+    }
+}
+
+/// A runtime operation failure whose concrete diagnostic cause is boxed.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum ApiOperationFailure {
+    /// The operation failed without a store classification.
     #[snafu(display("Replication API operation failed: {source}"))]
     ApiExternal { source: BoxError },
     /// A replication API operation failed due to a store error.
@@ -140,25 +244,12 @@ pub enum ApiError {
         /// Concrete operation error retained for diagnostics and downcasting.
         source: BoxError,
     },
-    /// The runtime no longer accepts API operations through this handle.
-    ///
-    /// Discard the handle and load a fresh runtime. When this follows an
-    /// unexpectedly unavailable mutating operation, do not assume that the
-    /// operation rolled back: its store commit may have completed before the
-    /// runtime faulted. Resynchronise group and row state before continuing.
-    #[snafu(display("Replication runtime component became unavailable."))]
-    RuntimeUnavailable,
-    #[snafu(display("Replication runtime lifecycle state was poisoned while {operation}."))]
-    RuntimeLifecyclePoisoned { operation: &'static str },
-    #[snafu(display("Replication runtime operation '{operation}' is not implemented yet."))]
-    UnsupportedOperation { operation: &'static str },
 }
 
 impl ApiError {
     /// Box one error while preserving an explicitly exposed store classification.
     ///
-    /// Sources classified as store failures become [`Self::StoreExternal`].
-    /// All other sources become [`Self::ApiExternal`].
+    /// Store-classified sources use [`ApiOperationFailure::StoreExternal`].
     pub(crate) fn from_store_classification_source<E>(source: E) -> Self
     where
         E: ErrorClassificationSource + Into<BoxError>,
@@ -166,38 +257,39 @@ impl ApiError {
         let store_classification = source
             .error_classification()
             .filter(|classification| classification.operation == ErrorOperation::Store);
-        if let Some(classification) = store_classification {
+        let failure = if let Some(classification) = store_classification {
             // Snapshot the small classification at this type-erasure boundary so this variant is
             // always classified while `BoxError` retains ordinary Snafu sourcing and downcasting.
-            Self::StoreExternal {
+            ApiOperationFailure::StoreExternal {
                 classification,
                 source: source.into(),
             }
         } else {
-            Self::ApiExternal {
+            ApiOperationFailure::ApiExternal {
                 source: source.into(),
             }
-        }
+        };
+        failure.into()
     }
 }
 
-impl ErrorClassificationSource for ApiError {
+impl ErrorClassificationSource for ApiOperationFailure {
     fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::StoreExternal { classification, .. } => Some(*classification),
-            Self::ApiExternal { .. }
-            | Self::RuntimeUnavailable
-            | Self::RuntimeLifecyclePoisoned { .. }
-            | Self::UnsupportedOperation { .. } => None,
+            Self::ApiExternal { .. } => None,
         }
     }
 }
 
-/// Failure to obtain a group version-vector observation.
+/// Reports a failure of the summary API.
+pub type SummaryError = ApiError<SummaryFailure>;
+
+/// Explains why the runtime could not obtain a group version-vector observation.
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 #[snafu(visibility(pub(crate)), module)]
-pub enum SummaryError {
+pub enum SummaryFailure {
     /// The runtime does not host the requested group. Check the group ID before retrying.
     #[snafu(display("Group {group_id} is not hosted by this runtime."))]
     UnknownGroup { group_id: GroupId },
@@ -219,12 +311,6 @@ pub enum SummaryError {
         /// The store reported this failure during the summary request.
         source: StoreError,
     },
-    /// The runtime handle could not dispatch the request. Restore a usable handle.
-    #[snafu(display("Summary request was not submitted: {source}"))]
-    NotSubmitted { source: ApiError },
-    /// The runtime stopped being able to return a result for the dispatched request.
-    #[snafu(display("The dispatched summary request did not return a runtime reply."))]
-    ReplyLost,
     /// No matching remote reply arrived before the response deadline.
     ///
     /// The query can be retried. Keep any earlier frontier observation at its original freshness.
@@ -235,7 +321,7 @@ pub enum SummaryError {
     },
 }
 
-impl SummaryError {
+impl SummaryFailure {
     /// Return recovery advice for the summary request, including any store prerequisite.
     #[must_use]
     pub const fn classification(&self) -> ErrorClassification {
@@ -258,10 +344,6 @@ impl SummaryError {
             Self::StoreAccess { source } => source
                 .classification()
                 .with_operation(ErrorOperation::RequestSummary),
-            Self::NotSubmitted { .. } | Self::ReplyLost => REQUEST
-                .with_scope(ErrorScope::Runtime)
-                .with_class(ErrorClass::Unavailable)
-                .with_resolution(ErrorResolution::Recreate),
             Self::TimedOut { .. } => REQUEST
                 .with_scope(ErrorScope::Operation)
                 .with_class(ErrorClass::Unavailable)
@@ -270,7 +352,7 @@ impl SummaryError {
     }
 }
 
-impl ErrorClassificationSource for SummaryError {
+impl ErrorClassificationSource for SummaryFailure {
     fn error_classification(&self) -> Option<ErrorClassification> {
         Some(self.classification())
     }
@@ -502,9 +584,12 @@ mod tests {
         assert_eq!(error.error_classification(), Some(test_classification()));
         assert_eq!(error.to_string(), expected_display);
         match error {
-            ApiError::StoreExternal {
-                classification,
-                source,
+            ApiError::OperationFailed {
+                source:
+                    ApiOperationFailure::StoreExternal {
+                        classification,
+                        source,
+                    },
             } => {
                 assert_eq!(classification, test_classification());
                 assert!(source.downcast_ref::<StoreError>().is_some());
@@ -519,7 +604,9 @@ mod tests {
 
         assert_eq!(error.error_classification(), None);
         match error {
-            ApiError::ApiExternal { source } => {
+            ApiError::OperationFailed {
+                source: ApiOperationFailure::ApiExternal { source },
+            } => {
                 assert!(source.downcast_ref::<UnclassifiedError>().is_some());
             }
             other => panic!("unexpected API error: {other:?}"),
