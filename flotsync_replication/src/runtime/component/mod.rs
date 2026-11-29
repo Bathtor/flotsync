@@ -133,7 +133,10 @@ use crate::{
         providers::VecRowProvider,
         security::{
             AssessPublicKeyBundleRequest,
+            KnownMemberKeysError,
             KnownMemberKeysReport,
+            PublicKeyBundleAssessmentError,
+            PublicKeyBundleFeedbackError,
             PublicKeyBundleReport,
             RecordPublicKeyBundleFeedbackRequest,
         },
@@ -283,13 +286,18 @@ pub enum ReplicationRuntimeMessage {
     /// Return the local member's shareable public key bundle through the component interface.
     LocalPublicKeyBundle(Ask<(), Result<PublicKeyBundle, ApiError<Infallible>>>),
     /// Return stored member-key bindings and local trust through the component interface.
-    KnownMemberKeys(Ask<(), Result<KnownMemberKeysReport, ApiError>>),
+    KnownMemberKeys(Ask<(), Result<KnownMemberKeysReport, KnownMemberKeysError>>),
     /// Assess one decoded public key bundle through the component interface.
     AssessPublicKeyBundle(
-        Ask<AssessPublicKeyBundleRequest, Result<PublicKeyBundleReport, ApiError>>,
+        Ask<
+            AssessPublicKeyBundleRequest,
+            Result<PublicKeyBundleReport, PublicKeyBundleAssessmentError>,
+        >,
     ),
     /// Record public key bundle feedback through the component interface.
-    RecordPublicKeyBundleFeedback(Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), ApiError>>),
+    RecordPublicKeyBundleFeedback(
+        Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), PublicKeyBundleFeedbackError>>,
+    ),
     /// Submit one local publish request through the component interface.
     PublishChanges(Ask<PublishChangesRequest, Result<PublishReceipt, PublishError>>),
     /// Ask one group member for its current group version vector.
@@ -3346,7 +3354,10 @@ impl ReplicationRuntimeComponent {
 
     fn handle_assess_public_key_bundle(
         &mut self,
-        ask: Ask<AssessPublicKeyBundleRequest, Result<PublicKeyBundleReport, ApiError>>,
+        ask: Ask<
+            AssessPublicKeyBundleRequest,
+            Result<PublicKeyBundleReport, PublicKeyBundleAssessmentError>,
+        >,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         let security = self.security.clone();
@@ -3354,7 +3365,7 @@ impl ReplicationRuntimeComponent {
             let reply = security
                 .assess_public_key_bundle(request)
                 .await
-                .map_err(ApiError::from_store_classification_source);
+                .map_err(ApiError::from);
             reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
@@ -3363,7 +3374,7 @@ impl ReplicationRuntimeComponent {
 
     fn handle_record_public_key_bundle_feedback(
         &mut self,
-        ask: Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), ApiError>>,
+        ask: Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), PublicKeyBundleFeedbackError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         let security = self.security.clone();
@@ -3371,7 +3382,7 @@ impl ReplicationRuntimeComponent {
             let reply = security
                 .record_public_key_bundle_feedback(request)
                 .await
-                .map_err(ApiError::from_store_classification_source);
+                .map_err(ApiError::from);
             reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
@@ -3390,7 +3401,7 @@ impl ReplicationRuntimeComponent {
 
     fn handle_known_member_keys(
         &mut self,
-        ask: Ask<(), Result<KnownMemberKeysReport, ApiError>>,
+        ask: Ask<(), Result<KnownMemberKeysReport, KnownMemberKeysError>>,
     ) -> HandlerResult {
         let (promise, ()) = ask.take();
         let security = self.security.clone();
@@ -3398,7 +3409,7 @@ impl ReplicationRuntimeComponent {
             let reply = security
                 .known_member_keys_report()
                 .await
-                .map_err(ApiError::from_store_classification_source);
+                .map_err(ApiError::from);
             reply_api(async_self.log(), promise, reply);
             Handled::OK
         });

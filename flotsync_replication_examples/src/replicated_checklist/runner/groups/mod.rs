@@ -405,7 +405,7 @@ impl ChecklistRepl {
             .replication
             .known_member_keys()
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::KnownMemberKeysSnafu)?;
         sort_known_members_for_display(&mut known_members);
         println!("{known_members}");
         println!("creator (position 0): {}", self.local_member);

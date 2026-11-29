@@ -59,8 +59,13 @@ use crate::{
         load_error,
         security::{
             AssessPublicKeyBundleRequest,
+            KnownMemberKeysFailure,
             KnownMemberKeysReport,
+            PublicKeyBundleAssessmentFailure,
+            PublicKeyBundleAssessmentStorage,
+            PublicKeyBundleFeedbackFailure,
             PublicKeyBundleReport,
+            RECONCILE_KEY_REQUEST,
             RecordPublicKeyBundleFeedbackRequest,
         },
     },
@@ -1037,10 +1042,9 @@ async fn load_replication_runtime_typed_with_security(
     };
     let host_result = cfg_select! {
         test => match runtime_host_test_support {
-            Some(test_support) => DeliveryRuntimeHost::prepare_with_test_support(
-                host_args,
-                test_support,
-            ).await,
+            Some(test_support) => {
+                DeliveryRuntimeHost::prepare_with_test_support(host_args, test_support).await
+            }
             None => DeliveryRuntimeHost::prepare(host_args).await,
         },
         _ => DeliveryRuntimeHost::prepare(host_args).await,
@@ -1330,6 +1334,28 @@ fn classify_summary_dispatch_error(error: SummaryError) -> SummaryError {
     classify_dispatch_error(error, restore_runtime, restore_runtime)
 }
 
+/// Classify key-management dispatch outcomes according to whether the request can change state.
+fn classify_key_dispatch_error<E: StdError + 'static>(
+    error: ApiError<E>,
+    mode: KeyRequestMode,
+) -> ApiError<E> {
+    let restore_runtime = RESTORE_RUNTIME.with_operation(ErrorOperation::ManagePublicKeys);
+    let reply_lost = match mode {
+        KeyRequestMode::Read => restore_runtime,
+        KeyRequestMode::Write => RECONCILE_KEY_REQUEST.with_class(ErrorClass::Unavailable),
+    };
+    classify_dispatch_error(error, restore_runtime, reply_lost)
+}
+
+/// Records whether a key request can change persisted key state.
+#[derive(Clone, Copy)]
+enum KeyRequestMode {
+    /// The request only observes key state.
+    Read,
+    /// The request may commit changes to key state.
+    Write,
+}
+
 impl ReplicationApi for ReplicationRuntime {
     fn diagnostics(&self) -> Arc<dyn FlotsyncDiagnostics> {
         self.self_weak
@@ -1355,33 +1381,41 @@ impl ReplicationApi for ReplicationRuntime {
     }
 
     fn local_public_key_bundle(&self) -> FutureApiResult<PublicKeyBundle, Infallible> {
-        self.ask_with_legacy_errors(|promise| {
-            ReplicationRuntimeMessage::LocalPublicKeyBundle(Ask::new(promise, ()))
-        })
+        self.ask(|promise| ReplicationRuntimeMessage::LocalPublicKeyBundle(Ask::new(promise, ())))
+            .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
+            .boxed()
     }
 
     fn assess_public_key_bundle(
         &self,
         request: AssessPublicKeyBundleRequest,
-    ) -> FutureApiResult<PublicKeyBundleReport> {
-        self.ask_with_legacy_errors(move |promise| {
+    ) -> FutureApiResult<PublicKeyBundleReport, PublicKeyBundleAssessmentFailure> {
+        let mode = match request.material_storage {
+            PublicKeyBundleAssessmentStorage::ReadOnly => KeyRequestMode::Read,
+            PublicKeyBundleAssessmentStorage::StoreCandidateBindings => KeyRequestMode::Write,
+        };
+        self.ask(move |promise| {
             ReplicationRuntimeMessage::AssessPublicKeyBundle(Ask::new(promise, request))
         })
+        .map_err(move |error| classify_key_dispatch_error(error, mode))
+        .boxed()
     }
 
     fn record_public_key_bundle_feedback(
         &self,
         request: RecordPublicKeyBundleFeedbackRequest,
-    ) -> FutureApiResult<()> {
-        self.ask_with_legacy_errors(move |promise| {
+    ) -> FutureApiResult<(), PublicKeyBundleFeedbackFailure> {
+        self.ask(move |promise| {
             ReplicationRuntimeMessage::RecordPublicKeyBundleFeedback(Ask::new(promise, request))
         })
+        .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Write))
+        .boxed()
     }
 
-    fn known_member_keys(&self) -> FutureApiResult<KnownMemberKeysReport> {
-        self.ask_with_legacy_errors(|promise| {
-            ReplicationRuntimeMessage::KnownMemberKeys(Ask::new(promise, ()))
-        })
+    fn known_member_keys(&self) -> FutureApiResult<KnownMemberKeysReport, KnownMemberKeysFailure> {
+        self.ask(|promise| ReplicationRuntimeMessage::KnownMemberKeys(Ask::new(promise, ())))
+            .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
+            .boxed()
     }
 
     fn publish_changes(
@@ -1636,6 +1670,36 @@ mod tests {
     use super::*;
     use crate::{api::ErrorClassificationSource, runtime::host::RuntimeControlError};
     use kompact::test_support::captured_kompact_logger;
+
+    #[test]
+    fn key_request_reply_loss_distinguishes_reads_from_writes() {
+        let restore = RESTORE_RUNTIME.with_operation(ErrorOperation::ManagePublicKeys);
+        for (mode, expected_reply) in [
+            (KeyRequestMode::Read, restore),
+            (
+                KeyRequestMode::Write,
+                restore
+                    .with_scope(ErrorScope::Request)
+                    .with_resolution(ErrorResolution::Reconcile),
+            ),
+        ] {
+            let undispatched = classify_key_dispatch_error::<Infallible>(
+                ApiError::RuntimeUnavailable {
+                    classification: None,
+                },
+                mode,
+            );
+            assert_eq!(undispatched.error_classification(), Some(restore));
+            let lost = classify_key_dispatch_error::<Infallible>(
+                ApiError::ReplyLost {
+                    classification: ErrorClassification::UNKNOWN,
+                },
+                mode,
+            );
+            assert!(matches!(lost, ApiError::ReplyLost { .. }));
+            assert_eq!(lost.error_classification(), Some(expected_reply));
+        }
+    }
 
     /// Construct a handle whose lifecycle has already handed off shutdown to a worker.
     fn runtime_with_shutdown_completion(completion: ShutdownCompletion) -> Arc<ReplicationRuntime> {

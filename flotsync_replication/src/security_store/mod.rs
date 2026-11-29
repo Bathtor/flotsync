@@ -2,6 +2,7 @@
 
 use crate::api::{
     AuthorityScope,
+    CommitStatus,
     ErrorClassification,
     ErrorClassificationSource,
     MemberKeyId,
@@ -21,21 +22,29 @@ use crate::api::{
         AssessPublicKeyBundleRequest,
         CandidateMemberKeyReport,
         KnownMemberKeyReport,
+        KnownMemberKeysFailure,
         KnownMemberKeysReport,
         KnownMemberReport,
         MemberKeyAuthorityReport,
         MemberKeyBindingReport,
         MemberKeyTrustReport,
+        PermittedKeySelectionFailure,
+        PublicKeyBundleAssessmentFailure,
         PublicKeyBundleAssessmentStorage,
         PublicKeyBundleFeedback,
+        PublicKeyBundleFeedbackFailure,
         PublicKeyBundleReport,
         PublicKeyBundleSchemeReport,
         RecordPublicKeyBundleFeedbackRequest,
+        known_member_keys_failure,
+        permitted_key_selection_failure,
+        public_key_bundle_assessment_failure,
+        public_key_bundle_feedback_failure,
     },
 };
 use flotsync_core::MemberIdentity;
 use flotsync_security::{KeyFingerprint, PublicKeyBundle, PublicMemberKeys};
-use flotsync_utils::{BoxError, BoxFuture};
+use flotsync_utils::BoxFuture;
 use futures_util::FutureExt as _;
 use snafu::{Location, prelude::*};
 use std::{collections::HashSet, sync::Arc};
@@ -184,7 +193,7 @@ impl SecurityStore {
                     denial_reasons: vec![reason],
                 },
             )?;
-            public_keys_from_record(&record)
+            Ok(public_keys_from_record(&record)?)
         }
         .boxed()
     }
@@ -227,7 +236,7 @@ impl SecurityStore {
                     denial_reasons: vec![PermissionDenialReason::FingerprintBlocked],
                 });
             }
-            public_keys_from_record(&record)
+            Ok(public_keys_from_record(&record)?)
         }
         .boxed()
     }
@@ -268,24 +277,28 @@ impl SecurityStore {
                 if denial_reasons.is_empty() {
                     denial_reasons.push(PermissionDenialReason::MissingKeyMaterial);
                 }
-                return Err(SecurityStoreError::NoPermittedMemberPublicKeys {
+                return Err(PermittedKeySelectionFailure::NoPermittedKey {
                     member_id: member_id.clone(),
                     authority_scope,
                     denial_reasons,
-                });
-            }
-            ensure!(
-                permitted.len() == 1,
-                AmbiguousPermittedMemberPublicKeysSnafu {
-                    member_id: member_id.clone(),
-                    authority_scope,
-                    permitted_count: permitted.len(),
                 }
-            );
+                .into());
+            }
+            if permitted.len() > 1 {
+                return Err(
+                    permitted_key_selection_failure::AmbiguousPermittedKeysSnafu {
+                        member_id: member_id.clone(),
+                        authority_scope,
+                        permitted_count: permitted.len(),
+                    }
+                    .build()
+                    .into(),
+                );
+            }
             let record = permitted
                 .pop()
                 .expect("permitted length is checked to contain exactly one key");
-            public_keys_from_record(&record)
+            Ok(public_keys_from_record(&record)?)
         }
         .boxed()
     }
@@ -294,16 +307,15 @@ impl SecurityStore {
     pub(crate) fn assess_public_key_bundle(
         &self,
         request: AssessPublicKeyBundleRequest,
-    ) -> BoxFuture<'_, Result<PublicKeyBundleReport, SecurityStoreError>> {
+    ) -> BoxFuture<'_, Result<PublicKeyBundleReport, PublicKeyBundleAssessmentFailure>> {
+        use public_key_bundle_assessment_failure::StoreAccessSnafu;
+
         async move {
             let fingerprint = request.bundle.fingerprint();
             match request.material_storage {
                 PublicKeyBundleAssessmentStorage::ReadOnly => {
-                    let mut transaction = self
-                        .store
-                        .begin_read_transaction()
-                        .await
-                        .context(StoreAccessSnafu)?;
+                    let access = self.store.begin_read_transaction().await;
+                    let mut transaction = assessment_store_access(access)?;
                     let report = public_key_bundle_report_from_transaction(
                         transaction.as_mut(),
                         &self.trust_policy,
@@ -311,15 +323,13 @@ impl SecurityStore {
                         request.candidate_member_ids,
                     )
                     .await?;
-                    transaction.release().await.context(StoreAccessSnafu)?;
+                    let release = transaction.release().await;
+                    assessment_store_access(release)?;
                     Ok(report)
                 }
                 PublicKeyBundleAssessmentStorage::StoreCandidateBindings => {
-                    let mut transaction = self
-                        .store
-                        .begin_transaction()
-                        .await
-                        .context(StoreAccessSnafu)?;
+                    let access = self.store.begin_transaction().await;
+                    let mut transaction = assessment_store_access(access)?;
                     ensure_candidate_public_key_bindings(
                         transaction.as_mut(),
                         &request.bundle,
@@ -333,7 +343,10 @@ impl SecurityStore {
                         request.candidate_member_ids,
                     )
                     .await?;
-                    transaction.commit().await.context(StoreAccessSnafu)?;
+                    let commit = transaction.commit().await;
+                    log_store_failure(commit).context(StoreAccessSnafu {
+                        commit_status: CommitStatus::Uncertain,
+                    })?;
                     Ok(report)
                 }
             }
@@ -344,15 +357,17 @@ impl SecurityStore {
     /// Report stored member-key bindings and their local trust evidence.
     pub(crate) fn known_member_keys_report(
         &self,
-    ) -> BoxFuture<'_, Result<KnownMemberKeysReport, SecurityStoreError>> {
+    ) -> BoxFuture<'_, Result<KnownMemberKeysReport, KnownMemberKeysFailure>> {
+        use known_member_keys_failure::StoreReadSnafu;
+
         async move {
-            let mut transaction = self
-                .store
-                .begin_read_transaction()
+            let access = self.store.begin_read_transaction().await;
+            let mut transaction = log_store_failure(access).context(StoreReadSnafu)?;
+            let report = known_member_keys_report_from_transaction(transaction.as_mut())
                 .await
-                .context(StoreAccessSnafu)?;
-            let report = known_member_keys_report_from_transaction(transaction.as_mut()).await?;
-            transaction.release().await.context(StoreAccessSnafu)?;
+                .context(StoreReadSnafu)?;
+            let release = transaction.release().await;
+            log_store_failure(release).context(StoreReadSnafu)?;
             Ok(report)
         }
         .boxed()
@@ -387,14 +402,15 @@ impl SecurityStore {
     pub(crate) fn record_public_key_bundle_feedback(
         &self,
         request: RecordPublicKeyBundleFeedbackRequest,
-    ) -> BoxFuture<'_, Result<(), SecurityStoreError>> {
+    ) -> BoxFuture<'_, Result<(), PublicKeyBundleFeedbackFailure>> {
+        use public_key_bundle_feedback_failure::StoreAccessSnafu;
+
         async move {
             let fingerprint = request.bundle.fingerprint();
-            let mut transaction = self
-                .store
-                .begin_transaction()
-                .await
-                .context(StoreAccessSnafu)?;
+            let access = self.store.begin_transaction().await;
+            let mut transaction = log_store_failure(access).context(StoreAccessSnafu {
+                commit_status: CommitStatus::NotAttempted,
+            })?;
             record_public_key_bundle_feedback_in_transaction(
                 transaction.as_mut(),
                 &request.bundle,
@@ -402,8 +418,10 @@ impl SecurityStore {
                 fingerprint,
             )
             .await?;
-            transaction.commit().await.context(StoreAccessSnafu)?;
-            Ok(())
+            let commit = transaction.commit().await;
+            log_store_failure(commit).context(StoreAccessSnafu {
+                commit_status: CommitStatus::Uncertain,
+            })
         }
         .boxed()
     }
@@ -420,14 +438,10 @@ pub(crate) enum SecurityStoreError {
         #[snafu(implicit)]
         location: Location,
     },
-    /// No observed member key had permission for the requested authority scope.
-    #[snafu(display(
-        "No public keys for member {member_id} have {authority_scope:?} permission: {denial_reasons:?}."
-    ))]
-    NoPermittedMemberPublicKeys {
-        member_id: MemberIdentity,
-        authority_scope: AuthorityScope,
-        denial_reasons: Vec<PermissionDenialReason>,
+    /// The policy could not select exactly one permitted public key.
+    #[snafu(context(false), display("{source}"))]
+    PermittedKeySelection {
+        source: PermittedKeySelectionFailure,
     },
     /// One exact member key cannot be used for the requested authority.
     #[snafu(display(
@@ -444,40 +458,10 @@ pub(crate) enum SecurityStoreError {
         key_id: MemberKeyId,
         denial_reasons: Vec<PermissionDenialReason>,
     },
-    /// More than one observed member key had permission where one key was required.
-    #[snafu(display(
-        "{permitted_count} public keys for member {member_id} have {authority_scope:?} permission."
-    ))]
-    AmbiguousPermittedMemberPublicKeys {
-        member_id: MemberIdentity,
-        authority_scope: AuthorityScope,
-        permitted_count: usize,
-    },
-    /// Stored public key bytes could not be decoded.
-    #[snafu(display(
-        "Stored public keys for member {member_id} fingerprint {fingerprint} were invalid: {source}"
-    ))]
-    InvalidMemberPublicKeys {
-        member_id: MemberIdentity,
-        fingerprint: KeyFingerprint,
-        source: BoxError,
-    },
-    /// Stored public key bytes did not derive their stored fingerprint.
-    #[snafu(display(
-        "Stored public keys for member {member_id} derived fingerprint {actual}, expected {expected}."
-    ))]
-    MemberPublicKeyFingerprintMismatch {
-        member_id: MemberIdentity,
-        expected: KeyFingerprint,
-        actual: KeyFingerprint,
-    },
-    /// A globally blocked key fingerprint cannot be trusted again.
-    #[snafu(display(
-        "Public key bundle fingerprint {fingerprint} is globally blocked and cannot be trusted for member {member_id}."
-    ))]
-    BlockedKeyTrust {
-        member_id: MemberIdentity,
-        fingerprint: KeyFingerprint,
+    /// Stored public key material could not be decoded or verified.
+    #[snafu(context(false), display("{source}"))]
+    InvalidKeyMaterial {
+        source: PublicKeyBundleAssessmentFailure,
     },
 }
 
@@ -485,40 +469,55 @@ impl ErrorClassificationSource for SecurityStoreError {
     fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::StoreAccess { source, .. } => source.error_classification(),
-            Self::NoPermittedMemberPublicKeys { .. }
+            Self::PermittedKeySelection { .. }
             | Self::MemberKeyPublicKeysUnavailable { .. }
             | Self::ExactMemberKeyPublicKeysUnavailable { .. }
-            | Self::AmbiguousPermittedMemberPublicKeys { .. }
-            | Self::InvalidMemberPublicKeys { .. }
-            | Self::MemberPublicKeyFingerprintMismatch { .. }
-            | Self::BlockedKeyTrust { .. } => None,
+            | Self::InvalidKeyMaterial { .. } => None,
         }
     }
 }
 
 /// Decode one borrowed opaque public-key store record into typed security keys.
-pub(crate) fn public_keys_from_record(
+fn public_keys_from_record(
     record: &MemberPublicKeysRecord,
-) -> Result<PublicMemberKeys, SecurityStoreError> {
+) -> Result<PublicMemberKeys, PublicKeyBundleAssessmentFailure> {
+    use public_key_bundle_assessment_failure::{FingerprintMismatchSnafu, InvalidKeyEncodingSnafu};
+
     let public_keys = PublicMemberKeys::from_key_bytes(
         record.key_id.member_id.clone(),
         record.signing_public_key.as_ref(),
         record.encryption_public_key.as_ref(),
     )
-    .boxed()
-    .context(InvalidMemberPublicKeysSnafu {
-        member_id: record.key_id.member_id.clone(),
-        fingerprint: record.key_id.fingerprint,
+    .with_context(|_| InvalidKeyEncodingSnafu {
+        key_id: record.key_id.clone(),
     })?;
     ensure!(
         public_keys.fingerprint() == record.key_id.fingerprint,
-        MemberPublicKeyFingerprintMismatchSnafu {
-            member_id: record.key_id.member_id.clone(),
-            expected: record.key_id.fingerprint,
+        FingerprintMismatchSnafu {
+            key_id: record.key_id.clone(),
             actual: public_keys.fingerprint(),
         }
     );
     Ok(public_keys)
+}
+
+/// Log a key-management store failure at its call site before exposing its source.
+#[track_caller]
+fn log_store_failure<T>(result: Result<T, StoreError>) -> Result<T, StoreError> {
+    let location = snafu::location!();
+    result.inspect_err(|source| log::warn!("Key store access failed at {location}: {source}"))
+}
+
+/// Convert a store failure in either assessment mode before any commit attempt.
+#[track_caller]
+fn assessment_store_access<T>(
+    result: Result<T, StoreError>,
+) -> Result<T, PublicKeyBundleAssessmentFailure> {
+    use public_key_bundle_assessment_failure::StoreAccessSnafu;
+
+    log_store_failure(result).context(StoreAccessSnafu {
+        commit_status: CommitStatus::NotAttempted,
+    })
 }
 
 #[cfg(test)]

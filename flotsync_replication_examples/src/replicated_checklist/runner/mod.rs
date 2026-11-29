@@ -65,9 +65,12 @@ use flotsync_replication::{
     provision_local_identity,
     security::{
         AssessPublicKeyBundleRequest,
+        KnownMemberKeysError,
         KnownMemberKeysReport,
+        PublicKeyBundleAssessmentError,
         PublicKeyBundleAssessmentStorage,
         PublicKeyBundleFeedback,
+        PublicKeyBundleFeedbackError,
         PublicKeyBundleReport,
         RecordPublicKeyBundleFeedbackRequest,
     },
@@ -188,6 +191,19 @@ pub enum ReplicatedChecklistError {
     Replication { source: ApiError },
     #[snafu(display("Replication API call failed: {source}"))]
     ReplicationAccess { source: ApiError<Infallible> },
+    /// The runtime could not read known member keys.
+    #[snafu(display("Could not read known member keys: {source}"))]
+    KnownMemberKeys { source: KnownMemberKeysError },
+    /// The runtime could not assess the requested bundle.
+    #[snafu(display("Public key assessment failed: {source}"))]
+    KeyAssessment {
+        source: PublicKeyBundleAssessmentError,
+    },
+    /// The runtime did not confirm the requested key feedback.
+    #[snafu(display("Could not confirm key feedback: {source}"))]
+    KeyFeedback {
+        source: PublicKeyBundleFeedbackError,
+    },
     /// Publication left the checklist session unable to continue safely.
     #[snafu(display(
         "Publication for checklist group {group_id} requires recovery. Restart the checklist to reload the application view: {source}"

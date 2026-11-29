@@ -389,7 +389,7 @@ enum ExactUpdateLoadFault {
 #[derive(Clone, Copy)]
 enum CommitReplyFault {
     /// Fail immediately after the next successful commit.
-    NextCommit,
+    NextCommit(ErrorClassification),
     /// Fail after a successful commit that writes pending group work.
     PendingGroupCommit,
 }
@@ -403,6 +403,8 @@ struct FailingStoreControlState {
     fail_next_activate_replication_group: bool,
     /// A one-shot error to report after a matching underlying commit succeeds.
     commit_reply_fault: Option<CommitReplyFault>,
+    /// A one-shot failure after staging a binding for the selected fingerprint.
+    key_write_failure: Option<(KeyFingerprint, ErrorClassification)>,
     read_transaction_failure: ReadTransactionFailure,
     fail_next_read_release: Option<ErrorClassification>,
     read_release_count: usize,
@@ -477,7 +479,22 @@ impl<S> FailingStore<S> {
 
     /// Report a commit error even though the underlying write completed.
     fn fail_after_next_commit(&self) {
-        Self::lock_control(&self.control).commit_reply_fault = Some(CommitReplyFault::NextCommit);
+        self.fail_after_next_commit_with(STORE_UNKNOWN);
+    }
+
+    /// Report a classified store error after the next commit succeeds.
+    fn fail_after_next_commit_with(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).commit_reply_fault =
+            Some(CommitReplyFault::NextCommit(classification));
+    }
+
+    /// Fail the report or trust write after the selected candidate binding was staged.
+    fn fail_key_write_after_binding(
+        &self,
+        fingerprint: KeyFingerprint,
+        classification: ErrorClassification,
+    ) {
+        Self::lock_control(&self.control).key_write_failure = Some((fingerprint, classification));
     }
 
     fn fail_next_activate_replication_group(&self) {
@@ -723,6 +740,23 @@ struct FailingStoreTransaction {
 }
 
 impl FailingStoreTransaction {
+    /// Consume the configured failure when a write reaches the selected fingerprint.
+    fn take_key_write_failure(&self, fingerprint: KeyFingerprint) -> Option<StoreError> {
+        let mut control = Self::lock_control(&self.control);
+        if let Some((target, classification)) = control.key_write_failure
+            && target == fingerprint
+            && matches!(self.inner, Some(FailingStoreTransactionInner::Write(_)))
+        {
+            control.key_write_failure = None;
+            Some(StoreError::new(
+                classification,
+                std::io::Error::other("injected key write failure"),
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Acquire shared failure-injection state with the transaction's poison invariant.
     fn lock_control(
         control: &Mutex<FailingStoreControlState>,
@@ -921,6 +955,9 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         fingerprint: &'a KeyFingerprint,
     ) -> BoxFuture<'a, Result<Vec<MemberPublicKeysRecord>, StoreError>> {
+        if let Some(error) = self.take_key_write_failure(*fingerprint) {
+            return futures_util::future::ready(Err(error)).boxed();
+        }
         self.inner
             .as_mut()
             .expect("failing store transaction must remain open during delegated reads")
@@ -1297,6 +1334,9 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         record: MemberKeyTrustEvidenceRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
+        if let Some(error) = self.take_key_write_failure(record.key_id.fingerprint) {
+            return futures_util::future::ready(Err(error)).boxed();
+        }
         self.write_transaction()
             .ensure_member_key_trust_evidence(record)
     }
@@ -1437,7 +1477,7 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
                 .into_write()
                 .commit()
                 .await?;
-            let should_fail = {
+            let failure = {
                 let mut control = Self::lock_control(&control);
                 if removed_pending_group_activation
                     && control.read_transaction_failure
@@ -1445,23 +1485,23 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
                 {
                     control.read_transaction_failure = ReadTransactionFailure::NextReadTransaction;
                 }
-                let should_fail = match control.commit_reply_fault {
-                    Some(CommitReplyFault::NextCommit) => true,
-                    Some(CommitReplyFault::PendingGroupCommit) => wrote_pending_group_work,
-                    None => false,
+                let failure = match control.commit_reply_fault {
+                    Some(CommitReplyFault::NextCommit(classification)) => Some(classification),
+                    Some(CommitReplyFault::PendingGroupCommit) if wrote_pending_group_work => {
+                        Some(STORE_UNKNOWN)
+                    }
+                    _ => None,
                 };
-                if should_fail {
+                if failure.is_some() {
                     control.commit_reply_fault = None;
                 }
-                should_fail
+                failure
             };
-            if should_fail {
+            if let Some(classification) = failure {
                 let source = std::io::Error::other(
                     "failing store intentionally reported an error after committing",
                 );
-                return Err::<(), _>(source)
-                    .boxed()
-                    .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU);
+                return Err(StoreError::new(classification, source));
             }
             Ok(())
         }

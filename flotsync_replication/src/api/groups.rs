@@ -1003,13 +1003,24 @@ pub trait ReplicationApi: Send + Sync {
     /// Applications can encode this bundle for transfer to another user or
     /// device. The returned key material is public; it does not include member
     /// identity, local trust evidence, private keys, or policy state.
+    ///
+    /// # Errors
+    ///
+    /// Restore access to the runtime if dispatch fails or the reply is lost.
     fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError<Infallible>>;
 
     /// Return stored member-key identities together with local trust summaries.
     ///
     /// This report does not evaluate authority permissions, blocked-key policy,
     /// or whether a later group-creation request will be accepted.
-    fn known_member_keys(&self) -> FutureResult<security::KnownMemberKeysReport, ApiError>;
+    ///
+    /// # Errors
+    ///
+    /// Returns a store read failure if the report cannot be obtained. Restore access to the
+    /// runtime if dispatch fails or the reply is lost.
+    fn known_member_keys(
+        &self,
+    ) -> FutureResult<security::KnownMemberKeysReport, security::KnownMemberKeysError>;
 
     /// Assess one decoded public key bundle against the running system's local security state.
     ///
@@ -1019,20 +1030,39 @@ pub trait ReplicationApi: Send + Sync {
     /// without adding trust evidence. Applications use the returned report to
     /// present fingerprint, known identity bindings, local trust, blocked status,
     /// and authority decisions before recording user feedback.
+    ///
+    /// Read-only assessment can successfully report a blocked fingerprint or denied authority.
+    /// Successful candidate assessment confirms that the requested bindings were committed.
+    ///
+    /// # Errors
+    ///
+    /// A store access error carries its [commit status](super::CommitStatus). If a candidate
+    /// write's commit returns an error, consult the nested
+    /// [store classification](super::StoreError::classification) for any recovery needed before
+    /// reading. After a commit error or a lost reply, assess the same bundle and candidates in
+    /// read-only mode. Check which bindings are present before deciding whether to repeat the write.
     fn assess_public_key_bundle(
         &self,
         request: security::AssessPublicKeyBundleRequest,
-    ) -> FutureResult<security::PublicKeyBundleReport, ApiError>;
+    ) -> FutureResult<security::PublicKeyBundleReport, security::PublicKeyBundleAssessmentError>;
 
     /// Record user/application feedback for one decoded public key bundle.
     ///
     /// Trust feedback records local trust for an explicit member identity plus
     /// the bundle fingerprint. Block feedback records the fingerprint as
-    /// globally blocked.
+    /// globally blocked. Success confirms the requested feedback was committed.
+    ///
+    /// # Errors
+    ///
+    /// Trust of a globally blocked fingerprint is refused before commit. If commit returns an
+    /// error, consult the nested [store classification](super::StoreError::classification)
+    /// for any recovery needed before reading. After a commit error or a lost reply, assess the
+    /// same bundle in read-only mode before repeating the write. Check explicit local trust for the
+    /// exact member and fingerprint, or check the global block flag for block feedback.
     fn record_public_key_bundle_feedback(
         &self,
         request: security::RecordPublicKeyBundleFeedbackRequest,
-    ) -> FutureResult<(), ApiError>;
+    ) -> FutureResult<(), security::PublicKeyBundleFeedbackError>;
 
     /// Publish one local set of row mutations from a known group read token.
     ///

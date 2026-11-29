@@ -1,6 +1,18 @@
 //! Shared runtime-test fixtures and assertions.
 
 use super::*;
+use crate::api::{
+    CommitStatus,
+    ErrorClassificationSource,
+    ErrorOperation,
+    PermissionDecision,
+    security::{
+        KnownMemberKeysFailure,
+        MemberKeyAuthorityReport,
+        PublicKeyBundleAssessmentFailure,
+        PublicKeyBundleFeedbackFailure,
+    },
+};
 use itertools::Itertools;
 
 pub(super) type TestSqliteStore = SqliteStoreTestOwner<Arc<SqliteReplicationStore>>;
@@ -471,7 +483,9 @@ pub(super) fn load_failing_runtime_fixture(
 
 #[test]
 pub(super) fn runtime_api_returns_local_public_key_bundle() {
-    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    fixture.store.fail_next_read_transaction();
 
     let bundle = wait_for_test_reply(fixture.runtime.local_public_key_bundle())
         .expect("local public key bundle should load");
@@ -480,6 +494,32 @@ pub(super) fn runtime_api_returns_local_public_key_bundle() {
         bundle,
         test_public_keys(&alice_member()).public_key_bundle()
     );
+    let error = wait_for_test_reply(fixture.runtime.known_member_keys())
+        .expect_err("only the report should open a store transaction");
+    assert!(matches!(
+        error,
+        ApiError::OperationFailed {
+            source: KnownMemberKeysFailure::StoreRead { .. },
+        }
+    ));
+}
+
+#[test]
+fn known_member_keys_classifies_read_release_failure() {
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let classification = retryable_key_store_failure();
+    fixture.store.fail_next_read_release(classification);
+    let error = wait_for_test_reply(fixture.runtime.known_member_keys())
+        .expect_err("the read release should fail");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: KnownMemberKeysFailure::StoreRead { source },
+    } if source.classification() == classification));
+    assert_eq!(
+        error.error_classification(),
+        Some(classification.with_operation(ErrorOperation::ManagePublicKeys))
+    );
+    wait_for_test_reply(fixture.runtime.known_member_keys()).expect("a fresh read should work");
 }
 
 #[test]
@@ -581,6 +621,303 @@ pub(super) fn runtime_api_assesses_and_records_public_key_bundle_feedback() {
         .find(|binding| binding.key_id == key_id)
         .expect("trusted binding should be reported");
     assert!(updated_binding.trust.has_local_explicit_trust);
+}
+
+#[test]
+fn blocked_fingerprint_is_reported_and_refuses_trust_without_creating_a_binding() {
+    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let member_id = bob_member();
+    let bundle = test_public_keys(&member_id).public_key_bundle();
+    let fingerprint = bundle.fingerprint();
+    let assess = |material_storage| {
+        wait_for_test_reply(fixture.runtime.assess_public_key_bundle(
+            AssessPublicKeyBundleRequest {
+                bundle: bundle.clone(),
+                candidate_member_ids: HashSet::from([member_id.clone()]),
+                material_storage,
+            },
+        ))
+        .expect("a blocked fingerprint should be reported successfully")
+    };
+    wait_for_test_reply(fixture.runtime.record_public_key_bundle_feedback(
+        RecordPublicKeyBundleFeedbackRequest {
+            bundle: bundle.clone(),
+            feedback: PublicKeyBundleFeedback::BlockFingerprint,
+        },
+    ))
+    .expect("blocking should commit even without known bindings");
+
+    let error = wait_for_test_reply(fixture.runtime.record_public_key_bundle_feedback(
+        RecordPublicKeyBundleFeedbackRequest {
+            bundle: bundle.clone(),
+            feedback: PublicKeyBundleFeedback::TrustMember {
+                member_id: member_id.clone(),
+            },
+        },
+    ))
+    .expect_err("trust should be refused");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: PublicKeyBundleFeedbackFailure::BlockedTrust { key_id },
+    } if key_id.member_id == member_id && key_id.fingerprint == fingerprint));
+    let classification = error
+        .error_classification()
+        .expect("trust refusal should be classified");
+    assert_eq!(classification.scope, ErrorScope::Record);
+    assert_eq!(classification.class, ErrorClass::ConflictingState);
+    assert_eq!(classification.resolution, ErrorResolution::Reconcile);
+
+    let report = assess(PublicKeyBundleAssessmentStorage::ReadOnly);
+    assert!(report.globally_blocked);
+    assert_eq!(report.known_bindings, []);
+
+    assess(PublicKeyBundleAssessmentStorage::StoreCandidateBindings);
+    let report = assess(PublicKeyBundleAssessmentStorage::ReadOnly);
+    let [binding] = report.known_bindings.as_slice() else {
+        panic!("expected one binding, got {:?}", report.known_bindings);
+    };
+    assert_eq!(
+        binding.key_id,
+        MemberKeyId {
+            member_id,
+            fingerprint
+        }
+    );
+    assert!(!binding.trust.has_local_explicit_trust);
+    assert_eq!(binding.authority.len(), AuthorityScope::VALUES.len());
+    for scope in AuthorityScope::VALUES {
+        let expected = MemberKeyAuthorityReport {
+            scope,
+            decision: PermissionDecision::Deny(PermissionDenialReason::FingerprintBlocked),
+        };
+        assert!(
+            binding.authority.contains(&expected),
+            "missing blocked decision for {scope:?}: {:?}",
+            binding.authority
+        );
+    }
+}
+
+#[test]
+fn key_assessment_classifies_corrupt_exact_bindings_in_both_modes() {
+    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let corrupt_member = bob_member();
+    let other_candidate = carol_member();
+    let bundle = test_public_keys(&corrupt_member).public_key_bundle();
+    let mut mismatched =
+        MemberPublicKeysRecord::from_public_keys(&test_public_keys(&alice_member()));
+    let actual = mismatched.key_id.fingerprint;
+    mismatched.key_id = MemberKeyId {
+        member_id: corrupt_member.clone(),
+        fingerprint: bundle.fingerprint(),
+    };
+    let key_id = mismatched.key_id.clone();
+    let mut malformed = mismatched.clone();
+    malformed.signing_public_key = Box::default();
+
+    let assess = |material_storage| {
+        wait_for_test_reply(fixture.runtime.assess_public_key_bundle(
+            AssessPublicKeyBundleRequest {
+                bundle: bundle.clone(),
+                candidate_member_ids: HashSet::from([
+                    corrupt_member.clone(),
+                    other_candidate.clone(),
+                ]),
+                material_storage,
+            },
+        ))
+        .expect_err("assessment should report corrupt stored key material")
+    };
+
+    for (record, invalid_encoding) in [(malformed, true), (mismatched, false)] {
+        wait_for_test_future(fixture.store.write_raw_member_public_keys_for_test(&record))
+            .expect("corrupt fixture bytes should be written directly");
+
+        for mode in [
+            PublicKeyBundleAssessmentStorage::ReadOnly,
+            PublicKeyBundleAssessmentStorage::StoreCandidateBindings,
+        ] {
+            let error = assess(mode);
+            let classification = error
+                .error_classification()
+                .expect("invalid data should be classified");
+            assert_eq!(classification.scope, ErrorScope::Record);
+            assert_eq!(classification.class, ErrorClass::InvalidData);
+            assert_eq!(classification.resolution, ErrorResolution::Repair);
+            assert_eq!(classification.operation, ErrorOperation::ManagePublicKeys);
+            let ApiError::OperationFailed { source } = error else {
+                panic!("unexpected assessment error for {mode:?}: {error:?}");
+            };
+            match source {
+                PublicKeyBundleAssessmentFailure::InvalidKeyEncoding {
+                    key_id: reported,
+                    source: flotsync_security::SecurityError::InvalidKeyLength { .. },
+                } if invalid_encoding => assert_eq!(reported, key_id),
+                PublicKeyBundleAssessmentFailure::FingerprintMismatch {
+                    key_id: reported,
+                    actual: reported_actual,
+                } if !invalid_encoding => {
+                    assert_eq!(reported, key_id);
+                    assert_eq!(reported_actual, actual);
+                }
+                other => panic!("unexpected key assessment cause: {other:?}"),
+            }
+        }
+        let mut read = wait_for_test_reply(fixture.store.begin_read_transaction())
+            .expect("verification read should begin");
+        let records =
+            wait_for_test_reply(read.load_member_public_keys_for_fingerprint(&key_id.fingerprint))
+                .expect("verification read should load records");
+        assert_eq!(
+            records,
+            [record],
+            "failed assessment must leave only the original binding"
+        );
+        wait_for_test_reply(read.release()).expect("verification read should release");
+    }
+}
+
+#[test]
+fn key_assessment_reports_commit_status_for_store_failures() {
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let bundle = test_public_keys(&bob_member()).public_key_bundle();
+    let assess = |material_storage| {
+        wait_for_test_reply(fixture.runtime.assess_public_key_bundle(
+            AssessPublicKeyBundleRequest {
+                bundle: bundle.clone(),
+                candidate_member_ids: HashSet::from([bob_member()]),
+                material_storage,
+            },
+        ))
+    };
+    let classification = retryable_key_store_failure();
+    fixture.store.fail_next_read_release(classification);
+    let error = assess(PublicKeyBundleAssessmentStorage::ReadOnly)
+        .expect_err("releasing the read-only assessment should fail");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: PublicKeyBundleAssessmentFailure::StoreAccess {
+            commit_status: CommitStatus::NotAttempted,
+            source,
+        },
+    } if source.classification() == classification));
+    assert_eq!(
+        error.error_classification(),
+        Some(classification.with_operation(ErrorOperation::ManagePublicKeys))
+    );
+
+    fixture
+        .store
+        .fail_key_write_after_binding(bundle.fingerprint(), classification);
+    let error = assess(PublicKeyBundleAssessmentStorage::StoreCandidateBindings)
+        .expect_err("report failure should abort the candidate write");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: PublicKeyBundleAssessmentFailure::StoreAccess {
+            commit_status: CommitStatus::NotAttempted,
+            source,
+        },
+    } if source.classification() == classification));
+    assert_eq!(
+        error.error_classification(),
+        Some(classification.with_operation(ErrorOperation::ManagePublicKeys))
+    );
+    assert_eq!(
+        assess(PublicKeyBundleAssessmentStorage::ReadOnly)
+            .expect("the read-only assessment should succeed")
+            .known_bindings,
+        []
+    );
+
+    fixture.store.fail_after_next_commit_with(classification);
+    let error = assess(PublicKeyBundleAssessmentStorage::StoreCandidateBindings)
+        .expect_err("candidate commit should report an error");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: PublicKeyBundleAssessmentFailure::StoreAccess {
+            commit_status: CommitStatus::Uncertain,
+            source,
+        },
+    } if source.classification() == classification));
+    assert_uncertain_key_commit(&error, classification);
+    let report = assess(PublicKeyBundleAssessmentStorage::ReadOnly).unwrap();
+    assert_eq!(report.known_bindings.len(), 1);
+    assert!(!report.known_bindings[0].trust.has_local_explicit_trust);
+}
+
+#[test]
+fn key_feedback_distinguishes_pre_commit_failure_from_commit_uncertainty() {
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let bundle = test_public_keys(&bob_member()).public_key_bundle();
+    let trust = || {
+        wait_for_test_reply(fixture.runtime.record_public_key_bundle_feedback(
+            RecordPublicKeyBundleFeedbackRequest {
+                bundle: bundle.clone(),
+                feedback: PublicKeyBundleFeedback::TrustMember {
+                    member_id: bob_member(),
+                },
+            },
+        ))
+    };
+    let assess = || {
+        wait_for_test_reply(fixture.runtime.assess_public_key_bundle(
+            AssessPublicKeyBundleRequest {
+                bundle: bundle.clone(),
+                candidate_member_ids: HashSet::from([bob_member()]),
+                material_storage: PublicKeyBundleAssessmentStorage::ReadOnly,
+            },
+        ))
+        .expect("the read-only assessment should succeed")
+    };
+
+    let classification = retryable_key_store_failure();
+    fixture
+        .store
+        .fail_key_write_after_binding(bundle.fingerprint(), classification);
+    let error = trust().expect_err("trust failure should also roll back the binding");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: PublicKeyBundleFeedbackFailure::StoreAccess {
+            commit_status: CommitStatus::NotAttempted,
+            source,
+        },
+    } if source.classification() == classification));
+    assert_eq!(
+        error.error_classification(),
+        Some(classification.with_operation(ErrorOperation::ManagePublicKeys))
+    );
+    assert_eq!(assess().known_bindings, []);
+
+    fixture.store.fail_after_next_commit_with(classification);
+    let error = trust().expect_err("feedback commit should report an error");
+    assert!(matches!(&error, ApiError::OperationFailed {
+        source: PublicKeyBundleFeedbackFailure::StoreAccess {
+            commit_status: CommitStatus::Uncertain,
+            source,
+        },
+    } if source.classification() == classification));
+    assert_uncertain_key_commit(&error, classification);
+    let report = assess();
+    assert_eq!(report.known_bindings.len(), 1);
+    assert!(report.known_bindings[0].trust.has_local_explicit_trust);
+}
+
+/// Returns a store failure that is safe to retry before an operation attempts commit.
+fn retryable_key_store_failure() -> ErrorClassification {
+    STORE_UNKNOWN
+        .with_scope(ErrorScope::Transaction)
+        .with_class(ErrorClass::ConcurrentAccess)
+        .with_resolution(ErrorResolution::Retry)
+}
+
+/// Checks that commit uncertainty overrides the backend's retry advice.
+fn assert_uncertain_key_commit(error: &impl ErrorClassificationSource, store: ErrorClassification) {
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            store
+                .with_operation(ErrorOperation::ManagePublicKeys)
+                .with_scope(ErrorScope::Request)
+                .with_resolution(ErrorResolution::Reconcile)
+        ),
+    );
 }
 
 pub(super) fn load_title_runtime_pair_with_trust() -> (

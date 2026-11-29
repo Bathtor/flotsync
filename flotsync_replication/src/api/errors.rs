@@ -12,7 +12,7 @@ use flotsync_core::{ApplicationId, GroupId, MemberIdentity, membership::GroupMem
 use flotsync_security::LocalStoreSecretError;
 pub use flotsync_utils::BoxError;
 use snafu::prelude::*;
-use std::{convert::Infallible, error::Error as StdError};
+use std::{convert::Infallible, error::Error as StdError, fmt};
 
 /// Returns a runtime API result with the operation's failure type.
 pub type ApiResult<T, E = ApiOperationFailure> = Result<T, ApiError<E>>;
@@ -125,6 +125,26 @@ pub enum ListenerError {
 impl From<BoxError> for ListenerError {
     fn from(source: BoxError) -> Self {
         Self::ListenerExternal { source }
+    }
+}
+
+/// Records what is known about commit when an API operation fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommitStatus {
+    /// The operation never attempted commit, including when it was read-only.
+    NotAttempted,
+    /// The commit call returned an error and the changes may have been committed.
+    Uncertain,
+}
+
+impl fmt::Display for CommitStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let description = match self {
+            Self::NotAttempted => "commit was not attempted",
+            Self::Uncertain => "commit outcome is uncertain",
+        };
+        formatter.write_str(description)
     }
 }
 

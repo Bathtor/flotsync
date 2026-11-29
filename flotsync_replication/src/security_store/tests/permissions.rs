@@ -143,9 +143,8 @@ fn security_store_denies_local_explicit_trust_when_policy_denies_all() {
 
     assert!(matches!(
         error,
-        SecurityStoreError::NoPermittedMemberPublicKeys {
-            denial_reasons,
-            ..
+        SecurityStoreError::PermittedKeySelection {
+            source: PermittedKeySelectionFailure::NoPermittedKey { denial_reasons, .. }
         } if denial_reasons.contains(&PermissionDenialReason::PolicyDenied)
     ));
 }
@@ -172,9 +171,8 @@ fn security_store_denies_bootstrap_activation_when_policy_denies_all() {
 
     assert!(matches!(
         error,
-        SecurityStoreError::NoPermittedMemberPublicKeys {
-            denial_reasons,
-            ..
+        SecurityStoreError::PermittedKeySelection {
+            source: PermittedKeySelectionFailure::NoPermittedKey { denial_reasons, .. }
         } if denial_reasons.contains(&PermissionDenialReason::PolicyDenied)
     ));
 }

@@ -1842,8 +1842,12 @@ fn runtime_shutdown_is_graceful_idempotent_and_marks_runtime_unavailable() {
     assert!(matches!(
         error,
         ApiError::RuntimeUnavailable {
-            classification: None
+            classification: Some(classification)
         }
+        if classification.operation == ErrorOperation::ManagePublicKeys
+            && classification.scope == ErrorScope::Runtime
+            && classification.class == ErrorClass::Unavailable
+            && classification.resolution == ErrorResolution::Recreate
     ));
 
     drop(shutdown);

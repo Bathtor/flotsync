@@ -316,6 +316,29 @@ impl SqliteReplicationStore {
     pub async fn close(&self) -> Result<(), StoreError> {
         self.pool.close().await
     }
+
+    /// Write a test fixture's public key bytes directly so readers can encounter malformed records.
+    #[cfg(test)]
+    pub(crate) async fn write_raw_member_public_keys_for_test(
+        &self,
+        record: &MemberPublicKeysRecord,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO member_public_keys
+                (member_identity, key_fingerprint, signing_public_key, encryption_public_key)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (member_identity, key_fingerprint) DO UPDATE SET
+                signing_public_key = excluded.signing_public_key,
+                encryption_public_key = excluded.encryption_public_key",
+        )
+        .bind(record.key_id.member_id.to_string())
+        .bind(record.key_id.fingerprint.as_ref())
+        .bind(record.signing_public_key.as_ref())
+        .bind(record.encryption_public_key.as_ref())
+        .execute(self.pool.connections.as_ref())
+        .await?;
+        Ok(())
+    }
 }
 
 impl ReplicationStore for SqliteReplicationStore {

@@ -1,6 +1,7 @@
 //! Group setup and security-bootstrap scenarios.
 
 use super::*;
+use crate::api::security::PermittedKeySelectionFailure;
 
 #[test]
 fn create_group_rejects_missing_permitted_keys_without_storing_group() {
@@ -31,12 +32,16 @@ fn create_group_rejects_missing_permitted_keys_without_storing_group() {
                     matches!(
                         source.as_ref(),
                         DeliverySecurityError::SecurityStore {
-                            source: SecurityStoreError::NoPermittedMemberPublicKeys {
-                                member_id,
-                                ..
+                            source: SecurityStoreError::PermittedKeySelection {
+                                source: PermittedKeySelectionFailure::NoPermittedKey {
+                                    member_id,
+                                    authority_scope: AuthorityScope::ReplicationRuntime,
+                                    denial_reasons,
+                                },
                             },
                         }
                             if member_id == &bob_member
+                                && denial_reasons == &[PermissionDenialReason::MissingKeyMaterial]
                     ),
                     "unexpected security source: {source:?}"
                 );

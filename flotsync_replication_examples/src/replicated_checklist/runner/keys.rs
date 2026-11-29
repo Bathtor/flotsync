@@ -86,7 +86,7 @@ async fn trust_public_bundle(
             },
         })
         .await
-        .context(repl_error::ReplicationSnafu)?;
+        .context(repl_error::KeyFeedbackSnafu)?;
     println!("trusted member: {member_id}");
     print_fingerprint("trusted fingerprint", fingerprint);
     Ok(())
@@ -112,7 +112,7 @@ async fn block_public_bundle(
             feedback: PublicKeyBundleFeedback::BlockFingerprint,
         })
         .await
-        .context(repl_error::ReplicationSnafu)?;
+        .context(repl_error::KeyFeedbackSnafu)?;
     println!("blocked fingerprint recorded");
     print_fingerprint("blocked fingerprint", fingerprint);
     Ok(())
@@ -131,7 +131,7 @@ async fn assess_public_bundle(
             material_storage: PublicKeyBundleAssessmentStorage::ReadOnly,
         })
         .await
-        .context(repl_error::ReplicationSnafu)
+        .context(repl_error::KeyAssessmentSnafu)
 }
 
 /// Decode pasteable public bundle text for runtime command handlers.
@@ -168,7 +168,7 @@ mod tests {
         Summary,
         SummaryError,
         deps::flotsync_utils::FutureResult,
-        security::{KnownMemberKeysReport, PublicKeyBundleSchemeReport},
+        security::{KnownMemberKeysError, KnownMemberKeysReport, PublicKeyBundleSchemeReport},
         test_support::test_public_member_keys,
     };
     use std::{convert::Infallible, io::Cursor, sync::Mutex};
@@ -209,14 +209,14 @@ mod tests {
             FutureResult::ready_ok(self.local_bundle.clone())
         }
 
-        fn known_member_keys(&self) -> FutureResult<KnownMemberKeysReport, ApiError> {
+        fn known_member_keys(&self) -> FutureResult<KnownMemberKeysReport, KnownMemberKeysError> {
             panic!("checklist key tests must not enumerate known members")
         }
 
         fn assess_public_key_bundle(
             &self,
             request: AssessPublicKeyBundleRequest,
-        ) -> FutureResult<PublicKeyBundleReport, ApiError> {
+        ) -> FutureResult<PublicKeyBundleReport, PublicKeyBundleAssessmentError> {
             let report = PublicKeyBundleReport {
                 fingerprint: request.bundle.fingerprint(),
                 schemes: PublicKeyBundleSchemeReport::SUPPORTED,
@@ -234,7 +234,7 @@ mod tests {
         fn record_public_key_bundle_feedback(
             &self,
             request: RecordPublicKeyBundleFeedbackRequest,
-        ) -> FutureResult<(), ApiError> {
+        ) -> FutureResult<(), PublicKeyBundleFeedbackError> {
             self.feedback
                 .lock()
                 .expect("feedback lock should be available")
