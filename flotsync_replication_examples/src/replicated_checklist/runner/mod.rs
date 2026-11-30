@@ -32,6 +32,7 @@ use flotsync_replication::{
     CreateGroupRequest,
     DataChangeLineage,
     DataChangeReadPosition,
+    GroupDecisionError,
     GroupInvitation,
     GroupInvitationResponder,
     GroupSchema,
@@ -189,6 +190,9 @@ pub enum ReplicatedChecklistError {
     UnsupportedRuntimeLoadState,
     #[snafu(display("Replication API call failed: {source}"))]
     Replication { source: ApiError },
+    /// The response to a pending group invitation failed.
+    #[snafu(display("Group invitation response failed: {source}"))]
+    GroupDecision { source: GroupDecisionError },
     #[snafu(display("Replication API call failed: {source}"))]
     ReplicationAccess { source: ApiError<Infallible> },
     /// The runtime could not read known member keys.

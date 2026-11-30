@@ -873,51 +873,185 @@ impl fmt::Debug for MigrationCandidateProposal {
     }
 }
 
+/// Reports the outcome of an unsuccessful group invitation or migration proposal response.
+pub type GroupDecisionError = ApiError<GroupDecisionFailure>;
+
+/// Describes where a response to pending group work failed and which changes may have committed.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum GroupDecisionFailure {
+    /// The matching decision is no longer pending. Fix the caller so it responds only to pending work.
+    #[snafu(display("Group decision {key:?} is no longer pending."))]
+    AlreadyResolved {
+        /// This identifies the work addressed by the responder.
+        key: PendingGroupWorkKey,
+    },
+    /// The metadata-only snapshot cannot be fetched. Removal of the pending work and its inactive material committed.
+    /// Review the result and consider whether to ask for a new invitation or proposal.
+    #[snafu(display(
+        "Group decision {key:?} was removed because its initial snapshot cannot be fetched."
+    ))]
+    UnsupportedInitialSnapshot {
+        /// This identifies the work removed by the response.
+        key: PendingGroupWorkKey,
+    },
+    /// The decision transaction failed before commit or returned a commit error.
+    #[snafu(display("Group decision {key:?} failed ({commit_status}): {source}"))]
+    Decision {
+        /// This identifies the work addressed by the responder.
+        key: PendingGroupWorkKey,
+        /// Before commit, this attempt made no persistent change. Reconcile if commit is uncertain.
+        commit_status: CommitStatus,
+        /// This is the source's classification, when available.
+        source_classification: Option<ErrorClassification>,
+        /// This is the original error.
+        source: BoxError,
+    },
+    /// Acceptance committed, but activation failed before commit or returned a commit error.
+    #[snafu(display(
+        "Group decision {key:?} was accepted, but activation failed ({commit_status}): {source}"
+    ))]
+    Activation {
+        /// This identifies the accepted work.
+        key: PendingGroupWorkKey,
+        /// The runtime resumes accepted work during startup if activation did not commit.
+        /// If activation commit is uncertain, reconcile group and application state.
+        commit_status: CommitStatus,
+        /// This is the source's classification, when available.
+        source_classification: Option<ErrorClassification>,
+        /// This is the original error.
+        source: BoxError,
+    },
+    /// Activation committed, but the application listener failed. Reconcile the application view.
+    #[snafu(display("Group decision {key:?} activated, but the listener failed: {source}"))]
+    Listener {
+        /// This identifies the activated work.
+        key: PendingGroupWorkKey,
+        /// This is the original listener error.
+        source: ListenerError,
+    },
+}
+
+impl GroupDecisionFailure {
+    /// Return recovery advice for the decision, activation or listener outcome.
+    #[must_use]
+    pub fn classification(&self) -> ErrorClassification {
+        const BASE: ErrorClassification =
+            ErrorClassification::UNKNOWN.with_operation(ErrorOperation::RespondToGroupDecision);
+        match self {
+            Self::AlreadyResolved { .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::Contract)
+                .with_resolution(ErrorResolution::FixBug),
+            Self::UnsupportedInitialSnapshot { .. } => BASE
+                .with_scope(ErrorScope::Group)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::ReviewRequest),
+            Self::Decision {
+                commit_status,
+                source_classification,
+                ..
+            } => classify_group_decision_transaction(BASE, *commit_status, *source_classification),
+            Self::Activation {
+                commit_status,
+                source_classification,
+                ..
+            } => {
+                let classification = classify_group_decision_transaction(
+                    BASE,
+                    *commit_status,
+                    *source_classification,
+                );
+                match commit_status {
+                    CommitStatus::NotAttempted
+                        if matches!(
+                            classification.resolution,
+                            ErrorResolution::Retry | ErrorResolution::WaitForResume
+                        ) =>
+                    {
+                        classification
+                            .with_scope(ErrorScope::Runtime)
+                            .with_resolution(ErrorResolution::Recreate)
+                    }
+                    CommitStatus::NotAttempted | CommitStatus::Uncertain => classification,
+                }
+            }
+            Self::Listener { .. } => BASE
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
+        }
+    }
+}
+
+impl ErrorClassificationSource for GroupDecisionFailure {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
+    }
+}
+
+/// Apply the response operation and reconciliation advice to a transaction failure.
+fn classify_group_decision_transaction(
+    base: ErrorClassification,
+    commit_status: CommitStatus,
+    source_classification: Option<ErrorClassification>,
+) -> ErrorClassification {
+    let source = source_classification.unwrap_or(base);
+    match commit_status {
+        CommitStatus::NotAttempted => source.with_operation(base.operation),
+        CommitStatus::Uncertain => base
+            .with_scope(ErrorScope::Request)
+            .with_class(source.class)
+            .with_resolution(ErrorResolution::Reconcile),
+    }
+}
+
 /// Callback for applications to accept or reject one group invitation.
 ///
 /// Calling either method consumes the responder and submits the decision immediately.
-/// Await the returned observer to learn the outcome.
+/// Await the returned observer to learn the outcome. Dropping it leaves the decision in flight.
+/// The application must only respond to pending work. If recovery calls for retrying a
+/// decision that failed before commit, obtain a fresh responder for that work.
 pub trait GroupInvitationResponder: Send {
     /// Accept the invitation into local activation state.
     ///
     /// Empty and inline initial snapshots activate before this call succeeds.
-    /// On success, the activated snapshot's rows and read position have also
-    /// been delivered through [`ReplicationEventListener`] as a
-    /// [`ReplicationEvent::DataChanged`] event. Applications should ingest the
-    /// activation through that listener event. A creation-sourced invitation
+    /// On success, [`ReplicationEventListener`] has accepted the activated
+    /// snapshot's rows and read position in a [`ReplicationEvent::DataChanged`] event.
+    /// Applications should ingest the activation from that event. A creation-sourced invitation
     /// emits [`DataChangeLineage::GroupIntroduced`], even without initial rows.
     /// A migration-sourced invitation emits
     /// [`DataChangeLineage::GroupReplacement`] with unavailable predecessor
     /// metadata because a newly added member does not host the old group.
-    /// Metadata-only snapshots are not fetchable by the current runtime and
-    /// therefore cannot be accepted yet.
-    fn accept(self: Box<Self>) -> FutureResult<(), ApiError>;
+    /// A metadata-only snapshot causes terminal removal of the pending work and
+    /// inactive group material, reported as [`GroupDecisionFailure::UnsupportedInitialSnapshot`].
+    fn accept(self: Box<Self>) -> FutureResult<(), GroupDecisionError>;
 
     /// Refuse to join the invited group with the supplied reason and remove the
-    /// pending invitation from local storage.
-    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError>;
+    /// pending invitation and any inactive group material. Success confirms the removals committed.
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), GroupDecisionError>;
 }
 
 /// Callback for applications to accept or reject one migration proposal.
 ///
 /// Calling either method consumes the responder and submits the decision immediately.
-/// Await the returned observer to learn the outcome.
+/// Await the returned observer to learn the outcome. Dropping it leaves the decision in flight.
+/// The application must only respond to pending work. If recovery calls for retrying a
+/// decision that failed before commit, obtain a fresh responder for that work.
 pub trait MigrationProposalResponder: Send {
     /// Accept the proposal into local migration activation state.
     ///
     /// Empty and inline initial snapshots activate the new group before this
-    /// call succeeds. Metadata-only snapshots are not fetchable by the current
-    /// runtime and therefore cannot be accepted yet. On success, the activated
-    /// snapshot's rows and read position have also been delivered through
-    /// [`ReplicationEventListener`] as a [`ReplicationEvent::DataChanged`]
-    /// event with [`DataChangeLineage::GroupReplacement`]; applications should
-    /// ingest the complete replacement through that event rather than
-    /// independently loading the same snapshot.
-    fn accept(self: Box<Self>) -> FutureResult<(), ApiError>;
+    /// call succeeds. On success, [`ReplicationEventListener`] has accepted the
+    /// [`ReplicationEvent::DataChanged`] event with [`DataChangeLineage::GroupReplacement`].
+    /// Applications should ingest the complete replacement from that event.
+    /// A metadata-only snapshot causes terminal removal of the pending work and
+    /// inactive group material, reported as [`GroupDecisionFailure::UnsupportedInitialSnapshot`].
+    fn accept(self: Box<Self>) -> FutureResult<(), GroupDecisionError>;
 
     /// Refuse the proposed migration with the supplied reason and remove the
-    /// pending proposal from local storage.
-    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError>;
+    /// pending proposal and any inactive group material. Success confirms the removals committed.
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), GroupDecisionError>;
 }
 
 /// Optional rejection reasons reported back to the framework.

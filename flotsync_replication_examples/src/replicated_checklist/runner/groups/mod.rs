@@ -498,7 +498,7 @@ impl ChecklistRepl {
             .respond
             .accept()
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::GroupDecisionSnafu)?;
         self.repair_default_group()?;
         let drain_report = self.drain_listener_queue(dialog)?;
         self.write_reconciliation_follow_up(dialog, &drain_report)?;
@@ -524,7 +524,7 @@ impl ChecklistRepl {
             .respond
             .reject(RejectionReason::UserDenied)
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::GroupDecisionSnafu)?;
         println!("rejected group invitation: {group_id}");
         Ok(())
     }
@@ -899,7 +899,7 @@ pub mod test_support {
     }
 
     impl GroupInvitationResponder for RecordingInvitationResponder {
-        fn accept(mut self: Box<Self>) -> FutureResult<(), ApiError> {
+        fn accept(mut self: Box<Self>) -> FutureResult<(), GroupDecisionError> {
             if let Some(event) = self.accepted_event.take() {
                 // This listener drains the in-memory provider and sends to an unbounded queue.
                 event
@@ -915,14 +915,20 @@ pub mod test_support {
             self.record(RecordedInvitationDecision::Accepted)
         }
 
-        fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), ApiError> {
+        fn reject(
+            self: Box<Self>,
+            reason: RejectionReason,
+        ) -> FutureResult<(), GroupDecisionError> {
             self.record(RecordedInvitationDecision::Rejected(reason))
         }
     }
 
     impl RecordingInvitationResponder {
         /// Record the decision before returning its completion observer.
-        fn record(&self, decision: RecordedInvitationDecision) -> FutureResult<(), ApiError> {
+        fn record(
+            &self,
+            decision: RecordedInvitationDecision,
+        ) -> FutureResult<(), GroupDecisionError> {
             self.decisions
                 .lock()
                 .expect("decision lock should be available")

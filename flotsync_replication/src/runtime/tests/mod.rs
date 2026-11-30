@@ -392,6 +392,8 @@ enum CommitReplyFault {
     NextCommit(ErrorClassification),
     /// Fail after a successful commit that writes pending group work.
     PendingGroupCommit,
+    /// Fail after a successful commit that activates accepted group work.
+    Activation,
 }
 
 /// Shared failure controls consulted by the store and its delegated transactions.
@@ -401,6 +403,8 @@ struct FailingStoreControlState {
     /// Selected exact update lookup and its one-shot injected outcome.
     exact_update_load_fault: Option<(UpdateId, ExactUpdateLoadFault)>,
     fail_next_activate_replication_group: bool,
+    /// Fail the next cleanup after a decision has been removed within its transaction.
+    inactive_group_cleanup_failure: Option<ErrorClassification>,
     /// A one-shot error to report after a matching underlying commit succeeds.
     commit_reply_fault: Option<CommitReplyFault>,
     /// A one-shot failure after staging a binding for the selected fingerprint.
@@ -475,6 +479,16 @@ impl<S> FailingStore<S> {
     fn fail_after_next_pending_group_commit(&self) {
         Self::lock_control(&self.control).commit_reply_fault =
             Some(CommitReplyFault::PendingGroupCommit);
+    }
+
+    /// Report an error after the next accepted activation commits.
+    fn fail_after_next_activation_commit(&self) {
+        Self::lock_control(&self.control).commit_reply_fault = Some(CommitReplyFault::Activation);
+    }
+
+    /// Fail the next attempt to remove inactive group material.
+    fn fail_next_inactive_group_cleanup(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).inactive_group_cleanup_failure = Some(classification);
     }
 
     /// Report a commit error even though the underlying write completed.
@@ -1305,9 +1319,13 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
             return async move {
                 let source =
                     std::io::Error::other("failing store intentionally rejected group activation");
-                Err::<(), _>(source)
-                    .boxed()
-                    .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU)
+                Err(StoreError::new(
+                    STORE_UNKNOWN
+                        .with_scope(ErrorScope::Transaction)
+                        .with_class(ErrorClass::ConcurrentAccess)
+                        .with_resolution(ErrorResolution::Retry),
+                    source,
+                ))
             }
             .boxed();
         }
@@ -1459,8 +1477,20 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         group_id: GroupId,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
-        self.write_transaction()
-            .remove_inactive_replication_group_material(group_id)
+        let failure = Self::lock_control(&self.control)
+            .inactive_group_cleanup_failure
+            .take();
+        async move {
+            if let Some(classification) = failure {
+                let source = std::io::Error::other("failing store rejected inactive group cleanup");
+                Err(StoreError::new(classification, source))
+            } else {
+                self.write_transaction()
+                    .remove_inactive_replication_group_material(group_id)
+                    .await
+            }
+        }
+        .boxed()
     }
 
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>> {
@@ -1488,6 +1518,9 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
                 let failure = match control.commit_reply_fault {
                     Some(CommitReplyFault::NextCommit(classification)) => Some(classification),
                     Some(CommitReplyFault::PendingGroupCommit) if wrote_pending_group_work => {
+                        Some(STORE_UNKNOWN)
+                    }
+                    Some(CommitReplyFault::Activation) if removed_pending_group_activation => {
                         Some(STORE_UNKNOWN)
                     }
                     _ => None,

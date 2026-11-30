@@ -218,6 +218,9 @@ impl<E: StdError + 'static> ApiError<E> {
             ErrorOperation::RequestSummary => {
                 "The dispatched summary request did not return a runtime reply."
             }
+            ErrorOperation::RespondToGroupDecision => {
+                "Group decision outcome is unknown: The dispatched response did not return a runtime reply. It may have committed."
+            }
             _ => "The dispatched request did not return a runtime reply.",
         }
     }

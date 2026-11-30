@@ -430,6 +430,13 @@ pub(crate) enum GroupActivationError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("Activation for group {group_id} failed to commit at {location}: {source}"))]
+    Commit {
+        group_id: GroupId,
+        source: StoreError,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display(
         "Activation for group {group_id} committed, but its listener row transaction could not be opened at {location}: {source}"
     ))]
@@ -466,9 +473,9 @@ impl ErrorClassificationSource for GroupActivationError {
             Self::InvalidPersistedGroup { source, .. } | Self::InstallGroup { source, .. } => {
                 source.error_classification()
             }
-            Self::StoreAccess { source, .. } | Self::PostCommitStoreAccess { source, .. } => {
-                source.error_classification()
-            }
+            Self::StoreAccess { source, .. }
+            | Self::Commit { source, .. }
+            | Self::PostCommitStoreAccess { source, .. } => source.error_classification(),
             Self::MissingGroupMaterial { .. }
             | Self::UnsupportedInitialSnapshot { .. }
             | Self::InvalidMembers { .. }

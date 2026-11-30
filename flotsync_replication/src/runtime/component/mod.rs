@@ -68,6 +68,7 @@ use crate::{
         ApiError,
         BatchProvider,
         ChangeGroupMembershipRequest,
+        CommitStatus,
         CreateGroupRequest,
         DataChangeLineage,
         DataChangeReadPosition,
@@ -77,6 +78,8 @@ use crate::{
         DatasetUpdateRecord,
         EncryptedGroupSecurityMaterial,
         GroupDatasetSchemaRef,
+        GroupDecisionError,
+        GroupDecisionFailure,
         GroupInvitation,
         GroupInvitationResponder,
         GroupMemberKeys,
@@ -130,6 +133,7 @@ use crate::{
         SummaryRequest,
         VecPageBatch,
         api_operation_failure::ApiExternalSnafu,
+        group_decision_failure,
         providers::VecRowProvider,
         security::{
             AssessPublicKeyBundleRequest,
@@ -217,9 +221,10 @@ mod listeners;
 use activation_provider::StoreActivationRowProvider;
 use group_work::{
     ComponentBackedPendingGroupResponder,
+    DecisionContext,
     MigrationProposalArrival,
-    PendingGroupAcceptOutcome,
     PendingGroupActivationOutcome,
+    PendingGroupDecisionOutcome,
     PreparedCreatedGroup,
     PreparedGroupSetup,
     PreparedMembershipDispatch,
@@ -307,7 +312,7 @@ pub enum ReplicationRuntimeMessage {
     /// Request one group-membership change through the component interface.
     ChangeGroupMembership(Ask<ChangeGroupMembershipRequest, Result<MigrationId, ApiError>>),
     /// Resolve one listener-mediated pending group decision through the component.
-    PendingGroupDecisionResponse(Ask<PendingGroupDecisionResponse, Result<(), ApiError>>),
+    PendingGroupDecisionResponse(Ask<PendingGroupDecisionResponse, Result<(), GroupDecisionError>>),
     /// Test-support command channel for runtime fixture setup and assertions.
     #[cfg(any(test, feature = "test-support"))]
     Test(ReplicationRuntimeTestMessage),
@@ -1356,25 +1361,18 @@ impl ReplicationRuntimeComponent {
     async fn accept_pending_group_work(
         transaction: &mut dyn ReplicationStoreTransaction,
         key: PendingGroupWorkKey,
-    ) -> Result<PendingGroupAcceptOutcome, ApiError> {
+    ) -> Result<PendingGroupDecisionOutcome, GroupDecisionError> {
         let group_id = key.group_id();
         let pending_work = transaction
             .load_pending_group_decision(&group_id)
             .await
-            .map_err(ApiError::from_store_classification_source)?;
-        let Some(work) = pending_work.filter(|value| value.key() == key) else {
-            return Ok(PendingGroupAcceptOutcome::Missing);
-        };
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        let work = pending_work
+            .filter(|value| value.key() == key)
+            .context(group_decision_failure::AlreadyResolvedSnafu { key })?;
         if work.requires_snapshot_fetch() {
-            transaction
-                .remove_pending_group_decision(key)
-                .await
-                .map_err(ApiError::from_store_classification_source)?;
-            transaction
-                .remove_inactive_replication_group_material(group_id)
-                .await
-                .map_err(ApiError::from_store_classification_source)?;
-            return Ok(PendingGroupAcceptOutcome::UnsupportedSnapshot(group_id));
+            Self::remove_pending_group_work(transaction, key).await?;
+            return Ok(PendingGroupDecisionOutcome::UnsupportedSnapshot);
         }
         let activation = match work {
             PendingGroupDecisionRecord::GroupInvitation(invitation) => {
@@ -1382,97 +1380,82 @@ impl ReplicationRuntimeComponent {
                 transaction
                     .upsert_pending_group_activation(activation.clone())
                     .await
-                    .map_err(ApiError::from_store_classification_source)?;
+                    .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
                 activation
             }
             PendingGroupDecisionRecord::MigrationProposal(proposal) => {
                 Self::accept_migration_proposal(transaction, proposal)
                     .await
-                    .map_err(ApiError::from_store_classification_source)?
+                    .context(DecisionContext::new(key, CommitStatus::NotAttempted))?
             }
         };
-        Ok(PendingGroupAcceptOutcome::Activation(Box::new(activation)))
+        Ok(PendingGroupDecisionOutcome::Activation(Box::new(
+            activation,
+        )))
     }
 
-    /// Apply one listener response and return accepted work requiring activation.
+    /// Remove inactive material only after the exact addressed decision was removed.
+    async fn remove_pending_group_work(
+        transaction: &mut dyn ReplicationStoreTransaction,
+        key: PendingGroupWorkKey,
+    ) -> Result<(), GroupDecisionError> {
+        let removed = transaction
+            .remove_pending_group_decision(key)
+            .await
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        ensure!(
+            removed,
+            group_decision_failure::AlreadyResolvedSnafu { key }
+        );
+        transaction
+            .remove_inactive_replication_group_material(key.group_id())
+            .await
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        Ok(())
+    }
+
+    /// Commit one listener response and return its effect on pending work.
     async fn apply_pending_group_decision_response(
         &mut self,
         response: PendingGroupDecisionResponse,
-    ) -> Result<Option<Box<PendingGroupActivationRecord>>, ApiError> {
-        let mut accepted_activation = None;
-        let mut unsupported_activation = None;
+    ) -> Result<PendingGroupDecisionOutcome, GroupDecisionError> {
+        let key = response.key;
         let mut transaction = self
             .store
             .begin_transaction()
             .await
-            .map_err(ApiError::from_store_classification_source)?;
-        match response.response {
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        let outcome = match response.response {
             PendingGroupDecisionResponseKind::Accept => {
-                match Self::accept_pending_group_work(transaction.as_mut(), response.key).await? {
-                    PendingGroupAcceptOutcome::Missing => {
-                        // A responder may outlive work resolved through another
-                        // listener event. Acceptance is idempotent once no work
-                        // remains, but log the stale response for diagnostics.
-                        debug!(
-                            self.log(),
-                            "ignoring acceptance for missing pending group work {:?}", response.key,
-                        );
-                    }
-                    PendingGroupAcceptOutcome::UnsupportedSnapshot(group_id) => {
-                        unsupported_activation = Some(group_id);
-                    }
-                    PendingGroupAcceptOutcome::Activation(activation) => {
-                        accepted_activation = Some(activation);
-                    }
-                }
+                Self::accept_pending_group_work(transaction.as_mut(), key).await?
             }
             PendingGroupDecisionResponseKind::Reject { .. } => {
-                let rejected_group_id = match response.key {
-                    PendingGroupWorkKey::GroupInvitation { group_id, .. } => group_id,
-                    PendingGroupWorkKey::MigrationProposal { migration_id } => {
-                        migration_id.new_group_id
-                    }
-                };
-                transaction
-                    .remove_pending_group_decision(response.key)
-                    .await
-                    .map_err(ApiError::from_store_classification_source)?;
-                transaction
-                    .remove_inactive_replication_group_material(rejected_group_id)
-                    .await
-                    .map_err(ApiError::from_store_classification_source)?;
+                Self::remove_pending_group_work(transaction.as_mut(), key).await?;
+                PendingGroupDecisionOutcome::Rejected
             }
-        }
+        };
         let active_groups = transaction
             .load_replication_groups()
             .await
-            .map_err(ApiError::from_store_classification_source)?;
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
         let next_group_state = self
             .group_memberships
             .build_runtime_state_from_active_records(&self.local_member, active_groups)
-            .boxed()
-            .context(ApiExternalSnafu)?;
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
         transaction
             .commit()
             .await
-            .map_err(ApiError::from_store_classification_source)?;
+            .context(DecisionContext::new(key, CommitStatus::Uncertain))?;
         self.group_memberships.replace(next_group_state);
-        if let Some(PendingGroupActivationRecord::MigrationProposal(proposal)) =
-            accepted_activation.as_deref()
+        if let PendingGroupDecisionOutcome::Activation(activation) = &outcome
+            && let PendingGroupActivationRecord::MigrationProposal(proposal) = activation.as_ref()
         {
             self.notify_catch_up_finalised(
                 proposal.migration_id.old_group_id,
                 proposal.final_versions.clone(),
             );
         }
-        if let Some(group_id) = unsupported_activation {
-            return activation::UnsupportedInitialSnapshotSnafu { group_id }
-                .fail::<Option<Box<PendingGroupActivationRecord>>>()
-                .boxed()
-                .context(ApiExternalSnafu)
-                .map_err(ApiError::from);
-        }
-        Ok(accepted_activation)
+        Ok(outcome)
     }
 
     /// Submit one encoded live update to the group-broadcast layer.
@@ -1994,7 +1977,7 @@ impl ReplicationRuntimeComponent {
         transaction
             .commit()
             .await
-            .context(activation::StoreAccessSnafu)?;
+            .context(activation::CommitSnafu { group_id })?;
         self.group_memberships.replace(next_group_state);
         let outcome = self
             .build_pending_activation_outcome(key, &group_schema, hosted_predecessor, read_token)
@@ -3727,15 +3710,16 @@ impl ReplicationRuntimeComponent {
 
     fn handle_pending_group_decision_response(
         &mut self,
-        ask: Ask<PendingGroupDecisionResponse, Result<(), ApiError>>,
+        ask: Ask<PendingGroupDecisionResponse, Result<(), GroupDecisionError>>,
     ) -> HandlerResult {
         let (promise, response) = ask.take();
+        let key = response.key;
         Handled::block_on(self, async move |mut async_self| {
             let reply = match async_self
                 .apply_pending_group_decision_response(response)
                 .await
             {
-                Ok(Some(activation)) => {
+                Ok(PendingGroupDecisionOutcome::Activation(activation)) => {
                     match async_self.activate_pending_group_record(*activation).await {
                         Ok(outcome) => {
                             let res = notify_pending_activation_data_changes(
@@ -3743,8 +3727,7 @@ impl ReplicationRuntimeComponent {
                                 outcome,
                             )
                             .await;
-                            res.boxed()
-                                .context(ApiExternalSnafu)
+                            res.context(group_decision_failure::ListenerSnafu { key })
                                 .map_err(ApiError::from)
                         }
                         Err(error) if error.is_unrecoverable() => {
@@ -3752,10 +3735,13 @@ impl ReplicationRuntimeComponent {
                                 "pending group activation failed after commit",
                             );
                         }
-                        Err(error) => Err(ApiError::from_store_classification_source(error)),
+                        Err(source) => Err(group_work::activation_failure(key, source)),
                     }
                 }
-                Ok(None) => Ok(()),
+                Ok(PendingGroupDecisionOutcome::Rejected) => Ok(()),
+                Ok(PendingGroupDecisionOutcome::UnsupportedSnapshot) => {
+                    Err(GroupDecisionFailure::UnsupportedInitialSnapshot { key }.into())
+                }
                 Err(error) => Err(error),
             };
             reply_api(async_self.log(), promise, reply);

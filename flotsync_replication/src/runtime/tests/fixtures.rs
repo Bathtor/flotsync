@@ -392,9 +392,13 @@ pub(super) fn load_pending_group_activations(
 }
 
 pub(super) fn replay_one_pending_invitation(
-    store: Arc<SqliteReplicationStore>,
+    store: Arc<impl ReplicationStore + 'static>,
     group_id: GroupId,
-) -> (Arc<ReplicationRuntime>, Box<dyn GroupInvitationResponder>) {
+) -> (
+    Arc<ReplicationRuntime>,
+    Box<dyn GroupInvitationResponder>,
+    Arc<ListenerStub>,
+) {
     let listener = Arc::new(ListenerStub::default());
     let builder = runtime_builder(app_alice_id(), store, listener.clone());
     let runtime = load_runtime(builder);
@@ -407,7 +411,7 @@ pub(super) fn replay_one_pending_invitation(
             respond,
         } => {
             assert_eq!(invitation.group_id, group_id);
-            (runtime, respond)
+            (runtime, respond, listener)
         }
         CapturedPendingGroupEvent::MigrationProposal { .. } => {
             panic!("expected replayed group invitation")
