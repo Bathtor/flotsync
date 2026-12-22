@@ -4015,46 +4015,56 @@ mod tests {
 
     #[test]
     fn migration_policy_classifies_top_level_membership_differences() {
-        let policy = GroupMigrationPolicy {
-            epoch_change: PolicyDecision::AutoAccept,
-            member_added: PolicyDecision::AskListener,
-            member_removed: PolicyDecision::AutoReject,
-            ..GroupMigrationPolicy::default()
-        };
+        use PolicyDecision::{AskListener, AutoAccept, AutoReject};
+
         let alice_bob = policy_test_members(&["alice", "bob"]);
         let alice_bob_carol = policy_test_members(&["alice", "bob", "carol"]);
         let alice_carol = policy_test_members(&["alice", "carol"]);
+        let changes = [
+            ("unchanged", &alice_bob, &alice_bob),
+            ("added", &alice_bob, &alice_bob_carol),
+            ("removed", &alice_bob_carol, &alice_bob),
+            ("mixed", &alice_bob, &alice_carol),
+        ];
 
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy, &alice_bob, &alice_bob,
+        for (epoch_change, member_added, member_removed, expected) in [
+            (
+                AutoAccept,
+                AskListener,
+                AutoReject,
+                [AutoAccept, AskListener, AutoReject, AutoReject],
             ),
-            PolicyDecision::AutoAccept
-        );
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy,
-                &alice_bob,
-                &alice_bob_carol,
+            (
+                AutoAccept,
+                AutoReject,
+                AskListener,
+                [AutoAccept, AutoReject, AskListener, AutoReject],
             ),
-            PolicyDecision::AskListener
-        );
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy,
-                &alice_bob_carol,
-                &alice_bob,
+            (AskListener, AutoAccept, AutoAccept, [AskListener; 4]),
+            (AutoReject, AutoAccept, AutoAccept, [AutoReject; 4]),
+            (
+                AskListener,
+                AutoReject,
+                AutoAccept,
+                [AskListener, AutoReject, AskListener, AutoReject],
             ),
-            PolicyDecision::AutoReject
-        );
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy,
-                &alice_bob,
-                &alice_carol,
-            ),
-            PolicyDecision::AutoReject
-        );
+        ] {
+            let policy = GroupMigrationPolicy {
+                epoch_change,
+                member_added,
+                member_removed,
+                ..GroupMigrationPolicy::default()
+            };
+            for ((change, current, proposed), expected) in changes.into_iter().zip(expected) {
+                assert_eq!(
+                    ReplicationRuntimeComponent::migration_policy_decision_for_members(
+                        &policy, current, proposed,
+                    ),
+                    expected,
+                    "{change} with epoch={epoch_change:?}, added={member_added:?}, removed={member_removed:?}",
+                );
+            }
+        }
     }
 
     #[test]

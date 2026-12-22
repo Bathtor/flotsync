@@ -49,24 +49,24 @@ impl Default for GroupInvitationPolicy {
     }
 }
 
-/// Policy for handling membership migration proposals.
+/// This policy determines how the runtime handles group migration proposals.
 ///
-/// The current inline migration flow classifies top-level member additions and
-/// removals. Device-level and local-member-removal classifications are reserved
-/// for later identity and local-removal flows.
+/// Every migration creates a new group key epoch. When evaluating a proposal,
+/// the runtime takes the most restrictive decision among `epoch_change` and
+/// the policies for any top-level member additions and removals.
 ///
-/// If more than one supported behaviour applies to a change, the most
-/// restrictive behaviour is used.
+/// For example, if `epoch_change` is [`PolicyDecision::AskListener`] and
+/// `member_added` is [`PolicyDecision::AutoAccept`], the policy still yields
+/// `AskListener` for a proposal that adds members without removing any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMigrationPolicy {
-    /// Applied if the migration contains only an epoch change, so that the group does not run out
-    /// of change versions.
+    /// This decision applies to every proposal, including when membership is unchanged.
     pub epoch_change: PolicyDecision,
-    /// Applied when a new top-level member was added to the group.
+    /// This decision also applies when the proposal adds at least one top-level member.
     pub member_added: PolicyDecision,
     /// Reserved for classifying a new device under an existing top-level member.
     pub member_device_added: PolicyDecision,
-    /// Applied when a top-level member is removed from the group.
+    /// This decision also applies when the proposal removes at least one top-level member.
     pub member_removed: PolicyDecision,
     /// Reserved for classifying removal of a device under an existing member.
     pub member_device_removed: PolicyDecision,
