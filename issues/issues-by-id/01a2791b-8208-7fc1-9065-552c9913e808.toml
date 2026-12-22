@@ -1,0 +1,9 @@
+id = "01a2791b-8208-7fc1-9065-552c9913e808"
+ref = "flotsync-n3k"
+title = "Re-evaluate pending group decisions against the configured policies on startup"
+body = "Apply the current invitation and migration policies when replay_pending_group_decisions loads unresolved work after a runtime restart. Today a pending invitation created under AskListener goes straight back to the listener even after switching to AutoAccept and restarting. Reuse normal policy handling for automatic acceptance and rejection. Forward only decisions still requiring review. Preserve competing proposal and activation semantics, including ordered data notifications and avoiding duplicate decisions across restarts. Cover invitations and migrations under changed and unchanged policies with restart tests. Needed before MaintainRS release for maintain-rs-m5t.11.11 and maintain-rs-hub."
+status = "open"
+type = "task"
+priority = 1
+created_at = "2026-12-15T09:49:35.624697Z"
+updated_at = "2026-12-15T09:49:35.624697Z"

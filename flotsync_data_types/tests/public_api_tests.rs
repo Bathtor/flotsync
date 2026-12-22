@@ -3,18 +3,24 @@ use flotsync_data_types::{
     NULL,
     OperationError,
     OperationOutcome,
+    RowValueRead,
     RowValues,
     Schema,
     TableOperations,
     deps::jiff::civil::Date,
     initial_values,
     schema::{
+        ArrayType,
+        BasicDataType,
         Direction,
         Field,
+        NullableBasicDataType,
         PrimitiveType,
         datamodel::{
+            BasicValue,
             DataModelValueError,
             InMemoryStateData,
+            NullableBasicValue,
             OperationValue,
             RowOperation,
             RowRecord,
@@ -48,6 +54,111 @@ fn expect_applied<T>(outcome: OperationOutcome<T>) -> T {
     match outcome {
         OperationOutcome::Applied(operation) => operation,
         OperationOutcome::NoChanges => panic!("expected an applied operation"),
+    }
+}
+
+#[test]
+fn latest_value_wins_updates_preserve_payload_types() {
+    let array_type = |element_type| BasicDataType::Array(Box::new(ArrayType { element_type }));
+    let cases = [
+        (
+            BasicDataType::Primitive(PrimitiveType::Timestamp),
+            PrimitiveValue::Timestamp(1).into(),
+            PrimitiveValue::Timestamp(2).into(),
+        ),
+        (
+            BasicDataType::Primitive(PrimitiveType::Binary),
+            PrimitiveValue::Binary(vec![1]).into(),
+            PrimitiveValue::Binary(vec![2]).into(),
+        ),
+        (
+            array_type(PrimitiveType::Timestamp),
+            NullableBasicValue::Value(BasicValue::Array(PrimitiveValueArray::Timestamp(vec![1]))),
+            NullableBasicValue::Value(BasicValue::Array(PrimitiveValueArray::Timestamp(vec![2]))),
+        ),
+        (
+            BasicDataType::Primitive(PrimitiveType::Int),
+            PrimitiveValue::Int(1).into(),
+            PrimitiveValue::Int(2).into(),
+        ),
+        (
+            array_type(PrimitiveType::Byte),
+            vec![1u8].into(),
+            vec![2u8].into(),
+        ),
+        (
+            array_type(PrimitiveType::Int),
+            vec![1i64].into(),
+            vec![2i64].into(),
+        ),
+    ];
+
+    for (basic_type, initial, target) in cases {
+        assert_latest_value_wins_update(
+            NullableBasicDataType::NonNull(basic_type.clone()),
+            &initial,
+            &target,
+        );
+        assert_latest_value_wins_update(
+            NullableBasicDataType::Nullable(basic_type),
+            &NullableBasicValue::Null,
+            &target,
+        );
+    }
+}
+
+/// Checks the generated update, both replicas' projections and a repeated target.
+fn assert_latest_value_wins_update(
+    data_type: NullableBasicDataType,
+    initial: &NullableBasicValue,
+    target: &NullableBasicValue,
+) {
+    let assert_projection = |data: &InMemoryStateData<RowId, OperationId>,
+                             expected: &NullableBasicValue| {
+        let row = data.get_row(&1).unwrap();
+        assert_eq!(row.get_value("value").unwrap().as_ref(), expected.as_ref());
+    };
+
+    let schema = Arc::new(Schema::from_fields([Field::latest_value_wins(
+        "value", data_type,
+    )]));
+    let field = &schema["value"];
+    let mut local = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    let insert = local
+        .insert_row(0, 1, initial_values! { field => initial.clone() })
+        .unwrap()
+        .into_owned();
+    let replica = InMemoryStateData::<RowId, OperationId>::new(schema.clone())
+        .apply_schema_operation(insert)
+        .unwrap();
+    for data in [&local, &replica] {
+        assert_projection(data, initial);
+    }
+
+    let update = expect_applied(
+        local
+            .modify_row(1, 1, update_values! { field => target.clone() })
+            .unwrap(),
+    )
+    .into_owned();
+    let RowOperation::Update { row_id, fields } = &update.operation else {
+        panic!("expected row update");
+    };
+    assert_eq!(*row_id, 1);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].field_name, "value");
+    assert_matches!(
+        &fields[0].value,
+        OperationValue::LatestValueWins(operation) if &operation.value == target
+    );
+
+    let mut replica = replica.apply_schema_operation(update).unwrap();
+    for data in [&mut local, &mut replica] {
+        assert_projection(data, target);
+        let repeat = data
+            .modify_row(2, 1, update_values! { field => target.clone() })
+            .unwrap();
+        assert_matches!(repeat, OperationOutcome::NoChanges);
     }
 }
 

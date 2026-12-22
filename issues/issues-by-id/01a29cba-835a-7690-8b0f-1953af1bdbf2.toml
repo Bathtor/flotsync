@@ -1,0 +1,89 @@
+id = "01a29cba-835a-7690-8b0f-1953af1bdbf2"
+ref = "flotsync-5ao"
+title = "Fix BasicTypeMismatch when publishing Timestamp and Binary register updates"
+body = """
+Reproduced with the public ReplicationApi on 3f575eee43bdd70f6f676329380c8fccb77bff34. Blocks maintain-rs-m5t.13.5. A pending completion or repeat edit fails publication on every restart and keeps editing closed.
+
+## Minimal reproductions
+
+Use a fresh single-member group per case. Register a dataset with just one field, built as follows.
+
+```rust
+let field = Field::latest_value_wins(
+    "v",
+    NullableBasicDataType::Nullable(BasicDataType::Primitive(ty)),
+);
+```
+
+Run the following pair of publications independently with each of these inputs.
+
+| Case | ty | value |
+| --- | --- | --- |
+| Timestamp | `PrimitiveType::Timestamp` | `PrimitiveValue::Timestamp(1)` |
+| Binary | `PrimitiveType::Binary` | `PrimitiveValue::Binary(vec![1, 2, 3].into())` |
+
+Use a fresh row_id in that dataset and the group creation read token. No peers, restart or application codec are required.
+
+```rust
+let upsert = |value: NullableBasicValue| {
+    let mut row = RowValuesPatch::default();
+    row.fields.insert("v".into(), value);
+    RowMutation::Upsert { row_id: row_id.clone(), row }
+};
+let inserted = api.publish_changes(PublishChangesRequest {
+    read_token,
+    changes: vec![upsert(NullableBasicValue::Null)],
+}).await.unwrap();
+
+api.publish_changes(PublishChangesRequest {
+    read_token: inserted.read_token,
+    changes: vec![upsert(value.into())],
+}).await.unwrap();
+```
+
+## Actual
+
+The insert succeeds. The second call fails in both cases with `ApiExternal → ApplyLocalMutation → SchemaValue → InvalidOperationFieldValue { field_name: "<derived>", source: BasicTypeMismatch }`.
+
+## Expected
+
+Both updates succeed and the projected row contains the exact typed value. Cover both cases in public API regression tests. Also check changing one non-null timestamp to another, which failed in the original application fixture. Clearing a timestamp and setting a nullable string succeeded there.
+
+## Agreed investigation plan
+
+Add five independent public ReplicationApi tests with a shared single-member fixture. Check exact projected values on insert and update for null → Timestamp, null → Binary, Timestamp → Timestamp, Timestamp → null and null → String. Run the tests, record the root cause and propose a fix. The investigation confirmed all three failures.
+
+## Agreed fix
+
+Preserve the validated NullableBasicValue as the generated LatestValueWins payload. Compare the borrowed target with the current typed projection to skip unchanged writes. Share the existing register link calculation via a crate-private helper that accepts the tagged payload, keeping the public update_operation signature and strict apply-time decoders. Replace the per-type decode and re-encode path in build_field_operation (~60–100 added lines, removing roughly 350).
+
+Add data-model tests for required and nullable Timestamp, Binary and timestamp arrays. Assert exact operation variants, local and replica projections, unchanged writes and distinct Int, byte array and integer array controls (~100–160 lines). Run the data-model and publication suites and check all five public API cases pass."""
+status = "closed"
+status_reason = "completed"
+type = "bug"
+priority = 0
+assignee = "Codex"
+created_at = "2026-12-22T07:49:58.746958Z"
+updated_at = "2026-12-22T12:58:55.60367Z"
+closed_at = "2026-12-22T12:58:55.60367Z"
+
+[[comments]]
+id = "01a29cfa-5d87-7c93-9a26-8b15ab5de821"
+author = "Codex"
+body = """
+On 8dcba8c3 with the new tests, all five inserts projected correctly. Null → Timestamp, null → Binary and Timestamp → Timestamp failed on the second publication. The public error is FailedBeforeCommit/Internal and all three runtime logs report InvalidOperationFieldValue for <derived> with BasicTypeMismatch. Both controls and the 21 existing runtime::tests::changes tests passed outside the sandbox.
+
+Root cause: build_lww_operation converts the decoded Rust payload back with operation.value.into(). UnixTimestamp aliases i64, which becomes Int. Vec<u8> becomes a Byte array. The generated operation fails strict decoding in apply_operation_value before commit. Initialisation uses the schema directly, None maps to Null and String preserves its type. Code inspection predicts the same defect for required scalar registers and for timestamp arrays (Vec<i64> becomes an Int array). Production code is unchanged."""
+created_at = "2026-12-22T08:59:43.367206Z"
+
+[[comments]]
+id = "01a29d14-1799-79a3-b991-f79816d92781"
+author = "Codex"
+body = "Implemented the agreed fix. Register updates carry the validated schema value unchanged. The public register API and strict application decoders are unchanged. Reviewed the code and tests, clarified the internal payload contract and removed the new Clippy warning. All 461 replication library tests passed on the full rerun, including the five publication regressions. The first serial run timed out during partial_update_batch_retry_narrows_remaining_need, which also passed in isolation. Data types with all features passed 154 tests, with two existing ignored doctests. Ready for manual review."
+created_at = "2026-12-22T09:27:49.401783Z"
+
+[[comments]]
+id = "01a29dd5-5cf3-72a3-8a58-7b1efdfde3b9"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-22T12:58:55.60367Z"

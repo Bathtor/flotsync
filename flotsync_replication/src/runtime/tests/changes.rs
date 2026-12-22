@@ -10,7 +10,12 @@ use crate::api::{
     STORE_UNKNOWN,
     SummaryFailure,
 };
-use flotsync_data_types::{Direction, OperationError, PrimitiveType};
+use flotsync_data_types::{
+    Direction,
+    OperationError,
+    PrimitiveType,
+    schema::{BasicDataType, NullableBasicDataType, values::PrimitiveValue},
+};
 use kompact::prelude::Fulfillable;
 use std::{assert_matches, error::Error};
 
@@ -23,6 +28,98 @@ fn create_title_group(runtime: &dyn ReplicationApi, member: MemberIdentity) -> G
     }))
     .expect("title group creation should succeed")
 }
+
+/// Publish an insert and an update in a fresh group and check both listener projections.
+fn check_register_update(
+    schemas: &'static ApplicationSchemas,
+    initial: NullableBasicValue,
+    target: NullableBasicValue,
+) {
+    let schema = schemas
+        .get(&docs_dataset_id())
+        .expect("docs schema should exist");
+    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), schemas);
+    let api: &dyn ReplicationApi = fixture.runtime.as_ref();
+    let group_id = wait_for_test_reply(api.create_group(CreateGroupRequest {
+        members: vec![alice_member()],
+        group_schema: docs_group_schema_from_schema(schema),
+        ..Default::default()
+    }))
+    .expect("register group creation should succeed");
+    let row_id = test_row_id(group_id, docs_dataset_id(), 1);
+    let mut read_token = fixture
+        .listener
+        .captured_data_change_read_tokens()
+        .pop()
+        .expect("group creation should supply the initial read token");
+    for (index, value) in [initial, target].into_iter().enumerate() {
+        let change = RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "v" => value.clone() },
+        };
+        read_token = publish_changes(api, read_token, vec![change]).read_token;
+        // The group introduction precedes the insert and update.
+        let events = fixture.listener.captured_data_changes();
+        assert_eq!(
+            events[index + 1].rows,
+            vec![CapturedRowChange::Register {
+                row_id: row_id.clone(),
+                value,
+            }]
+        );
+    }
+}
+
+// Each runtime needs a process-static registry containing only its test schema.
+macro_rules! register_update_test {
+    ($name:ident, $ty:ident, $initial:expr, $target:expr) => {
+        #[test]
+        fn $name() {
+            static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
+                Schema::from_fields([Field::latest_value_wins(
+                    "v",
+                    NullableBasicDataType::Nullable(BasicDataType::Primitive(PrimitiveType::$ty)),
+                )])
+            });
+            static SCHEMAS: LazyLock<ApplicationSchemas> = LazyLock::new(|| {
+                ApplicationSchemas::try_from_lazy_entry("docs", &SCHEMA)
+                    .expect("register schema should be valid")
+            });
+            check_register_update(&SCHEMAS, $initial, $target);
+        }
+    };
+}
+
+register_update_test!(
+    publish_register_null_to_timestamp,
+    Timestamp,
+    NullableBasicValue::Null,
+    PrimitiveValue::Timestamp(1).into()
+);
+register_update_test!(
+    publish_register_null_to_binary,
+    Binary,
+    NullableBasicValue::Null,
+    PrimitiveValue::Binary(vec![1, 2, 3]).into()
+);
+register_update_test!(
+    publish_register_timestamp_to_timestamp,
+    Timestamp,
+    PrimitiveValue::Timestamp(1).into(),
+    PrimitiveValue::Timestamp(2).into()
+);
+register_update_test!(
+    publish_register_timestamp_to_null,
+    Timestamp,
+    PrimitiveValue::Timestamp(1).into(),
+    NullableBasicValue::Null
+);
+register_update_test!(
+    publish_register_null_to_string,
+    String,
+    NullableBasicValue::Null,
+    "updated".into()
+);
 
 #[test]
 fn publish_changes_persists_applied_update_and_snapshot_state() {

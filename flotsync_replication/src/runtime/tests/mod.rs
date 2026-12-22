@@ -215,7 +215,14 @@ use flotsync_core::{
     membership::GroupMembers,
     versions::{PureVersionVector, UpdateId, VersionVector},
 };
-use flotsync_data_types::{Field, RowOperations, RowValues, Schema, TableOperations};
+use flotsync_data_types::{
+    Field,
+    NullableBasicValue,
+    RowOperations,
+    RowValues,
+    Schema,
+    TableOperations,
+};
 use flotsync_io::test_support::{
     ReservedSocketKind,
     ReservedSocketLease,
@@ -1553,8 +1560,18 @@ struct CapturedDataChange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedRowChange {
-    Upsert { row_id: RowId, title: String },
-    Delete { row_id: RowId },
+    Upsert {
+        row_id: RowId,
+        title: String,
+    },
+    /// Captures the exact projected value of the single-field register fixtures.
+    Register {
+        row_id: RowId,
+        value: NullableBasicValue,
+    },
+    Delete {
+        row_id: RowId,
+    },
 }
 
 enum CapturedPendingGroupEvent {
@@ -1572,12 +1589,19 @@ impl CapturedRowChange {
     fn capture(change: RowChange) -> Result<Self, ListenerError> {
         match change.change {
             RowChangeKind::Upsert { row_id, row, .. } => {
-                let title = row
-                    .get_field_value::<str>("title")
-                    .boxed()
-                    .context(ListenerExternalSnafu)?
-                    .into_owned();
-                Ok(Self::Upsert { row_id, title })
+                if let Some(value) = row.get_value("v") {
+                    Ok(Self::Register {
+                        row_id,
+                        value: value.into_owned(),
+                    })
+                } else {
+                    let title = row
+                        .get_field_value::<str>("title")
+                        .boxed()
+                        .context(ListenerExternalSnafu)?
+                        .into_owned();
+                    Ok(Self::Upsert { row_id, title })
+                }
             }
             RowChangeKind::Delete { row_id } => Ok(Self::Delete { row_id }),
         }

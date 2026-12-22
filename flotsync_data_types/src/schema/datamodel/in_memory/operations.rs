@@ -780,10 +780,6 @@ where
 /// Derive the operation needed to reach a local field target.
 ///
 /// Returns `Ok(None)` when the requested value needs no operation.
-#[allow(
-    clippy::too_many_lines,
-    reason = "This operation builder deliberately keeps the public target-value to concrete CRDT operation mapping in one exhaustive match."
-)]
 fn build_field_operation<OperationId>(
     schema_field: &Field,
     current_value: &InMemoryFieldState<OperationId>,
@@ -796,358 +792,9 @@ where
 {
     let field_name = schema_field.name.as_str();
     match (current_value, target_value) {
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::String(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_string(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::UInt(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_uint(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Int(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_int(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Byte(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_byte(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Float(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_float(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Boolean(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_boolean(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Binary(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_binary(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Date(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_date(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Timestamp(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_timestamp(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::StringArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_string_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::UIntArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_uint_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::IntArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_int_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::ByteArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_byte_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::FloatArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_float_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::BooleanArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_boolean_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::BinaryArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_binary_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::DateArray(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_date_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::TimestampArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_timestamp_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableString(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_string(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableUInt(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_uint(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableInt(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_int(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableByte(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_byte(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableFloat(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_float(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBoolean(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_boolean(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBinary(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_binary(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableDate(current)),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_date(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableTimestamp(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_timestamp(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableStringArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_string_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableUIntArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_uint_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableIntArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_int_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableByteArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_byte_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableFloatArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_float_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBooleanArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_boolean_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBinaryArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_binary_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableDateArray(
-                current,
-            )),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_date_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(
-                LinearLatestValueWinsState::NullableTimestampArray(current),
-            ),
-            FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_timestamp_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
+        (InMemoryFieldState::LatestValueWins(current), FieldTargetValue::NullableBasic(target)) => {
+            Ok(build_lww_operation(current, target, operation_id))
+        }
         (InMemoryFieldState::LinearString(current), FieldTargetValue::String(target)) => {
             if current.to_string() == target {
                 return Ok(None);
@@ -1307,32 +954,83 @@ fn finite_state_target_index(
     })
 }
 
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "The helper shares the operation-result shape used by neighbouring builders and call sites."
-)]
-fn build_lww_operation<OperationId, T>(
-    current: &LinearLatestValueWins<IdWithIndex<OperationId>, T>,
-    target: T,
+/// Builds a register update from a validated target.
+///
+/// Returns `Some(operation)` when the target differs from the current projection and
+/// `None` when they match. The target carries its schema tag because the same Rust
+/// type can represent different schema types, such as timestamps and integers.
+fn build_lww_operation<OperationId>(
+    current: &LinearLatestValueWinsState<OperationId>,
+    target: NullableBasicValue,
     operation_id: OperationId,
-) -> crate::OperationResult<Option<UpdateOperation<IdWithIndex<OperationId>, NullableBasicValue>>>
+) -> Option<OperationValue<OperationId>>
 where
     OperationId:
         Clone + fmt::Debug + fmt::Display + PartialEq + Eq + Hash + PartialOrd + Ord + 'static,
-    T: Clone + fmt::Debug + PartialEq,
-    NullableBasicValue: From<T>,
 {
-    if current.content() == &target {
-        Ok(None)
+    use LinearLatestValueWinsState as State;
+
+    if current.project_value() == target.as_ref() {
+        None
     } else {
-        let indexed_operation_id = IdWithIndex::zero(operation_id);
-        let operation = current.update_operation(indexed_operation_id, target);
-        Ok(Some(UpdateOperation {
-            id: operation.id,
-            pred: operation.pred,
-            succ: operation.succ,
-            value: operation.value.into(),
-        }))
+        let id = IdWithIndex::zero(operation_id);
+        let operation = match current {
+            State::String(register) => register.update_operation_with_payload(id, target),
+            State::UInt(register) => register.update_operation_with_payload(id, target),
+            State::Int(register) | State::Timestamp(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::Byte(register) => register.update_operation_with_payload(id, target),
+            State::Float(register) => register.update_operation_with_payload(id, target),
+            State::Boolean(register) => register.update_operation_with_payload(id, target),
+            State::Binary(register) | State::ByteArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::Date(register) => register.update_operation_with_payload(id, target),
+            State::StringArray(register) => register.update_operation_with_payload(id, target),
+            State::UIntArray(register) => register.update_operation_with_payload(id, target),
+            State::IntArray(register) | State::TimestampArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::FloatArray(register) => register.update_operation_with_payload(id, target),
+            State::BooleanArray(register) => register.update_operation_with_payload(id, target),
+            State::BinaryArray(register) => register.update_operation_with_payload(id, target),
+            State::DateArray(register) => register.update_operation_with_payload(id, target),
+            State::NullableString(register) => register.update_operation_with_payload(id, target),
+            State::NullableUInt(register) => register.update_operation_with_payload(id, target),
+            State::NullableInt(register) | State::NullableTimestamp(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableByte(register) => register.update_operation_with_payload(id, target),
+            State::NullableFloat(register) => register.update_operation_with_payload(id, target),
+            State::NullableBoolean(register) => register.update_operation_with_payload(id, target),
+            State::NullableBinary(register) | State::NullableByteArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableDate(register) => register.update_operation_with_payload(id, target),
+            State::NullableStringArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableUIntArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableIntArray(register) | State::NullableTimestampArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableFloatArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableBooleanArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableBinaryArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableDateArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+        };
+        Some(OperationValue::LatestValueWins(operation))
     }
 }
 

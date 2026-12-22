@@ -1,0 +1,9 @@
+id = "01a2791b-5979-7841-aace-03d900431796"
+ref = "flotsync-hqx"
+title = "Restrict epoch_change policy to migrations with unchanged membership"
+body = "Review ReplicationRuntimeComponent::migration_policy_decision_for_members. It starts every decision with epoch_change, so AutoReject for unchanged membership rejects even a pure addition configured as AutoAccept. AskListener likewise prevents automatic acceptance. Use epoch_change only when there are no supported membership differences. For additions and removals combine only the applicable policies using most_restrictive. Test unchanged membership, addition, removal and mixed changes with restrictive epoch_change settings. Discovered during maintain-rs-m5t.11.11."
+status = "open"
+type = "bug"
+priority = 0
+created_at = "2026-12-15T09:49:25.241156Z"
+updated_at = "2026-12-15T09:49:25.241156Z"
