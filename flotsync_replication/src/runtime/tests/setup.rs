@@ -1,7 +1,7 @@
 //! Group setup and security-bootstrap scenarios.
 
 use super::*;
-use crate::api::security::PermittedKeySelectionFailure;
+use crate::api::{ErrorOperation, security::PermittedKeySelectionFailure};
 
 #[test]
 fn create_group_rejects_missing_permitted_keys_without_storing_group() {
@@ -23,34 +23,27 @@ fn create_group_rejects_missing_permitted_keys_without_storing_group() {
     }))
     .expect_err("missing permitted keys should reject group creation");
 
-    match error {
-        ApiError::OperationFailed {
-            source: ApiOperationFailure::ApiExternal { source },
-        } => match source.downcast_ref::<CreateGroupError>() {
-            Some(CreateGroupError::Security { source }) => {
-                assert!(
-                    matches!(
-                        source.as_ref(),
-                        DeliverySecurityError::SecurityStore {
-                            source: SecurityStoreError::PermittedKeySelection {
-                                source: PermittedKeySelectionFailure::NoPermittedKey {
-                                    member_id,
-                                    authority_scope: AuthorityScope::ReplicationRuntime,
-                                    denial_reasons,
-                                },
-                            },
-                        }
-                            if member_id == &bob_member
-                                && denial_reasons == &[PermissionDenialReason::MissingKeyMaterial]
-                    ),
-                    "unexpected security source: {source:?}"
-                );
-            }
-            other => panic!("unexpected create-group error source: {other:?}"),
-        },
-        other => panic!("unexpected API error: {other:?}"),
-    }
-    assert!(load_persisted_groups(store.as_ref()).is_empty());
+    let source = creation_failure(error);
+    assert!(matches!(
+        &source,
+        CreateGroupFailure::KeySelection {
+            source: PermittedKeySelectionFailure::NoPermittedKey {
+                member_id,
+                authority_scope: AuthorityScope::ReplicationRuntime,
+                denial_reasons,
+            },
+        } if member_id == &bob_member && denial_reasons == &[PermissionDenialReason::MissingKeyMaterial]
+    ));
+    assert_eq!(source.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(
+        source.classification(),
+        ErrorClassification::UNKNOWN
+            .with_operation(ErrorOperation::CreateGroup)
+            .with_scope(ErrorScope::Record)
+            .with_class(ErrorClass::ConflictingState)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+    assert_no_group_created(&runtime, store.as_ref());
 }
 
 #[test]

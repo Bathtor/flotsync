@@ -301,6 +301,8 @@ define_error_dimension! {
         ReadRows => "RX",
         /// Query a group member's observed version vector.
         RequestSummary => "QX",
+        /// Create a new replication group.
+        CreateGroup => "GX",
         /// Respond to a pending group invitation or migration proposal.
         RespondToGroupDecision => "DX",
         /// Read or update local public key state.

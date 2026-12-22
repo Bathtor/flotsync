@@ -11,25 +11,22 @@ use super::{
     config_keys,
     errors::{
         AcceptMigrationError,
-        BuildGroupSetupSnafu,
         ChangeGroupMembershipError,
+        CommitGroupSnafu,
         ConflictingExistingGroupSnafu,
-        CreateGroupError,
-        CreatorNotInMembersSnafu,
-        EmptyGroupNameSnafu,
         GroupActivationError,
+        GroupCreationInstallContext,
+        GroupCreationSetupContext,
         GroupInstallError,
         GroupLifecycleTransitionError,
+        GroupSetupError,
         InboundDeliveryError,
         InboundFailureAction,
-        InvalidMembersSnafu,
-        LocalMemberMissingSnafu,
         PendingGroupActivationResumeSnafu,
         PublishContext,
         PublishStoreContext,
         ReplayPendingDecisionSnafu,
         RuntimeStartupError,
-        SecuritySnafu,
         StoreGroupSnafu,
         StoreStartupSnafu,
         SummaryStoreAccessSnafu,
@@ -37,6 +34,7 @@ use super::{
         activation,
         change_membership,
         group_lifecycle,
+        group_setup_error,
         inbound,
     },
     group_state::SharedGroupState,
@@ -69,6 +67,8 @@ use crate::{
         BatchProvider,
         ChangeGroupMembershipRequest,
         CommitStatus,
+        CreateGroupError,
+        CreateGroupFailure,
         CreateGroupRequest,
         DataChangeLineage,
         DataChangeReadPosition,
@@ -132,7 +132,7 @@ use crate::{
         SummaryFailure,
         SummaryRequest,
         VecPageBatch,
-        api_operation_failure::ApiExternalSnafu,
+        create_group_failure,
         group_decision_failure,
         providers::VecRowProvider,
         security::{
@@ -308,7 +308,7 @@ pub enum ReplicationRuntimeMessage {
     /// Ask one group member for its current group version vector.
     RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
     /// Create one new fixed-membership group through the component interface.
-    CreateGroup(Ask<CreateGroupRequest, Result<GroupId, ApiError>>),
+    CreateGroup(Ask<CreateGroupRequest, Result<GroupId, CreateGroupError>>),
     /// Request one group-membership change through the component interface.
     ChangeGroupMembership(Ask<ChangeGroupMembershipRequest, Result<MigrationId, ApiError>>),
     /// Resolve one listener-mediated pending group decision through the component.
@@ -1201,7 +1201,7 @@ impl ReplicationRuntimeComponent {
         transaction
             .commit()
             .await
-            .context(StoreGroupSnafu { group_id })?;
+            .context(CommitGroupSnafu { group_id })?;
         self.group_memberships.replace(next_group_state);
         Ok(persisted_group)
     }
@@ -1603,12 +1603,11 @@ impl ReplicationRuntimeComponent {
         }
     }
 
-    /// Validate one create-group request and derive the canonical persisted
-    /// group record that should be written if the request succeeds.
+    /// Validate creation input and allocate the ID used to prepare the new group.
     fn prepare_created_group(
         &self,
         req: CreateGroupRequest,
-    ) -> Result<PreparedCreatedGroup, CreateGroupError> {
+    ) -> Result<PreparedCreatedGroup, CreateGroupFailure> {
         let CreateGroupRequest {
             group_name,
             message,
@@ -1618,17 +1617,11 @@ impl ReplicationRuntimeComponent {
         let group_name = group_name.map(|name| name.trim().to_owned());
         ensure!(
             group_name.as_ref().is_none_or(|name| !name.is_empty()),
-            EmptyGroupNameSnafu
+            create_group_failure::EmptyGroupNameSnafu
         );
         let requested_members = creator_first_member_order(members, &self.local_member)?;
-        let members =
-            GroupMembers::from_ordered_members(requested_members).context(InvalidMembersSnafu)?;
-        ensure!(
-            members.contains(&self.local_member),
-            LocalMemberMissingSnafu {
-                local_member: self.local_member.clone(),
-            }
-        );
+        let members = GroupMembers::from_ordered_members(requested_members)
+            .context(create_group_failure::InvalidMembersSnafu)?;
 
         Ok(PreparedCreatedGroup {
             group_id: GroupId::new_random(),
@@ -1647,17 +1640,22 @@ impl ReplicationRuntimeComponent {
         )
     }
 
+    /// Prepare a store-encrypted group secret and the setup message for bootstrap recipients.
+    ///
+    /// The setup message carries full public key bundles up to and including the configured
+    /// member-count limit. Larger groups carry key fingerprints.
     pub(super) async fn prepare_group_setup(
         security: &DeliverySecurity,
         max_inline_public_key_bundles: usize,
         group_id: GroupId,
         members: &GroupMembers,
-    ) -> Result<PreparedGroupSetup, CreateGroupError> {
-        let group_key = DeliverySecurity::generate_group_key().context(SecuritySnafu)?;
+    ) -> Result<PreparedGroupSetup, GroupSetupError> {
+        let group_key =
+            DeliverySecurity::generate_group_key().context(group_setup_error::SecuritySnafu)?;
         let public_keys = security
             .public_keys_for_members(members)
             .await
-            .context(SecuritySnafu)?;
+            .context(group_setup_error::SecuritySnafu)?;
         let inline_public_bundles = members.len() <= max_inline_public_key_bundles;
         let setup_member_keys = public_keys.map_values(|public_keys| {
             if inline_public_bundles {
@@ -1668,42 +1666,18 @@ impl ReplicationRuntimeComponent {
         });
         let security_material = security
             .seal_group_secret(group_id.0, &group_key)
-            .context(SecuritySnafu)?;
+            .context(group_setup_error::SecuritySnafu)?;
         let group_setup = GroupSetupMessage::new(
             members.ordered_members(),
             setup_member_keys,
             GROUP_CIPHER_SUITE_CHACHA20_POLY1305,
             GroupSetupKey::from_group_key(group_key),
         )
-        .context(BuildGroupSetupSnafu)?;
+        .context(group_setup_error::BuildGroupSetupSnafu)?;
         Ok(PreparedGroupSetup {
             security_material,
             group_setup: Arc::new(group_setup),
         })
-    }
-
-    /// Translate group-bootstrap preparation errors into membership-change failures.
-    fn map_create_group_error(error: CreateGroupError) -> ChangeGroupMembershipError {
-        match error {
-            CreateGroupError::EmptyGroupName => ChangeGroupMembershipError::EmptyGroupName,
-            CreateGroupError::LocalMemberMissing { local_member } => {
-                ChangeGroupMembershipError::LocalMemberMissing { local_member }
-            }
-            CreateGroupError::CreatorNotInMembers { creator } => {
-                ChangeGroupMembershipError::LocalMemberMissing {
-                    local_member: creator,
-                }
-            }
-            CreateGroupError::InvalidMembers { source } => {
-                ChangeGroupMembershipError::InvalidMembers { source }
-            }
-            CreateGroupError::Security { source } => {
-                ChangeGroupMembershipError::Security { source }
-            }
-            CreateGroupError::BuildGroupSetup { source } => {
-                ChangeGroupMembershipError::BuildGroupSetup { source }
-            }
-        }
     }
 
     /// Compute canonical proposed membership and outbound recipient classifications.
@@ -1814,8 +1788,7 @@ impl ReplicationRuntimeComponent {
             new_group_id,
             &proposed_change.proposed_members,
         )
-        .await
-        .map_err(Self::map_create_group_error)?;
+        .await?;
         let migration_id = MigrationId {
             old_group_id,
             new_group_id,
@@ -3537,20 +3510,64 @@ impl ReplicationRuntimeComponent {
         Handled::OK
     }
 
-    /// Persist and install a prepared local group, notify the application, and invite peers.
-    async fn complete_group_creation(
+    /// Create a local group, initiate its invitations and await its introduction to the listener.
+    async fn create_local_group(
         &mut self,
-        group_id: GroupId,
-        record: ReplicationGroupRecord,
-        group_setup: &GroupSetupMessage,
-        invitation_payload: &bytes::Bytes,
-    ) -> Result<GroupId, ApiError> {
+        request: CreateGroupRequest,
+    ) -> Result<GroupId, CreateGroupFailure> {
+        let PreparedCreatedGroup {
+            group_id,
+            group_name,
+            message,
+            members,
+            group_schema,
+        } = self.prepare_created_group(request)?;
+        let PreparedGroupSetup {
+            security_material,
+            group_setup,
+        } = Self::prepare_group_setup(
+            &self.security,
+            self.max_inline_bootstrap_public_key_bundles,
+            group_id,
+            &members,
+        )
+        .await
+        .context(GroupCreationSetupContext)?;
+        let preparation = create_group_failure::PreparationSnafu {
+            source_classification: None,
+        };
+        let member_keys =
+            GroupMemberKeys::from_ordered_member_keys(group_setup.ordered_member_key_ids())
+                .boxed()
+                .context(preparation)?;
+        let invitation = GroupInvitation::new_creation(
+            group_id,
+            group_setup.members().to_vec(),
+            group_schema.clone(),
+            InitialSnapshot::Empty,
+            group_name.clone(),
+            message,
+        );
+        let invitation_message =
+            GroupInvitationMessage::try_new(invitation, Arc::clone(&group_setup))
+                .boxed()
+                .context(preparation)?;
+        let invitation_payload =
+            RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
+        let record = self.build_replication_group_record(
+            group_id,
+            group_name,
+            member_keys,
+            group_schema,
+            security_material,
+        );
         let persisted_group = self
             .store_new_replication_group(record)
             .await
-            .map_err(ApiError::from_store_classification_source)?;
+            .context(GroupCreationInstallContext)?;
+        self.submit_group_creation_invitation_messages(group_id, &group_setup, &invitation_payload);
         let read_token =
-            GroupReadToken::from_group_version(group_id, persisted_group.version_vector.clone());
+            GroupReadToken::from_group_version(group_id, persisted_group.version_vector);
         notify_listener_data_change(
             self.listener.clone(),
             DataChangeLineage::GroupIntroduced,
@@ -3560,90 +3577,20 @@ impl ReplicationRuntimeComponent {
             },
         )
         .await
-        .boxed()
-        .context(ApiExternalSnafu)?;
-        self.submit_group_creation_invitation_messages(group_id, group_setup, invitation_payload);
+        .context(create_group_failure::ListenerSnafu { group_id })?;
         Ok(group_id)
     }
 
     fn handle_create_group(
         &mut self,
-        ask: Ask<CreateGroupRequest, Result<GroupId, ApiError>>,
+        ask: Ask<CreateGroupRequest, Result<GroupId, CreateGroupError>>,
     ) -> HandlerResult {
-        let (promise, req) = ask.take();
-        let created_group = self.prepare_created_group(req);
-        let created_group = match created_group {
-            Ok(created_group) => created_group,
-            Err(error) => {
-                let reply = Err(ApiError::from_store_classification_source(error));
-                reply_api(self.log(), promise, reply);
-                return Handled::OK;
-            }
-        };
-        let PreparedCreatedGroup {
-            group_id,
-            group_name,
-            message,
-            members,
-            group_schema,
-        } = created_group;
+        let (promise, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
-            let prepared_setup = Self::prepare_group_setup(
-                &async_self.security,
-                async_self.max_inline_bootstrap_public_key_bundles,
-                group_id,
-                &members,
-            )
-            .await;
-            let prepared_setup = match prepared_setup {
-                Ok(prepared_setup) => prepared_setup,
-                Err(error) => {
-                    let reply = Err(ApiError::from_store_classification_source(error));
-                    reply_api(async_self.log(), promise, reply);
-                    return Handled::OK;
-                }
-            };
-            let member_keys = match GroupMemberKeys::from_ordered_member_keys(
-                prepared_setup.group_setup.ordered_member_key_ids(),
-            ) {
-                Ok(member_keys) => member_keys,
-                Err(source) => {
-                    let error = CreateGroupError::InvalidMembers { source };
-                    let reply = Err(ApiError::from_store_classification_source(error));
-                    reply_api(async_self.log(), promise, reply);
-                    return Handled::OK;
-                }
-            };
-            let invitation = GroupInvitation::new_creation(
-                group_id,
-                prepared_setup.group_setup.members().to_vec(),
-                group_schema.clone(),
-                InitialSnapshot::Empty,
-                group_name.clone(),
-                message.clone(),
-            );
-            let invitation_message = GroupInvitationMessage::try_new(
-                invitation,
-                Arc::clone(&prepared_setup.group_setup),
-            )
-            .expect("created-group invitation members match prepared group setup");
-            let invitation_payload =
-                RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
-            let record = async_self.build_replication_group_record(
-                group_id,
-                group_name,
-                member_keys,
-                group_schema,
-                prepared_setup.security_material,
-            );
             let reply = async_self
-                .complete_group_creation(
-                    group_id,
-                    record,
-                    &prepared_setup.group_setup,
-                    &invitation_payload,
-                )
-                .await;
+                .create_local_group(request)
+                .await
+                .map_err(ApiError::from);
             reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
@@ -4237,7 +4184,7 @@ mod tests {
 
         assert_matches!(
             error,
-            CreateGroupError::CreatorNotInMembers {
+            CreateGroupFailure::CreatorNotInMembers {
                 creator: rejected_creator,
             } if rejected_creator == creator
         );

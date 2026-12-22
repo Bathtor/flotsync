@@ -205,6 +205,7 @@ impl<E: StdError + 'static> ApiError<E> {
         match classification.map(|classification| classification.operation) {
             Some(ErrorOperation::Publish) => "Publication was not submitted: ",
             Some(ErrorOperation::RequestSummary) => "Summary request was not submitted: ",
+            Some(ErrorOperation::CreateGroup) => "Group creation was not submitted: ",
             _ => "",
         }
     }
@@ -217,6 +218,9 @@ impl<E: StdError + 'static> ApiError<E> {
             }
             ErrorOperation::RequestSummary => {
                 "The dispatched summary request did not return a runtime reply."
+            }
+            ErrorOperation::CreateGroup => {
+                "Group creation outcome is unknown: The dispatched request did not return a reply. Reload and reconcile from the store before creating again."
             }
             ErrorOperation::RespondToGroupDecision => {
                 "Group decision outcome is unknown: The dispatched response did not return a runtime reply. It may have committed."

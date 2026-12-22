@@ -8,9 +8,13 @@ use crate::api::{
     GroupDecisionError,
     GroupDecisionFailure,
 };
+use flotsync_core::membership::GroupMembersError;
 use flotsync_utils::FutureResult;
 use kompact::prelude::Fulfillable;
 use std::collections::HashMap;
+
+const CREATE_GROUP_CLASSIFICATION: ErrorClassification =
+    ErrorClassification::UNKNOWN.with_operation(ErrorOperation::CreateGroup);
 
 #[test]
 fn runtime_group_state_projection_rejects_duplicate_group_ids() {
@@ -373,6 +377,188 @@ fn create_group_proceeds_without_a_reply_observer() {
     assert_eq!(tokens.len(), 1);
     let group = load_persisted_group(store.as_ref(), tokens[0].group_id());
     assert_eq!(group.group_name.as_deref(), Some("unobserved group"));
+    let groups = runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group.group_id).is_some());
+}
+
+#[test]
+fn create_group_distinguishes_pre_commit_failure_from_commit_uncertainty() {
+    let local_member = alice_member();
+    let fixture = load_failing_runtime_fixture(
+        app_alice_id(),
+        local_member.clone(),
+        ApplicationSchemas::EMPTY,
+    );
+    let request = CreateGroupRequest {
+        group_name: Some("creation outcome".to_owned()),
+        members: vec![local_member],
+        ..Default::default()
+    };
+    let store_classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Transaction)
+        .with_class(ErrorClass::ConcurrentAccess)
+        .with_resolution(ErrorResolution::Retry);
+    fixture
+        .store
+        .fail_after_next_group_insert(store_classification);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(request.clone()))
+            .expect_err("the insert should report an error"),
+    );
+    assert!(
+        matches!(&failure, CreateGroupFailure::StoreAccess { source } if
+            source.classification() == store_classification
+        )
+    );
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(
+        failure.classification(),
+        store_classification.with_operation(ErrorOperation::CreateGroup)
+    );
+    assert_no_group_created(&fixture.runtime, fixture.store.as_ref());
+
+    fixture
+        .store
+        .fail_after_next_commit_with(store_classification);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(request))
+            .expect_err("the commit should report an error"),
+    );
+    let CreateGroupFailure::CommitUncertain { group_id, source } = &failure else {
+        panic!("expected commit uncertainty, got {failure:?}");
+    };
+    let group_id = *group_id;
+    assert_eq!(source.classification(), store_classification);
+    assert_eq!(
+        failure.status(),
+        GroupCreationStatus::CreationUncertain { group_id }
+    );
+    assert_eq!(
+        failure.classification(),
+        CREATE_GROUP_CLASSIFICATION
+            .with_scope(ErrorScope::Request)
+            .with_class(store_classification.class)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+    assert_eq!(fixture.listener.captured_data_changes(), []);
+    let persisted = load_persisted_group(fixture.store.as_ref(), group_id);
+    assert_eq!(persisted.group_name.as_deref(), Some("creation outcome"));
+    let groups = fixture
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group_id).is_none());
+
+    wait_for_test_reply(fixture.runtime.shutdown()).expect("original runtime should shut down");
+    let restarted = load_runtime(runtime_builder(
+        app_alice_id(),
+        fixture.store.clone(),
+        Arc::new(ListenerStub::default()),
+    ));
+    let groups = restarted
+        .group_state()
+        .expect("reloaded group state should be available");
+    assert!(groups.group(&group_id).is_some());
+    wait_for_test_reply(restarted.shutdown()).expect("reloaded runtime should shut down");
+}
+
+#[test]
+fn create_group_reports_live_state_preparation_failure_before_commit() {
+    let local_member = alice_member();
+    let fixture = load_failing_runtime_fixture(
+        app_alice_id(),
+        local_member.clone(),
+        ApplicationSchemas::EMPTY,
+    );
+    let duplicate_record = inactive_group_record(
+        GroupId(Uuid::from_u128(40)),
+        vec![local_member.clone()],
+        GroupSchema::default(),
+    );
+    fixture
+        .store
+        .override_loaded_groups(vec![duplicate_record.clone(), duplicate_record]);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+            members: vec![local_member],
+            ..Default::default()
+        }))
+        .expect_err("invalid group projection should prevent creation"),
+    );
+    assert!(matches!(failure, CreateGroupFailure::Installation { .. }));
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(failure.classification(), CREATE_GROUP_CLASSIFICATION);
+    assert_eq!(fixture.listener.captured_data_changes(), []);
+    assert_no_group_created(&fixture.runtime, fixture.sqlite_owner.as_ref());
+}
+
+#[test]
+fn create_group_invites_before_listener_reply_and_reports_created_on_rejection() {
+    let (_endpoint_lease, [alice, bob]) = load_mutually_trusted_runtime_mesh(&[
+        (app_alice_id(), alice_member()),
+        (app_bob_id(), bob_member()),
+    ]);
+    alice
+        .runtime
+        .wait_for_direct_peer_route_for_test(&bob.local_member);
+    let request = CreateGroupRequest {
+        members: vec![alice.local_member.clone(), bob.local_member.clone()],
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    };
+    alice.listener.reject_next_data_change();
+    let release = alice.listener.pause_next_data_change();
+    let mut reply = std::pin::pin!(alice.runtime.create_group(request.clone()));
+    alice.listener.wait_for_data_change_count(1);
+    let tokens = alice.listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    let initial_token = &tokens[0];
+    let group_id = initial_token.group_id();
+    let persisted = load_persisted_group(alice.store.as_ref(), group_id);
+    assert_eq!(initial_token.version(), &persisted.version_vector);
+    let groups = alice
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group_id).is_some());
+    assert_eq!(
+        alice.listener.captured_data_change_lineages(),
+        [DataChangeLineage::GroupIntroduced]
+    );
+    accept_one_creation_invitation(&bob.listener, group_id, &request.members);
+    assert!(reply.as_mut().now_or_never().is_none());
+    release
+        .fulfil(())
+        .expect("listener callback should be waiting");
+
+    let failure = creation_failure(wait_for_test_reply(reply).expect_err("listener should reject"));
+    assert!(matches!(
+        failure,
+        CreateGroupFailure::Listener {
+            source: ListenerError::Rejected { .. },
+            ..
+        }
+    ));
+    assert_eq!(failure.status(), GroupCreationStatus::Created { group_id });
+    assert_eq!(
+        failure.classification(),
+        CREATE_GROUP_CLASSIFICATION
+            .with_scope(ErrorScope::ApplicationView)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+
+    let second_id = wait_for_test_reply(alice.runtime.create_group(request))
+        .expect("repeating the request should create a separate group");
+    assert_ne!(second_id, group_id);
+    let groups = alice
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group_id).is_some());
+    assert!(groups.group(&second_id).is_some());
+    assert_eq!(load_persisted_groups(alice.store.as_ref()).len(), 2);
 }
 
 #[test]
@@ -531,24 +717,16 @@ fn create_group_rejects_empty_name_after_trimming() {
     }))
     .expect_err("empty-after-trim name should fail");
 
-    match error {
-        ApiError::OperationFailed {
-            source: ApiOperationFailure::ApiExternal { source },
-        } => {
-            assert!(matches!(
-                source.downcast_ref::<CreateGroupError>(),
-                Some(CreateGroupError::EmptyGroupName)
-            ));
-        }
-        error => panic!("unexpected API error: {error:?}"),
-    }
-    assert!(load_persisted_groups(store.as_ref()).is_empty());
+    let failure = creation_failure(error);
+    assert!(matches!(failure, CreateGroupFailure::EmptyGroupName));
+    assert_invalid_creation_request(&failure);
+    assert_no_group_created(&runtime, store.as_ref());
 }
 
 #[test]
 fn create_group_default_is_rejected_as_incomplete() {
     let alice_member = alice_member();
-    let store = sqlite_store(alice_member);
+    let store = sqlite_store(alice_member.clone());
     let builder = runtime_builder(
         app_alice_id(),
         store.clone(),
@@ -558,16 +736,41 @@ fn create_group_default_is_rejected_as_incomplete() {
 
     let error = wait_for_test_reply(runtime.create_group(CreateGroupRequest::default()))
         .expect_err("default request should be incomplete");
-    match error {
-        ApiError::OperationFailed {
-            source: ApiOperationFailure::ApiExternal { source },
-        } => assert!(matches!(
-            source.downcast_ref::<CreateGroupError>(),
-            Some(CreateGroupError::CreatorNotInMembers { .. })
-        )),
-        error => panic!("unexpected API error: {error:?}"),
-    }
-    assert!(load_persisted_groups(store.as_ref()).is_empty());
+    let failure = creation_failure(error);
+    assert!(matches!(
+        &failure,
+        CreateGroupFailure::CreatorNotInMembers { creator } if creator == &alice_member
+    ));
+    assert_invalid_creation_request(&failure);
+    assert_no_group_created(&runtime, store.as_ref());
+}
+
+#[test]
+fn create_group_rejects_duplicate_members() {
+    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let member = fixture.local_member.clone();
+    let error = wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+        members: vec![member.clone(), member.clone()],
+        ..Default::default()
+    }))
+    .expect_err("duplicate members should be rejected");
+    let failure = creation_failure(error);
+    assert!(matches!(&failure, CreateGroupFailure::InvalidMembers {
+        source: GroupMembersError::DuplicateMember { member: duplicate },
+    } if duplicate == &member));
+    assert_invalid_creation_request(&failure);
+    assert_no_group_created(&fixture.runtime, fixture.store.as_ref());
+}
+
+fn assert_invalid_creation_request(failure: &CreateGroupFailure) {
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(
+        failure.classification(),
+        CREATE_GROUP_CLASSIFICATION
+            .with_scope(ErrorScope::Request)
+            .with_class(ErrorClass::InvalidRequest)
+            .with_resolution(ErrorResolution::CorrectRequest)
+    );
 }
 
 #[test]

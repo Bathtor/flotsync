@@ -425,7 +425,7 @@ impl ChecklistRepl {
             .replication
             .create_group(request)
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::GroupCreationSnafu)?;
         self.repair_default_group()?;
         let drain_report = self.drain_listener_queue(dialog)?;
         self.write_reconciliation_follow_up(dialog, &drain_report)?;

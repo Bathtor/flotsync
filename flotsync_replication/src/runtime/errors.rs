@@ -1,5 +1,6 @@
 use crate::{
     api::{
+        CreateGroupFailure,
         DatasetId,
         ErrorClassification,
         ErrorClassificationSource,
@@ -15,9 +16,11 @@ use crate::{
         RowId,
         StoreError,
         SummaryFailure,
+        create_group_failure,
     },
     codecs::messages::RuntimeMessageError,
     delivery::security::DeliverySecurityError,
+    security_store::SecurityStoreError,
 };
 use flotsync_core::{
     GroupId,
@@ -146,35 +149,101 @@ impl ErrorClassificationSource for AcceptMigrationError {
     }
 }
 
+/// Reports failures shared by creation and membership change during bootstrap preparation.
 #[derive(Debug, Snafu)]
-#[snafu(visibility(pub(super)))]
-pub(super) enum CreateGroupError {
-    #[snafu(display("Group name must not be empty after trimming."))]
-    EmptyGroupName,
-    #[snafu(display("Group members must include the local member {local_member}."))]
-    LocalMemberMissing { local_member: MemberIdentity },
-    #[snafu(display("Group creator {creator} must be included in the requested member list."))]
-    CreatorNotInMembers { creator: MemberIdentity },
-    #[snafu(display("Group member list is invalid: {source}"))]
-    InvalidMembers { source: GroupMembersError },
+#[snafu(visibility(pub(in crate::runtime)), module)]
+pub(super) enum GroupSetupError {
+    /// Key selection or cryptographic preparation failed.
     #[snafu(display("Failed to prepare secure group bootstrap material: {source}"))]
     Security {
         #[snafu(source(from(DeliverySecurityError, Box::new)))]
         source: Box<DeliverySecurityError>,
     },
+    /// The bootstrap material could not be represented in a group-setup message.
     #[snafu(display("Failed to build the group-setup runtime message: {source}"))]
     BuildGroupSetup { source: RuntimeMessageError },
 }
 
-impl ErrorClassificationSource for CreateGroupError {
-    fn error_classification(&self) -> Option<ErrorClassification> {
-        match self {
-            Self::Security { source } => source.error_classification(),
-            Self::EmptyGroupName
-            | Self::LocalMemberMissing { .. }
-            | Self::CreatorNotInMembers { .. }
-            | Self::InvalidMembers { .. }
-            | Self::BuildGroupSetup { .. } => None,
+impl From<GroupSetupError> for ChangeGroupMembershipError {
+    fn from(error: GroupSetupError) -> Self {
+        match error {
+            GroupSetupError::Security { source } => Self::Security { source },
+            GroupSetupError::BuildGroupSetup { source } => Self::BuildGroupSetup { source },
+        }
+    }
+}
+
+/// Translate shared bootstrap errors while exposing actionable sources to creation callers.
+pub(super) struct GroupCreationSetupContext;
+
+impl IntoError<CreateGroupFailure> for GroupCreationSetupContext {
+    type Source = GroupSetupError;
+
+    fn into_error(self, source: GroupSetupError) -> CreateGroupFailure {
+        use create_group_failure::{KeySelectionSnafu, PreparationSnafu, StoreAccessSnafu};
+
+        match source {
+            GroupSetupError::Security { source } => match *source {
+                DeliverySecurityError::SecurityStore {
+                    source: SecurityStoreError::PermittedKeySelection { source },
+                } => KeySelectionSnafu.into_error(source),
+                DeliverySecurityError::StoreAccess { source, location }
+                | DeliverySecurityError::SecurityStore {
+                    source: SecurityStoreError::StoreAccess { source, location },
+                } => {
+                    log::warn!("Group setup store access failed at {location}: {source}");
+                    StoreAccessSnafu.into_error(source)
+                }
+                DeliverySecurityError::SecurityStore {
+                    source: SecurityStoreError::InvalidKeyMaterial { source },
+                } => PreparationSnafu {
+                    source_classification: source.error_classification(),
+                }
+                .into_error(source.into()),
+                source => PreparationSnafu {
+                    source_classification: source.error_classification(),
+                }
+                .into_error(source.into()),
+            },
+            GroupSetupError::BuildGroupSetup { source } => PreparationSnafu {
+                source_classification: None,
+            }
+            .into_error(source.into()),
+        }
+    }
+}
+
+/// Add the allocated group ID only when the installation outcome is uncertain.
+pub(super) struct GroupCreationInstallContext;
+
+impl IntoError<CreateGroupFailure> for GroupCreationInstallContext {
+    type Source = GroupInstallError;
+
+    fn into_error(self, source: GroupInstallError) -> CreateGroupFailure {
+        use create_group_failure::{CommitUncertainSnafu, InstallationSnafu, StoreAccessSnafu};
+
+        match source {
+            GroupInstallError::StoreGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!(
+                    "Store access failed while installing group {group_id} at {location}: {source}"
+                );
+                StoreAccessSnafu.into_error(source)
+            }
+            GroupInstallError::CommitGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!(
+                    "Commit failed while installing group {group_id} at {location}: {source}"
+                );
+                CommitUncertainSnafu { group_id }.into_error(source)
+            }
+            source => InstallationSnafu.into_error(source.into()),
         }
     }
 }
@@ -229,6 +298,16 @@ pub(crate) enum GroupInstallError {
         #[snafu(implicit)]
         location: Location,
     },
+    /// The commit returned an error after the live group state was prepared.
+    #[snafu(display(
+        "Replication-store commit failed while installing group {group_id} at {location}: {source}"
+    ))]
+    CommitGroup {
+        group_id: GroupId,
+        source: StoreError,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[cfg(any(test, feature = "test-support"))]
     #[snafu(display("Test group {group_id} security material could not be prepared: {source}"))]
     TestGroupSecurity {
@@ -240,7 +319,9 @@ pub(crate) enum GroupInstallError {
 impl ErrorClassificationSource for GroupInstallError {
     fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreGroup { source, .. } => source.error_classification(),
+            Self::StoreGroup { source, .. } | Self::CommitGroup { source, .. } => {
+                source.error_classification()
+            }
             #[cfg(any(test, feature = "test-support"))]
             Self::TestGroupSecurity { source, .. } => source.error_classification(),
             Self::ConflictingExistingGroup { .. }
@@ -1014,22 +1095,34 @@ mod tests {
     }
 
     #[test]
-    fn runtime_and_delivery_security_wrappers_delegate_store_classification() {
-        let delivery_error = Err::<(), _>(test_store_error())
-            .context(crate::delivery::security::StoreAccessSnafu)
-            .expect_err("injected store failure should remain an error");
-        let create_error = Err::<(), _>(delivery_error)
-            .context(SecuritySnafu)
-            .expect_err("injected security failure should remain an error");
+    fn group_setup_preserves_store_classification_for_creation_and_membership_change() {
+        let setup_error = || {
+            Err::<(), _>(test_store_error())
+                .context(crate::delivery::security::StoreAccessSnafu)
+                .expect_err("injected store failure should remain an error")
+        };
+        let create_error = Err::<(), _>(setup_error())
+            .context(group_setup_error::SecuritySnafu)
+            .context(GroupCreationSetupContext)
+            .expect_err("group creation should preserve the store failure");
+        let membership_error = Err::<(), _>(setup_error())
+            .context(group_setup_error::SecuritySnafu)
+            .map_err(ChangeGroupMembershipError::from)
+            .expect_err("membership change should preserve the store failure");
+        let store_classification = test_store_error().classification();
 
+        assert!(
+            matches!(&create_error, CreateGroupFailure::StoreAccess { source } if
+                source.classification() == store_classification
+            )
+        );
         assert_eq!(
             create_error.error_classification(),
-            Some(
-                STORE_UNKNOWN
-                    .with_scope(ErrorScope::Connection)
-                    .with_class(ErrorClass::Unavailable)
-                    .with_resolution(ErrorResolution::WaitForResume)
-            )
+            Some(store_classification.with_operation(ErrorOperation::CreateGroup))
+        );
+        assert_eq!(
+            membership_error.error_classification(),
+            Some(store_classification)
         );
     }
 

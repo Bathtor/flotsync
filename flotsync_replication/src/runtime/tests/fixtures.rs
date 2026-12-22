@@ -3,6 +3,7 @@
 use super::*;
 use crate::api::{
     CommitStatus,
+    CreateGroupError,
     ErrorClassificationSource,
     ErrorOperation,
     PermissionDecision,
@@ -17,6 +18,25 @@ use itertools::Itertools;
 
 pub(super) type TestSqliteStore = SqliteStoreTestOwner<Arc<SqliteReplicationStore>>;
 pub(super) type TestDeliveryRuntimeHost = SqliteStoreTestOwner<DeliveryRuntimeHost>;
+
+/// Unwrap a creation failure reported by the runtime and check API classification forwarding.
+pub(super) fn creation_failure(error: CreateGroupError) -> CreateGroupFailure {
+    let classification = error.error_classification();
+    let ApiError::OperationFailed { source } = error else {
+        panic!("expected a creation operation failure, got {error:?}");
+    };
+    assert_eq!(classification, Some(source.classification()));
+    source
+}
+
+/// Check an initially empty runtime and its store after a failed creation.
+pub(super) fn assert_no_group_created(runtime: &ReplicationRuntime, store: &impl ReplicationStore) {
+    let groups = runtime
+        .group_state()
+        .expect("group state should be available");
+    assert_eq!(groups.groups().count(), 0);
+    assert_eq!(load_persisted_groups(store), []);
+}
 
 pub(super) fn docs_dataset_id() -> DatasetId {
     DatasetId::try_from_static("docs").expect("dataset id should be valid")

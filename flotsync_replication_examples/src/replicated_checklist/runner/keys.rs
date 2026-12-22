@@ -253,7 +253,10 @@ mod tests {
             panic!("checklist key tests must not request summaries")
         }
 
-        fn create_group(&self, _request: CreateGroupRequest) -> FutureResult<GroupId, ApiError> {
+        fn create_group(
+            &self,
+            _request: CreateGroupRequest,
+        ) -> FutureResult<GroupId, CreateGroupError> {
             panic!("checklist key tests must not create groups")
         }
 

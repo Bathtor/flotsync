@@ -3,7 +3,6 @@ use super::{
     component::ReplicationRuntimeComponent,
     errors::{
         ChangeGroupMembershipError,
-        CreateGroupError,
         GroupInstallError,
         InboundDeliveryError,
         RuntimeStartupError,
@@ -51,6 +50,7 @@ use crate::{
         ApplicationSchemas,
         AuthorityScope,
         ChangeGroupMembershipRequest,
+        CreateGroupFailure,
         CreateGroupRequest,
         DataChangeLineage,
         DatasetId,
@@ -68,6 +68,7 @@ use crate::{
         ErrorClassification,
         ErrorResolution,
         ErrorScope,
+        GroupCreationStatus,
         GroupDatasetSchemaRef,
         GroupInvitation,
         GroupInvitationPolicy,
@@ -192,7 +193,7 @@ use crate::{
         shared::MessageId,
     },
     provision_local_identity,
-    security_store::{SecurityStore, SecurityStoreError},
+    security_store::SecurityStore,
     store::{SqliteTextPageContinuation, SqliteUpdatePageContinuation},
     test_support::{
         SqliteStoreTestOwner,
@@ -406,6 +407,9 @@ enum CommitReplyFault {
 /// Shared failure controls consulted by the store and its delegated transactions.
 #[derive(Default)]
 struct FailingStoreControlState {
+    /// This injects an error after staging the next group insert. The insert consumes the
+    /// fault when attempted. It is absent when no insert fault is scheduled.
+    group_insert_failure: Option<ErrorClassification>,
     fail_next_apply_dataset_row_patch: Option<DatasetId>,
     /// Selected exact update lookup and its one-shot injected outcome.
     exact_update_load_fault: Option<(UpdateId, ExactUpdateLoadFault)>,
@@ -469,6 +473,11 @@ impl<S> FailingStore<S> {
 
     fn fail_next_apply_dataset_row_patch(&self, dataset_id: DatasetId) {
         Self::lock_control(&self.control).fail_next_apply_dataset_row_patch = Some(dataset_id);
+    }
+
+    /// Fail after staging the next group insert so the caller must roll back.
+    fn fail_after_next_group_insert(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).group_insert_failure = Some(classification);
     }
 
     /// Make the next exact payload lookup for this update report no record.
@@ -1302,7 +1311,20 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         group: ReplicationGroupRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        self.write_transaction().insert_replication_group(group)
+        let failure = Self::lock_control(&self.control)
+            .group_insert_failure
+            .take();
+        let insert = self.write_transaction().insert_replication_group(group);
+        async move {
+            insert.await?;
+            if let Some(classification) = failure {
+                let source = std::io::Error::other("failing store reported a group insert failure");
+                Err(StoreError::new(classification, source))
+            } else {
+                Ok(())
+            }
+        }
+        .boxed()
     }
 
     fn ensure_replication_group_material(

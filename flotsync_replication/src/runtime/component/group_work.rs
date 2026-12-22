@@ -225,11 +225,11 @@ impl MigrationProposalResponder for ComponentBackedPendingGroupResponder {
 pub(super) fn creator_first_member_order(
     mut members: Vec<MemberIdentity>,
     creator: &MemberIdentity,
-) -> Result<Vec<MemberIdentity>, CreateGroupError> {
+) -> Result<Vec<MemberIdentity>, CreateGroupFailure> {
     let creator_position = members
         .iter()
         .position(|member| member == creator)
-        .context(CreatorNotInMembersSnafu {
+        .with_context(|| create_group_failure::CreatorNotInMembersSnafu {
             creator: creator.clone(),
         })?;
     members.swap(0, creator_position);

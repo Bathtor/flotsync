@@ -29,6 +29,7 @@ use flotsync_replication::{
     ApiError,
     ApplicationSchemas,
     ApplicationSynchronisation,
+    CreateGroupError,
     CreateGroupRequest,
     DataChangeLineage,
     DataChangeReadPosition,
@@ -190,6 +191,9 @@ pub enum ReplicatedChecklistError {
     UnsupportedRuntimeLoadState,
     #[snafu(display("Replication API call failed: {source}"))]
     Replication { source: ApiError },
+    /// The request could not confirm a complete group creation.
+    #[snafu(display("{source}"))]
+    GroupCreation { source: CreateGroupError },
     /// The response to a pending group invitation failed.
     #[snafu(display("Group invitation response failed: {source}"))]
     GroupDecision { source: GroupDecisionError },

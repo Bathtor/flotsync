@@ -30,6 +30,7 @@ use crate::{
         ApplicationReadToken,
         ApplicationSchemas,
         ChangeGroupMembershipRequest,
+        CreateGroupError,
         CreateGroupRequest,
         ErrorClass,
         ErrorClassification,
@@ -1334,6 +1335,15 @@ fn classify_summary_dispatch_error(error: SummaryError) -> SummaryError {
     classify_dispatch_error(error, restore_runtime, restore_runtime)
 }
 
+/// Require reconciliation if the runtime lost the result of a submitted creation.
+fn classify_group_creation_dispatch_error(error: CreateGroupError) -> CreateGroupError {
+    let restore_runtime = RESTORE_RUNTIME.with_operation(ErrorOperation::CreateGroup);
+    let reply_lost = restore_runtime
+        .with_scope(ErrorScope::Request)
+        .with_resolution(ErrorResolution::Reconcile);
+    classify_dispatch_error(error, restore_runtime, reply_lost)
+}
+
 /// Classify key-management dispatch outcomes according to whether the request can change state.
 fn classify_key_dispatch_error<E: StdError + 'static>(
     error: ApiError<E>,
@@ -1437,10 +1447,10 @@ impl ReplicationApi for ReplicationRuntime {
         .boxed()
     }
 
-    fn create_group(&self, req: CreateGroupRequest) -> FutureApiResult<GroupId> {
-        self.ask_with_legacy_errors(move |promise| {
-            ReplicationRuntimeMessage::CreateGroup(Ask::new(promise, req))
-        })
+    fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, CreateGroupError> {
+        self.ask(move |promise| ReplicationRuntimeMessage::CreateGroup(Ask::new(promise, req)))
+            .map_err(classify_group_creation_dispatch_error)
+            .boxed()
     }
 
     fn change_group_membership(
@@ -1713,6 +1723,20 @@ mod tests {
     }
 
     #[test]
+    fn create_group_after_shutdown_reports_pre_dispatch_failure() {
+        let completion = std::future::ready(Ok(())).boxed().shared();
+        let runtime = runtime_with_shutdown_completion(completion);
+
+        let error = wait_for_test_reply(runtime.create_group(CreateGroupRequest::default()))
+            .expect_err("creation should fail before dispatch");
+        assert!(matches!(error, ApiError::RuntimeUnavailable { .. }));
+        assert_eq!(
+            error.error_classification(),
+            Some(RESTORE_RUNTIME.with_operation(ErrorOperation::CreateGroup))
+        );
+    }
+
+    #[test]
     fn lost_replies_preserve_operation_recovery_advice() {
         let classification = ErrorClassification::UNKNOWN;
         let publication =
@@ -1747,6 +1771,20 @@ mod tests {
                     .with_scope(ErrorScope::Runtime)
                     .with_class(ErrorClass::Unavailable)
                     .with_resolution(ErrorResolution::Recreate)
+            )
+        );
+
+        let creation =
+            classify_group_creation_dispatch_error(ApiError::ReplyLost { classification });
+        assert!(matches!(&creation, ApiError::ReplyLost { .. }));
+        assert_eq!(
+            creation.error_classification(),
+            Some(
+                ErrorClassification::UNKNOWN
+                    .with_operation(ErrorOperation::CreateGroup)
+                    .with_scope(ErrorScope::Request)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Reconcile)
             )
         );
 

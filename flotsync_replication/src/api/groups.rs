@@ -259,9 +259,9 @@ pub struct CreateGroupRequest {
     pub group_name: Option<String>,
     /// Optional user-facing invitation message carried verbatim, including an empty value.
     ///
-    /// The message is retained only while invitation work is pending and is discarded after
-    /// activation.
+    /// There is no message when the field is absent. The runtime discards the message after activation.
     pub message: Option<String>,
+    /// This lists the requested members and must include the local creator.
     pub members: Vec<MemberIdentity>,
     /// Dataset schemas fixed for the lifetime of the new group.
     pub group_schema: GroupSchema,
@@ -873,6 +873,158 @@ impl fmt::Debug for MigrationCandidateProposal {
     }
 }
 
+/// Reports an unsuccessful group creation request.
+pub type CreateGroupError = ApiError<CreateGroupFailure>;
+
+/// Describes what is known about local creation after an operation failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroupCreationStatus {
+    /// This request did not create a group.
+    NotCreated,
+    /// The commit returned an error, and the live group view may omit a committed group.
+    /// Reload and reconcile from the store before deciding whether to create again.
+    CreationUncertain {
+        /// This identifies the group whose commit outcome must be reconciled.
+        group_id: GroupId,
+    },
+    /// The group committed and is accessible locally. Recover the application view.
+    Created {
+        /// This identifies the created group.
+        group_id: GroupId,
+    },
+}
+
+/// Describes why group creation failed and what was created locally.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum CreateGroupFailure {
+    /// The supplied name is empty after trimming.
+    #[snafu(display("Group name must not be empty after trimming."))]
+    EmptyGroupName,
+    /// The requested members omit the local creator.
+    #[snafu(display("Group creator {creator} must be included in the requested member list."))]
+    CreatorNotInMembers {
+        /// This identifies the local member who requested creation.
+        creator: MemberIdentity,
+    },
+    /// The requested members do not form a valid group.
+    #[snafu(display("Group member list is invalid: {source}"))]
+    InvalidMembers {
+        /// This reports the membership constraint that failed.
+        source: GroupMembersError,
+    },
+    /// Key policy could not select exactly one permitted key for a member.
+    #[snafu(display("Group creation requires a permitted member key: {source}"))]
+    KeySelection {
+        /// This describes the member, authority scope and selection failure.
+        source: security::PermittedKeySelectionFailure,
+    },
+    /// The runtime could not prepare the new group's setup.
+    #[snafu(display("Failed to prepare group creation: {source}"))]
+    Preparation {
+        /// This is the source's recovery advice, or `None` if it supplies no classification.
+        source_classification: Option<ErrorClassification>,
+        /// This is the diagnostic source of the preparation failure.
+        source: BoxError,
+    },
+    /// The store failed before the new group's commit was attempted.
+    #[snafu(display("Replication-store access failed during group creation: {source}"))]
+    StoreAccess {
+        /// This reports the store failure and its classification.
+        source: StoreError,
+    },
+    /// The runtime could not construct the live group state before commit.
+    #[snafu(display("Failed to prepare live group state: {source}"))]
+    Installation {
+        /// This is the diagnostic source of the installation failure.
+        source: BoxError,
+    },
+    /// The store returned a commit error and may already contain the new group.
+    #[snafu(display(
+        "The commit outcome for group {group_id} is uncertain. Reload and reconcile from the store before creating again: {source}"
+    ))]
+    CommitUncertain {
+        /// This identifies the group whose commit outcome must be reconciled.
+        group_id: GroupId,
+        /// This reports the commit failure and its classification.
+        source: StoreError,
+    },
+    /// The group committed and invitations were initiated, but the listener failed.
+    #[snafu(display(
+        "Group {group_id} was created. Recover its application view after the listener failure: {source}"
+    ))]
+    Listener {
+        /// This identifies the group that is accessible locally.
+        group_id: GroupId,
+        /// This reports why the application view could not accept the introduction.
+        source: ListenerError,
+    },
+}
+
+impl CreateGroupFailure {
+    /// Return the known local creation outcome.
+    #[must_use]
+    pub fn status(&self) -> GroupCreationStatus {
+        match self {
+            Self::EmptyGroupName
+            | Self::CreatorNotInMembers { .. }
+            | Self::InvalidMembers { .. }
+            | Self::KeySelection { .. }
+            | Self::Preparation { .. }
+            | Self::StoreAccess { .. }
+            | Self::Installation { .. } => GroupCreationStatus::NotCreated,
+            Self::CommitUncertain { group_id, .. } => GroupCreationStatus::CreationUncertain {
+                group_id: *group_id,
+            },
+            Self::Listener { group_id, .. } => GroupCreationStatus::Created {
+                group_id: *group_id,
+            },
+        }
+    }
+
+    /// Return recovery advice for the creation failure.
+    #[must_use]
+    pub fn classification(&self) -> ErrorClassification {
+        const BASE: ErrorClassification =
+            ErrorClassification::UNKNOWN.with_operation(ErrorOperation::CreateGroup);
+        match self {
+            Self::EmptyGroupName
+            | Self::CreatorNotInMembers { .. }
+            | Self::InvalidMembers { .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::InvalidRequest)
+                .with_resolution(ErrorResolution::CorrectRequest),
+            Self::KeySelection { .. } => BASE
+                .with_scope(ErrorScope::Record)
+                .with_class(ErrorClass::ConflictingState)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::Preparation {
+                source_classification,
+                ..
+            } => source_classification
+                .unwrap_or(BASE)
+                .with_operation(BASE.operation),
+            Self::Installation { .. } => BASE,
+            Self::StoreAccess { source } => source.classification().with_operation(BASE.operation),
+            Self::CommitUncertain { source, .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(source.classification().class)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::Listener { .. } => BASE
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
+        }
+    }
+}
+
+impl ErrorClassificationSource for CreateGroupFailure {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
+    }
+}
+
 /// Reports the outcome of an unsuccessful group invitation or migration proposal response.
 pub type GroupDecisionError = ApiError<GroupDecisionFailure>;
 
@@ -1262,25 +1414,33 @@ pub trait ReplicationApi: Send + Sync {
 
     /// Create one new fixed-membership replication group rooted at this member.
     ///
-    /// `req.members` defines the canonical member order for the new group and
-    /// must include the local member. On success, the runtime stores the
-    /// group record, installs it in the live runtime view, broadcasts bootstrap
-    /// messages to the configured remote members, and returns the newly allocated
-    /// [`GroupId`]. New groups are created empty; callers publish initial
-    /// dataset contents through ordinary [`Self::publish_changes`] updates.
-    /// Before returning successfully, the runtime delivers an empty
-    /// [`ReplicationEvent::DataChanged`] event with
-    /// [`DataChangeLineage::GroupIntroduced`] and the new group's read position
-    /// through [`ReplicationEventListener`]. Applications should apply
-    /// that event's bound position to their stored [`ApplicationReadToken`]
-    /// before publishing the first dataset changes for the group.
-    /// Locally supplied names are trimmed and rejected if the result is empty;
-    /// invitation messages are carried verbatim, may be empty, and are discarded after
-    /// activation.
+    /// The request must include the local member. The runtime normalises the member order
+    /// to place the creator first. It trims names and rejects an empty result.
+    /// Invitation messages are carried verbatim, may be empty, and are discarded after
+    /// activation. New groups start empty.
     ///
-    /// The method returns [`ApiError`] when membership validation fails, the
-    /// runtime is unavailable, or group storage fails.
-    fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, ApiError>;
+    /// Calling this method submits creation. Await the optional observer to learn the outcome.
+    /// Dropping the observer leaves the submitted work in flight.
+    ///
+    /// Once the group is accessible locally, the runtime initiates invitations for every remote
+    /// member before calling [`ReplicationEventListener`], even if the listener rejects the event.
+    /// Success confirms that the listener accepted the empty [`ReplicationEvent::DataChanged`]
+    /// with [`DataChangeLineage::GroupIntroduced`] and the group's initial read position.
+    /// Invitation persistence, delivery and acceptance remain unconfirmed.
+    /// The listener must process the introduction as specified by
+    /// [`ReplicationEvent::DataChanged`], including applying its position to the application's
+    /// stored [`ApplicationReadToken`] before publishing the first changes.
+    ///
+    /// # Errors
+    ///
+    /// [`CreateGroupError`] describes the creation outcome and recovery advice.
+    /// [`ApiError::RuntimeUnavailable`] and [`ApiError::RuntimeLifecyclePoisoned`] occur before
+    /// dispatch. [`ApiError::ReplyLost`] leaves the outcome unknown without a group ID.
+    /// [`CreateGroupFailure::status`] reports what is known when creation returns an operation
+    /// failure. The application must reload and reconcile from the store after a lost reply or
+    /// uncertain commit before deciding whether to create again. If the listener failed, recover
+    /// the application view for the existing group. A new request creates a different group.
+    fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, CreateGroupError>;
 
     /// Request a membership migration for an existing replication group.
     ///
