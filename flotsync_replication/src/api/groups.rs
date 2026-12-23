@@ -1544,6 +1544,23 @@ pub trait ReplicationApi: Send + Sync {
         &self,
     ) -> FutureResult<security::KnownMemberKeysReport, security::KnownMemberKeysError>;
 
+    /// Return the locally stored public key bundle for an exact member and fingerprint.
+    ///
+    /// A binding from [`Self::known_member_keys`] can supply the member and fingerprint.
+    /// `Some` contains that binding's identity-free bundle, regardless of trust or block state.
+    /// `None` means the exact binding is absent. This lookup uses only the local store and
+    /// leaves trust and block state unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store read failure or invalid-data failure if the binding cannot be read or its
+    /// stored keys are inconsistent. Restore access to the runtime if dispatch fails or the reply
+    /// is lost.
+    fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> FutureResult<Option<PublicKeyBundle>, security::KnownPublicKeyBundleError>;
+
     /// Assess one decoded public key bundle against the running system's local security state.
     ///
     /// Read-only assessment does not store observed key material, record trust

@@ -19,11 +19,13 @@ use crate::api::{
 };
 use flotsync_core::MemberIdentity;
 use flotsync_security::{KeyFingerprint, PublicKeyBundle, SecurityError};
-use snafu::Snafu;
+use snafu::{Location, Snafu};
 use std::{collections::HashSet, fmt};
 
 /// Reports a failure to read known member keys.
 pub type KnownMemberKeysError = ApiError<KnownMemberKeysFailure>;
+/// Reports a failure to read a public key bundle for an exact member-key binding.
+pub type KnownPublicKeyBundleError = ApiError<KnownPublicKeyBundleFailure>;
 /// Reports a failure to assess a public key bundle.
 pub type PublicKeyBundleAssessmentError = ApiError<PublicKeyBundleAssessmentFailure>;
 /// Reports a failure to record public key bundle feedback.
@@ -43,6 +45,53 @@ impl ErrorClassificationSource for KnownMemberKeysFailure {
     fn error_classification(&self) -> Option<ErrorClassification> {
         let Self::StoreRead { source } = self;
         Some(key_store_classification(source, CommitStatus::NotAttempted))
+    }
+}
+
+/// Describes why the public key bundle for an exact member-key binding could not be read.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum KnownPublicKeyBundleFailure {
+    /// Opening, reading or releasing the read transaction failed.
+    #[snafu(display("Could not read the known public key bundle at {location}: {source}"))]
+    StoreRead {
+        /// Describes the store failure and its recovery advice.
+        source: StoreError,
+        /// Identifies the transaction call that reported the failure.
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// The store returned a different binding from the one requested.
+    #[snafu(display(
+        "Requested public keys for {requested:?}, but the store returned {actual:?} at {location}."
+    ))]
+    BindingMismatch {
+        /// Identifies the member and fingerprint supplied by the caller.
+        requested: MemberKeyId,
+        /// Identifies the binding returned by the store.
+        actual: MemberKeyId,
+        /// Identifies where the returned binding was checked.
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// The returned binding's key material failed decoding or fingerprint validation.
+    #[snafu(display("{source}"))]
+    InvalidKeyMaterial {
+        /// Describes how the stored key material failed validation.
+        source: StoredPublicKeyMaterialFailure,
+    },
+}
+
+impl ErrorClassificationSource for KnownPublicKeyBundleFailure {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        let classification = match self {
+            Self::StoreRead { source, .. } => {
+                key_store_classification(source, CommitStatus::NotAttempted)
+            }
+            Self::BindingMismatch { .. } | Self::InvalidKeyMaterial { .. } => INVALID_KEY_DATA,
+        };
+        Some(classification)
     }
 }
 
@@ -79,10 +128,7 @@ impl ErrorClassificationSource for PublicKeyBundleAssessmentFailure {
                 commit_status,
                 source,
             } => key_store_classification(source, *commit_status),
-            Self::InvalidKeyEncoding { .. } | Self::FingerprintMismatch { .. } => KEY_MANAGEMENT
-                .with_scope(ErrorScope::Record)
-                .with_class(ErrorClass::InvalidData)
-                .with_resolution(ErrorResolution::Repair),
+            Self::InvalidKeyEncoding { .. } | Self::FingerprintMismatch { .. } => INVALID_KEY_DATA,
         };
         Some(classification)
     }
@@ -447,6 +493,52 @@ pub enum PublicKeyBundleFeedback {
     BlockFingerprint,
 }
 
+/// Describes invalid public key material in a stored member-key binding.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum StoredPublicKeyMaterialFailure {
+    /// The store's public key bytes could not be decoded.
+    #[snafu(display(
+        "Stored public keys for {key_id:?} could not be decoded at {location}: {source}"
+    ))]
+    InvalidKeyEncoding {
+        /// Identifies the binding with invalid key bytes.
+        key_id: MemberKeyId,
+        /// Explains why the public key bytes could not be decoded.
+        source: SecurityError,
+        /// Identifies where decoding the stored material failed.
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// The decoded public keys derived a fingerprint different from the one in their binding.
+    #[snafu(display(
+        "Stored public keys for {key_id:?} derived fingerprint {actual} at {location}."
+    ))]
+    FingerprintMismatch {
+        /// Identifies the stored binding, including its recorded fingerprint.
+        key_id: MemberKeyId,
+        /// Records the fingerprint derived from the stored keys.
+        actual: KeyFingerprint,
+        /// Identifies where the derived fingerprint was checked.
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+impl From<StoredPublicKeyMaterialFailure> for PublicKeyBundleAssessmentFailure {
+    fn from(error: StoredPublicKeyMaterialFailure) -> Self {
+        match error {
+            StoredPublicKeyMaterialFailure::InvalidKeyEncoding { key_id, source, .. } => {
+                Self::InvalidKeyEncoding { key_id, source }
+            }
+            StoredPublicKeyMaterialFailure::FingerprintMismatch { key_id, actual, .. } => {
+                Self::FingerprintMismatch { key_id, actual }
+            }
+        }
+    }
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -458,6 +550,11 @@ pub(crate) const RECONCILE_KEY_REQUEST: ErrorClassification = KEY_MANAGEMENT
 
 const KEY_MANAGEMENT: ErrorClassification =
     ErrorClassification::UNKNOWN.with_operation(ErrorOperation::ManagePublicKeys);
+
+const INVALID_KEY_DATA: ErrorClassification = KEY_MANAGEMENT
+    .with_scope(ErrorScope::Record)
+    .with_class(ErrorClass::InvalidData)
+    .with_resolution(ErrorResolution::Repair);
 
 /// Preserves store recovery advice until commit is attempted, then requires reconciliation.
 const fn key_store_classification(

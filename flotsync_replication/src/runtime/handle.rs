@@ -41,6 +41,7 @@ use crate::{
         FlotsyncDiagnostics,
         GroupReadToken,
         LoadError,
+        MemberKeyId,
         MigrationId,
         PublishChangesRequest,
         PublishError,
@@ -63,6 +64,7 @@ use crate::{
             AssessPublicKeyBundleRequest,
             KnownMemberKeysFailure,
             KnownMemberKeysReport,
+            KnownPublicKeyBundleFailure,
             PublicKeyBundleAssessmentFailure,
             PublicKeyBundleAssessmentStorage,
             PublicKeyBundleFeedbackFailure,
@@ -1420,6 +1422,17 @@ impl ReplicationApi for ReplicationRuntime {
         self.ask(|promise| ReplicationRuntimeMessage::KnownMemberKeys(Ask::new(promise, ())))
             .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
             .boxed()
+    }
+
+    fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> FutureApiResult<Option<PublicKeyBundle>, KnownPublicKeyBundleFailure> {
+        self.ask(move |promise| {
+            ReplicationRuntimeMessage::KnownPublicKeyBundle(Ask::new(promise, key_id))
+        })
+        .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
+        .boxed()
     }
 
     fn publish_changes(

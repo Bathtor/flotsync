@@ -8,9 +8,24 @@ Expose a read-only operation on the application-facing replication API that reso
 
 Test multiple keys for one member and a fingerprint associated with a different member. Never substitute another key. Distinguish an absent binding from a store failure or inconsistent key material. Verify that lookup leaves trust and block state unchanged and requires no network exchange. Cover the round trip from a reported binding to read-only assessment and separate explicit feedback.
 
-Related work includes flotsync-ypz for block visibility and flotsync-kxpeer for peer exchange. Neither is required to fetch a locally known bundle."""
-status = "open"
+Related work includes flotsync-ypz for block visibility and flotsync-kxpeer for peer exchange. Neither is required to fetch a locally known bundle.
+
+Agreed plan
+- Add ReplicationApi::known_public_key_bundle(MemberKeyId) returning FutureResult<Option<PublicKeyBundle>, KnownPublicKeyBundleError>. Only a missing exact binding returns None.
+- Use load_member_public_keys in a local read transaction. Check the returned ID and share decoding and fingerprint validation. Classify opening, read, release and data failures. Allow inspection regardless of trust and block state.
+- Follow known_member_keys dispatch in the runtime handle, component and delivery security layer. Preserve eager submission and update the checklist test API.
+- Exercise unknown bindings, malformed and mismatched records, store failures, trusted, untrusted and blocked cases and the offline application flow above. Run relevant tests, formatting and pedantic Clippy. MaintainRS integration and peer exchange remain separate."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 1
+assignee = "codex"
 created_at = "2026-12-13T15:00:14.869729Z"
-updated_at = "2026-12-13T15:00:14.869729Z"
+updated_at = "2026-12-23T12:05:42.238761Z"
+closed_at = "2026-12-23T12:05:42.238761Z"
+
+[[comments]]
+id = "01a2a2ca-fede-7bd0-a328-767db0ea2cc4"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-23T12:05:42.238761Z"

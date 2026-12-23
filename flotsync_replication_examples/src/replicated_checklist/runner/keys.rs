@@ -163,13 +163,19 @@ mod tests {
         ChangeGroupMembershipError,
         ChangeGroupMembershipRequest,
         CreateGroupRequest,
+        MemberKeyId,
         MigrationId,
         PublishError,
         PublishReceipt,
         Summary,
         SummaryError,
         deps::flotsync_utils::FutureResult,
-        security::{KnownMemberKeysError, KnownMemberKeysReport, PublicKeyBundleSchemeReport},
+        security::{
+            KnownMemberKeysError,
+            KnownMemberKeysReport,
+            KnownPublicKeyBundleError,
+            PublicKeyBundleSchemeReport,
+        },
         test_support::test_public_member_keys,
     };
     use std::{convert::Infallible, io::Cursor, sync::Mutex};
@@ -212,6 +218,13 @@ mod tests {
 
         fn known_member_keys(&self) -> FutureResult<KnownMemberKeysReport, KnownMemberKeysError> {
             panic!("checklist key tests must not enumerate known members")
+        }
+
+        fn known_public_key_bundle(
+            &self,
+            _key_id: MemberKeyId,
+        ) -> FutureResult<Option<PublicKeyBundle>, KnownPublicKeyBundleError> {
+            panic!("checklist key tests must not look up stored public key bundles")
         }
 
         fn assess_public_key_bundle(

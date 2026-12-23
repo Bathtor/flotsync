@@ -393,6 +393,14 @@ enum ExactUpdateLoadFault {
     Missing,
 }
 
+/// One injected outcome for an exact public-key lookup.
+enum ExactPublicKeyLoadFault {
+    /// Return a store read error with the selected classification.
+    StoreError(ErrorClassification),
+    /// Return a record supplied by the test in place of the requested binding.
+    ReplaceRecord(MemberPublicKeysRecord),
+}
+
 /// Select which successful underlying commit the test store should report as failed.
 #[derive(Clone, Copy)]
 enum CommitReplyFault {
@@ -420,6 +428,8 @@ struct FailingStoreControlState {
     commit_reply_fault: Option<CommitReplyFault>,
     /// A one-shot failure after staging a binding for the selected fingerprint.
     key_write_failure: Option<(KeyFingerprint, ErrorClassification)>,
+    /// A one-shot replacement of the outcome of an exact public-key lookup.
+    exact_public_key_load_fault: Option<ExactPublicKeyLoadFault>,
     read_transaction_failure: ReadTransactionFailure,
     /// Holds the injected post-activation read failure until the test releases it.
     activation_read_failure_release: Option<KFuture<()>>,
@@ -527,6 +537,11 @@ impl<S> FailingStore<S> {
         classification: ErrorClassification,
     ) {
         Self::lock_control(&self.control).key_write_failure = Some((fingerprint, classification));
+    }
+
+    /// Replace the outcome of the next exact public-key lookup with the supplied fault.
+    fn fault_next_exact_public_key_load(&self, fault: ExactPublicKeyLoadFault) {
+        Self::lock_control(&self.control).exact_public_key_load_fault = Some(fault);
     }
 
     fn fail_next_activate_replication_group(&self) {
@@ -957,6 +972,19 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         key_id: &'a MemberKeyId,
     ) -> BoxFuture<'a, Result<Option<MemberPublicKeysRecord>, StoreError>> {
+        let fault = Self::lock_control(&self.control)
+            .exact_public_key_load_fault
+            .take();
+        if let Some(fault) = fault {
+            let result = match fault {
+                ExactPublicKeyLoadFault::StoreError(classification) => Err(StoreError::new(
+                    classification,
+                    std::io::Error::other("injected exact public-key load failure"),
+                )),
+                ExactPublicKeyLoadFault::ReplaceRecord(record) => Ok(Some(record)),
+            };
+            return futures_util::future::ready(result).boxed();
+        }
         self.inner
             .as_mut()
             .expect("failing store transaction must remain open during delegated reads")

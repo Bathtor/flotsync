@@ -25,6 +25,7 @@ use crate::api::{
         KnownMemberKeysFailure,
         KnownMemberKeysReport,
         KnownMemberReport,
+        KnownPublicKeyBundleFailure,
         MemberKeyAuthorityReport,
         MemberKeyBindingReport,
         MemberKeyTrustReport,
@@ -36,10 +37,13 @@ use crate::api::{
         PublicKeyBundleReport,
         PublicKeyBundleSchemeReport,
         RecordPublicKeyBundleFeedbackRequest,
+        StoredPublicKeyMaterialFailure,
         known_member_keys_failure,
+        known_public_key_bundle_failure,
         permitted_key_selection_failure,
         public_key_bundle_assessment_failure,
         public_key_bundle_feedback_failure,
+        stored_public_key_material_failure,
     },
 };
 use flotsync_core::MemberIdentity;
@@ -373,6 +377,42 @@ impl SecurityStore {
         .boxed()
     }
 
+    /// Return the validated bundle for a stored binding, or `None` if the exact binding is absent.
+    pub(crate) fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> BoxFuture<'_, Result<Option<PublicKeyBundle>, KnownPublicKeyBundleFailure>> {
+        use known_public_key_bundle_failure::{
+            BindingMismatchSnafu,
+            InvalidKeyMaterialSnafu,
+            StoreReadSnafu,
+        };
+
+        async move {
+            let access = self.store.begin_read_transaction().await;
+            let mut transaction = log_store_failure(access).context(StoreReadSnafu)?;
+            let load = transaction.load_member_public_keys(&key_id).await;
+            let record = log_store_failure(load).context(StoreReadSnafu)?;
+            let release = transaction.release().await;
+            log_store_failure(release).context(StoreReadSnafu)?;
+
+            if let Some(record) = record {
+                ensure!(
+                    record.key_id == key_id,
+                    BindingMismatchSnafu {
+                        requested: key_id,
+                        actual: record.key_id,
+                    }
+                );
+                let keys = decode_stored_public_keys(&record).context(InvalidKeyMaterialSnafu)?;
+                Ok(Some(keys.public_key_bundle()))
+            } else {
+                Ok(None)
+            }
+        }
+        .boxed()
+    }
+
     /// Ensure one directly discovered public-key bundle binding if it is still useful.
     ///
     /// This operation is intentionally transactional: if the exact member/fingerprint binding is
@@ -477,11 +517,18 @@ impl ErrorClassificationSource for SecurityStoreError {
     }
 }
 
-/// Decode one borrowed opaque public-key store record into typed security keys.
+/// Decode and validate the stored key material using the assessment failure type.
 fn public_keys_from_record(
     record: &MemberPublicKeysRecord,
 ) -> Result<PublicMemberKeys, PublicKeyBundleAssessmentFailure> {
-    use public_key_bundle_assessment_failure::{FingerprintMismatchSnafu, InvalidKeyEncodingSnafu};
+    decode_stored_public_keys(record).map_err(PublicKeyBundleAssessmentFailure::from)
+}
+
+/// Decode one public key record and confirm it derives the fingerprint in its binding.
+fn decode_stored_public_keys(
+    record: &MemberPublicKeysRecord,
+) -> Result<PublicMemberKeys, StoredPublicKeyMaterialFailure> {
+    use stored_public_key_material_failure::{FingerprintMismatchSnafu, InvalidKeyEncodingSnafu};
 
     let public_keys = PublicMemberKeys::from_key_bytes(
         record.key_id.member_id.clone(),
@@ -491,11 +538,12 @@ fn public_keys_from_record(
     .with_context(|_| InvalidKeyEncodingSnafu {
         key_id: record.key_id.clone(),
     })?;
+    let actual = public_keys.fingerprint();
     ensure!(
-        public_keys.fingerprint() == record.key_id.fingerprint,
+        actual == record.key_id.fingerprint,
         FingerprintMismatchSnafu {
             key_id: record.key_id.clone(),
-            actual: public_keys.fingerprint(),
+            actual,
         }
     );
     Ok(public_keys)

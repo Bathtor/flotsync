@@ -3,6 +3,7 @@
 use super::*;
 use crate::api::security::{
     KnownMemberKeysFailure,
+    KnownPublicKeyBundleFailure,
     PublicKeyBundleAssessmentFailure,
     PublicKeyBundleFeedbackFailure,
 };
@@ -51,6 +52,17 @@ impl DeliverySecurity {
         &self,
     ) -> Result<KnownMemberKeysReport, KnownMemberKeysFailure> {
         self.security_store.known_member_keys_report().await
+    }
+
+    /// Look up the local public key bundle for the exact member and fingerprint.
+    ///
+    /// `Some` contains the bundle regardless of trust or block state. `None` means the binding
+    /// is absent.
+    pub(crate) async fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> Result<Option<PublicKeyBundle>, KnownPublicKeyBundleFailure> {
+        self.security_store.known_public_key_bundle(key_id).await
     }
 
     /// Ensure one directly acquired public key bundle as candidate discovery key material.

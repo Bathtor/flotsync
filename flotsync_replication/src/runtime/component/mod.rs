@@ -60,8 +60,6 @@ use super::{
     summary_request_manager::{SummaryRequestManagerMessage, validate_summary_membership},
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::api::MemberKeyId;
-#[cfg(any(test, feature = "test-support"))]
 use crate::test_support::{test_group_key, test_public_member_keys};
 use crate::{
     MAX_VERSION_VALUE,
@@ -94,6 +92,7 @@ use crate::{
         GroupSchema,
         InitialSnapshot,
         ListenerError,
+        MemberKeyId,
         MigrationCandidateProposal,
         MigrationId,
         MigrationProposal,
@@ -145,6 +144,7 @@ use crate::{
             AssessPublicKeyBundleRequest,
             KnownMemberKeysError,
             KnownMemberKeysReport,
+            KnownPublicKeyBundleError,
             PublicKeyBundleAssessmentError,
             PublicKeyBundleFeedbackError,
             PublicKeyBundleReport,
@@ -299,6 +299,13 @@ pub enum ReplicationRuntimeMessage {
     LocalPublicKeyBundle(Ask<(), Result<PublicKeyBundle, ApiError<Infallible>>>),
     /// Return stored member-key bindings and local trust through the component interface.
     KnownMemberKeys(Ask<(), Result<KnownMemberKeysReport, KnownMemberKeysError>>),
+    /// Look up the local public key bundle for the exact member and fingerprint.
+    ///
+    /// `Some` contains the bundle regardless of trust or block state. `None` means the binding
+    /// is absent.
+    KnownPublicKeyBundle(
+        Ask<MemberKeyId, Result<Option<PublicKeyBundle>, KnownPublicKeyBundleError>>,
+    ),
     /// Assess one decoded public key bundle through the component interface.
     AssessPublicKeyBundle(
         Ask<
@@ -3386,6 +3393,24 @@ impl ReplicationRuntimeComponent {
         Handled::OK
     }
 
+    /// Look up a stored bundle and reply to the application without evaluating local trust.
+    fn handle_known_public_key_bundle(
+        &mut self,
+        ask: Ask<MemberKeyId, Result<Option<PublicKeyBundle>, KnownPublicKeyBundleError>>,
+    ) -> HandlerResult {
+        let (promise, key_id) = ask.take();
+        self.spawn_local(move |async_self| async move {
+            let reply = async_self
+                .security
+                .known_public_key_bundle(key_id)
+                .await
+                .map_err(ApiError::from);
+            reply_api(async_self.log(), promise, reply);
+            Handled::OK
+        });
+        Handled::OK
+    }
+
     fn handle_request_summary(
         &mut self,
         ask: Ask<SummaryRequest, Result<Summary, SummaryError>>,
@@ -3899,6 +3924,9 @@ impl Actor for ReplicationRuntimeComponent {
                 self.handle_local_public_key_bundle(ask)
             }
             ReplicationRuntimeMessage::KnownMemberKeys(ask) => self.handle_known_member_keys(ask),
+            ReplicationRuntimeMessage::KnownPublicKeyBundle(ask) => {
+                self.handle_known_public_key_bundle(ask)
+            }
             ReplicationRuntimeMessage::AssessPublicKeyBundle(ask) => {
                 self.handle_assess_public_key_bundle(ask)
             }
