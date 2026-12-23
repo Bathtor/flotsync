@@ -1,0 +1,9 @@
+id = "01a2a2d1-ab80-7a43-8fff-e0113c12f0a2"
+ref = "flotsync-msa"
+title = "Record proposal arrival dates and configure competing migration decisions"
+body = "Store the local date and time when each pending migration proposal first arrives. Preserve it across retries, metadata refreshes and restarts. Add a configuration policy to choose between automatic resolution by earliest arrival among eligible proposals and forwarding concurrent proposals together to the application for manual approval. Respect individual rejection policies and define a deterministic rule for equal timestamps. Cover both modes, reverse UUID order, duplicates and restart behaviour. Follow-up to flotsync-n3k."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-23T12:12:59.648465Z"
+updated_at = "2026-12-23T12:12:59.648465Z"

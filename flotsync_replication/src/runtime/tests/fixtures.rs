@@ -94,6 +94,7 @@ pub(super) fn runtime_test_migration_proposal_decision() -> PendingGroupDecision
 pub(super) fn migration_proposal_decision(
     old_group_id: GroupId,
     new_group_id: GroupId,
+    proposed_members: Vec<MemberIdentity>,
 ) -> PendingGroupDecisionRecord {
     PendingGroupDecisionRecord::MigrationProposal(MigrationProposal {
         migration_id: MigrationId {
@@ -103,7 +104,7 @@ pub(super) fn migration_proposal_decision(
         final_versions: VersionVector::initial(
             NonZeroUsize::new(2).expect("two old-group members"),
         ),
-        proposed_members: vec![alice_member(), bob_member()],
+        proposed_members,
         group_schema: GroupSchema::default(),
         initial_snapshot: InitialSnapshot::Empty,
         group_name: None,

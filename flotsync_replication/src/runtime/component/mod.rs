@@ -27,9 +27,12 @@ use super::{
         MembershipStagingContext,
         MembershipStoreContext,
         PendingGroupActivationResumeSnafu,
+        PendingGroupPolicySnafu,
+        PendingGroupResolutionSnafu,
         PublishContext,
         PublishStoreContext,
         ReplayPendingDecisionSnafu,
+        ReplayPendingMigrationProposalsSnafu,
         RuntimeStartupError,
         StoreGroupSnafu,
         StoreStartupSnafu,
@@ -449,6 +452,19 @@ impl ReplicationRuntimeMessage {
             promise,
             (sender, Box::new(record), group_setup),
         )))
+    }
+
+    /// Send an acceptance for stored work without first asking the listener.
+    #[cfg(test)]
+    pub(super) fn test_accept_pending_group(
+        promise: KPromise<Result<(), GroupDecisionError>>,
+        key: PendingGroupWorkKey,
+    ) -> Self {
+        let response = PendingGroupDecisionResponse {
+            key,
+            response: PendingGroupDecisionResponseKind::Accept,
+        };
+        Self::PendingGroupDecisionResponse(Ask::new(promise, response))
     }
 }
 
@@ -1033,17 +1049,10 @@ impl ReplicationRuntimeComponent {
             .hold()
             .expect("replication runtime actor ref must be available while running");
         match record {
-            PendingGroupDecisionRecord::GroupInvitation(invitation) => {
-                let key = PendingGroupDecisionRecord::GroupInvitation(invitation.clone()).key();
-                let responder = ComponentBackedPendingGroupResponder::new(runtime_ref, key);
-                self.listener
-                    .on_event(ReplicationEvent::GroupInvitation {
-                        invitation,
-                        respond: Box::new(responder),
-                    })
-                    .await
-                    .context(inbound::NotifyPendingGroupDecisionSnafu)
-            }
+            invitation @ PendingGroupDecisionRecord::GroupInvitation(_) => self
+                .emit_pending_group_decision(runtime_ref, invitation)
+                .await
+                .context(inbound::NotifyPendingGroupDecisionSnafu),
             PendingGroupDecisionRecord::MigrationProposal(proposal) => {
                 self.notify_migration_proposal_candidates(
                     runtime_ref,
@@ -1052,6 +1061,16 @@ impl ReplicationRuntimeComponent {
                 .await
             }
         }
+    }
+
+    /// Ask the listener to resolve a single stored decision.
+    async fn emit_pending_group_decision(
+        &mut self,
+        runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
+        work: PendingGroupDecisionRecord,
+    ) -> Result<(), ListenerError> {
+        let responder = ComponentBackedPendingGroupResponder::new(runtime_ref, work.key());
+        self.listener.on_event(work.to_event(responder)).await
     }
 
     /// Load and emit the complete undecided candidate set for one old group.
@@ -1079,26 +1098,40 @@ impl ReplicationRuntimeComponent {
                 PendingGroupDecisionRecord::MigrationProposal(proposal)
                     if proposal.migration_id.old_group_id == old_group_id =>
                 {
-                    let key = PendingGroupWorkKey::MigrationProposal {
-                        migration_id: proposal.migration_id,
-                    };
-                    let responder =
-                        ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
-                    Some(MigrationCandidateProposal {
-                        proposal,
-                        respond: Box::new(responder),
-                    })
+                    Some(proposal)
                 }
                 _ => None,
-            })
-            .collect::<SmallVec<[_; 1]>>();
-        if proposals.is_empty() {
-            return Ok(());
-        }
-        self.listener
-            .on_event(ReplicationEvent::MigrationProposals { proposals })
+            });
+        self.emit_migration_proposals(runtime_ref, proposals)
             .await
             .context(inbound::NotifyPendingGroupDecisionSnafu)
+    }
+
+    /// Ask the listener to resolve the supplied candidates for one old group.
+    async fn emit_migration_proposals(
+        &mut self,
+        runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
+        proposals: impl IntoIterator<Item = MigrationProposal>,
+    ) -> Result<(), ListenerError> {
+        let proposals = proposals
+            .into_iter()
+            .map(|proposal| {
+                let key = PendingGroupWorkKey::MigrationProposal {
+                    migration_id: proposal.migration_id,
+                };
+                let responder = ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
+                MigrationCandidateProposal {
+                    proposal,
+                    respond: Box::new(responder),
+                }
+            })
+            .collect::<SmallVec<[_; 1]>>();
+        if !proposals.is_empty() {
+            self.listener
+                .on_event(ReplicationEvent::MigrationProposals { proposals })
+                .await?;
+        }
+        Ok(())
     }
 
     fn notify_catch_up_needed(&self, group_id: GroupId, ranges: Vec<UpdateRangeMessage>) {
@@ -1222,8 +1255,8 @@ impl ReplicationRuntimeComponent {
         Ok(persisted_group)
     }
 
-    /// Re-fire unresolved listener-mediated group decisions after startup.
-    async fn replay_pending_group_decisions(
+    /// Apply current policy to unresolved decisions before resuming accepted activations.
+    async fn reevaluate_pending_group_decisions(
         &mut self,
         runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
     ) -> Result<(), RuntimeStartupError> {
@@ -1238,50 +1271,75 @@ impl ReplicationRuntimeComponent {
             .context(StoreStartupSnafu)?;
         transaction.release().await.context(StoreStartupSnafu)?;
 
-        let mut migration_groups: HashMap<GroupId, Vec<MigrationProposal>> = HashMap::new();
+        let mut migration_groups =
+            HashMap::<GroupId, Vec<(MigrationProposal, PolicyDecision)>>::new();
         for work in pending_work_items {
+            let key = work.key();
+            let policy = self
+                .pending_group_policy_decision(&work)
+                .await
+                .context(PendingGroupPolicySnafu { key })?;
+            if policy == PolicyDecision::AutoReject {
+                self.apply_startup_group_decision(
+                    key,
+                    PendingGroupDecisionResponseKind::Reject {
+                        reason: RejectionReason::PolicyDenied,
+                    },
+                )
+                .await?;
+                continue;
+            }
+
             match work {
-                PendingGroupDecisionRecord::GroupInvitation(invitation) => {
-                    let key = PendingGroupDecisionRecord::GroupInvitation(invitation.clone()).key();
-                    let responder =
-                        ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
-                    let event = ReplicationEvent::GroupInvitation {
-                        invitation,
-                        respond: Box::new(responder),
-                    };
-                    self.listener
-                        .on_event(event)
-                        .await
-                        .context(ReplayPendingDecisionSnafu)?;
+                invitation @ PendingGroupDecisionRecord::GroupInvitation(_) => {
+                    if policy == PolicyDecision::AutoAccept {
+                        self.apply_startup_group_decision(
+                            key,
+                            PendingGroupDecisionResponseKind::Accept,
+                        )
+                        .await?;
+                    } else {
+                        self.emit_pending_group_decision(runtime_ref.clone(), invitation)
+                            .await
+                            .context(ReplayPendingDecisionSnafu { key })?;
+                    }
                 }
                 PendingGroupDecisionRecord::MigrationProposal(proposal) => {
                     migration_groups
                         .entry(proposal.migration_id.old_group_id)
                         .or_default()
-                        .push(proposal);
+                        .push((proposal, policy));
                 }
             }
         }
-        for proposals in migration_groups.into_values() {
-            let proposals = proposals
-                .into_iter()
-                .map(|proposal| {
-                    let key = PendingGroupWorkKey::MigrationProposal {
-                        migration_id: proposal.migration_id,
-                    };
-                    let responder =
-                        ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
-                    MigrationCandidateProposal {
-                        proposal,
-                        respond: Box::new(responder),
-                    }
-                })
-                .collect::<SmallVec<[_; 1]>>();
-            self.listener
-                .on_event(ReplicationEvent::MigrationProposals { proposals })
-                .await
-                .context(ReplayPendingDecisionSnafu)?;
+
+        for (old_group_id, proposals) in migration_groups {
+            // A policy may approve multiple candidates, but only the listener may pick among them.
+            if let [(proposal, PolicyDecision::AutoAccept)] = proposals.as_slice() {
+                let key = PendingGroupWorkKey::MigrationProposal {
+                    migration_id: proposal.migration_id,
+                };
+                self.apply_startup_group_decision(key, PendingGroupDecisionResponseKind::Accept)
+                    .await?;
+            } else {
+                let candidates = proposals.into_iter().map(|(proposal, _)| proposal);
+                self.emit_migration_proposals(runtime_ref.clone(), candidates)
+                    .await
+                    .context(ReplayPendingMigrationProposalsSnafu { old_group_id })?;
+            }
         }
+        Ok(())
+    }
+
+    /// Resolve stored work by policy and leave any resulting activation for the next startup phase.
+    async fn apply_startup_group_decision(
+        &mut self,
+        key: PendingGroupWorkKey,
+        response: PendingGroupDecisionResponseKind,
+    ) -> Result<(), RuntimeStartupError> {
+        self.apply_pending_group_decision_response(PendingGroupDecisionResponse { key, response })
+            .await
+            .context(PendingGroupResolutionSnafu { key })?;
         Ok(())
     }
 
@@ -1299,14 +1357,15 @@ impl ReplicationRuntimeComponent {
         transaction.release().await.context(StoreStartupSnafu)?;
 
         for activation in pending_activations {
+            let key = activation.key();
             let outcome = self
                 .activate_pending_group_record(activation)
                 .await
-                .context(PendingGroupActivationResumeSnafu)?;
+                .context(PendingGroupActivationResumeSnafu { key })?;
             notify_pending_activation_data_changes(self.listener.clone(), outcome)
                 .await
                 .context(activation::NotifyListenerSnafu)
-                .context(PendingGroupActivationResumeSnafu)?;
+                .context(PendingGroupActivationResumeSnafu { key })?;
         }
         Ok(())
     }
@@ -1430,7 +1489,7 @@ impl ReplicationRuntimeComponent {
         Ok(())
     }
 
-    /// Commit one listener response and return its effect on pending work.
+    /// Commit one response from policy or the listener and return its effect on pending work.
     async fn apply_pending_group_decision_response(
         &mut self,
         response: PendingGroupDecisionResponse,
@@ -3869,7 +3928,7 @@ impl ComponentLifecycle for ReplicationRuntimeComponent {
                 .hold()
                 .whatever_unrecoverable("replication runtime actor ref was unavailable")?;
             async_self
-                .replay_pending_group_decisions(runtime_ref)
+                .reevaluate_pending_group_decisions(runtime_ref)
                 .await
                 .whatever_unrecoverable("replication runtime startup failed")?;
             async_self

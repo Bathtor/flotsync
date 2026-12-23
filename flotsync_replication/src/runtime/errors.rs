@@ -6,8 +6,10 @@ use crate::{
         DatasetId,
         ErrorClassification,
         ErrorClassificationSource,
+        GroupDecisionError,
         ListenerError,
         MigrationId,
+        PendingGroupWorkKey,
         PublicationFailure,
         PublishFailure,
         PublishFieldRejection,
@@ -554,16 +556,63 @@ pub(super) enum RuntimeStartupError {
         #[snafu(source(from(GroupInstallError, Box::new)))]
         source: Box<GroupInstallError>,
     },
-    #[snafu(display("Listener rejected one pending group decision replay event: {source}"))]
-    ReplayPendingDecision { source: ListenerError },
+    /// The runtime could not classify stored undecided work under the current policy.
     #[snafu(display(
-        "Pending group activation resume is not implemented; found {activation_count} activation record(s)."
+        "Could not classify pending group decision {key:?} on startup at {location}: {source}"
     ))]
-    PendingGroupActivationResumeUnsupported { activation_count: usize },
-    #[snafu(display("Pending group activation resume failed: {source}"))]
+    PendingGroupPolicy {
+        /// Identifies the unresolved work being classified.
+        key: PendingGroupWorkKey,
+        #[snafu(source(from(InboundDeliveryError, Box::new)))]
+        source: Box<InboundDeliveryError>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// Applying the policy failed or the commit outcome is uncertain.
+    #[snafu(display(
+        "Could not apply policy to pending group decision {key:?} on startup at {location}: {source}"
+    ))]
+    PendingGroupResolution {
+        /// Identifies the work whose resolution transaction failed.
+        key: PendingGroupWorkKey,
+        #[snafu(source(from(GroupDecisionError, Box::new)))]
+        source: Box<GroupDecisionError>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// The listener failed while handling the invitation replay event.
+    #[snafu(display(
+        "Listener failed while handling pending group decision {key:?} on startup at {location}: {source}"
+    ))]
+    ReplayPendingDecision {
+        /// Identifies the invitation the listener was asked to resolve.
+        key: PendingGroupWorkKey,
+        source: ListenerError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// The listener failed while handling the replay event for one source group's proposals.
+    #[snafu(display(
+        "Listener failed while handling pending migration proposals for group {old_group_id} on startup at {location}: {source}"
+    ))]
+    ReplayPendingMigrationProposals {
+        /// Identifies the group that each proposal would replace.
+        old_group_id: GroupId,
+        source: ListenerError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// The runtime could not finish activation or notify the listener about it.
+    #[snafu(display(
+        "Could not resume accepted group activation {key:?} on startup at {location}: {source}"
+    ))]
     PendingGroupActivationResume {
+        /// Identifies the accepted work being activated.
+        key: PendingGroupWorkKey,
         #[snafu(source(from(GroupActivationError, Box::new)))]
         source: Box<GroupActivationError>,
+        #[snafu(implicit)]
+        location: Location,
     },
 }
 
@@ -572,9 +621,12 @@ impl ErrorClassificationSource for RuntimeStartupError {
         match self {
             Self::StoreStartup { source, .. } => source.error_classification(),
             Self::InvalidGroup { source, .. } => source.error_classification(),
-            Self::PendingGroupActivationResume { source } => source.error_classification(),
-            Self::ReplayPendingDecision { .. }
-            | Self::PendingGroupActivationResumeUnsupported { .. } => None,
+            Self::PendingGroupPolicy { source, .. } => source.error_classification(),
+            Self::PendingGroupResolution { source, .. } => source.error_classification(),
+            Self::PendingGroupActivationResume { source, .. } => source.error_classification(),
+            Self::ReplayPendingDecision { .. } | Self::ReplayPendingMigrationProposals { .. } => {
+                None
+            }
         }
     }
 }
