@@ -1,12 +1,7 @@
 use super::{
     catch_up_manager::CatchUpManagerComponent,
     component::ReplicationRuntimeComponent,
-    errors::{
-        ChangeGroupMembershipError,
-        GroupInstallError,
-        InboundDeliveryError,
-        RuntimeStartupError,
-    },
+    errors::{GroupInstallError, InboundDeliveryError, RuntimeStartupError},
     group_state::{RuntimeGroupStateSnapshot, SharedGroupState},
     handle::{
         ReplicationRuntime,
@@ -45,10 +40,11 @@ use crate::{
     SqliteReplicationStoreProvisioner,
     api::{
         ApiError,
-        ApiOperationFailure,
         ApplicationReadToken,
         ApplicationSchemas,
         AuthorityScope,
+        ChangeGroupMembershipError,
+        ChangeGroupMembershipFailure,
         ChangeGroupMembershipRequest,
         CreateGroupFailure,
         CreateGroupRequest,
@@ -97,6 +93,7 @@ use crate::{
         MemberKeyTrustRequirement,
         MemberPublicKeyPredicate,
         MemberPublicKeysRecord,
+        MembershipReplacementStatus,
         MigrationId,
         MigrationProposal,
         MigrationProposalResponder,
@@ -382,6 +379,9 @@ enum ReadTransactionFailure {
     AfterNextActivationCommit,
     /// Fail the next read transaction, then disable the injection.
     NextReadTransaction,
+    /// Fail the activation handler's next read. The handler starts opening it in the same poll
+    /// that completes the commit, so concurrent delivery reads on other threads cannot take it.
+    NextActivationRead(std::thread::ThreadId),
 }
 
 /// One injected outcome for an exact update-payload lookup.
@@ -421,6 +421,8 @@ struct FailingStoreControlState {
     /// A one-shot failure after staging a binding for the selected fingerprint.
     key_write_failure: Option<(KeyFingerprint, ErrorClassification)>,
     read_transaction_failure: ReadTransactionFailure,
+    /// Holds the injected post-activation read failure until the test releases it.
+    activation_read_failure_release: Option<KFuture<()>>,
     fail_next_read_release: Option<ErrorClassification>,
     read_release_count: usize,
     snapshot_scan_failures: VecDeque<ErrorClassification>,
@@ -543,6 +545,15 @@ impl<S> FailingStore<S> {
             ReadTransactionFailure::AfterNextActivationCommit;
     }
 
+    /// Hold the next post-activation read failure so the test can inspect concurrent delivery.
+    fn pause_activation_read_failure(&self) -> KPromise<()> {
+        let (release, resume) = promise();
+        let mut control = Self::lock_control(&self.control);
+        control.read_transaction_failure = ReadTransactionFailure::AfterNextActivationCommit;
+        control.activation_read_failure_release = Some(resume);
+        release
+    }
+
     /// Fail the next explicit read-transaction release.
     fn fail_next_read_release(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control).fail_next_read_release = Some(classification);
@@ -627,17 +638,29 @@ where
     fn begin_read_transaction(
         &self,
     ) -> BoxFuture<'_, Result<Box<dyn ReplicationStoreReadTransaction>, StoreError>> {
-        let should_fail = {
+        let (should_fail, release) = {
             let mut failure = Self::lock_control(&self.control);
-            if failure.read_transaction_failure == ReadTransactionFailure::NextReadTransaction {
+            let should_fail = match failure.read_transaction_failure {
+                ReadTransactionFailure::NextReadTransaction => true,
+                ReadTransactionFailure::NextActivationRead(thread) => {
+                    thread == std::thread::current().id()
+                }
+                _ => false,
+            };
+            if should_fail {
                 failure.read_transaction_failure = ReadTransactionFailure::Disabled;
-                true
+                (true, failure.activation_read_failure_release.take())
             } else {
-                false
+                (false, None)
             }
         };
         if should_fail {
             return async move {
+                if let Some(release) = release {
+                    release
+                        .await
+                        .expect("test should release the provider read");
+                }
                 let source =
                     std::io::Error::other("failing store intentionally failed read transaction");
                 Err::<Box<dyn ReplicationStoreReadTransaction>, _>(source)
@@ -1542,7 +1565,8 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
                     && control.read_transaction_failure
                         == ReadTransactionFailure::AfterNextActivationCommit
                 {
-                    control.read_transaction_failure = ReadTransactionFailure::NextReadTransaction;
+                    control.read_transaction_failure =
+                        ReadTransactionFailure::NextActivationRead(std::thread::current().id());
                 }
                 let failure = match control.commit_reply_fault {
                     Some(CommitReplyFault::NextCommit(classification)) => Some(classification),

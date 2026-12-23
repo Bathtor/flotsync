@@ -1,10 +1,13 @@
 use crate::{
     api::{
+        ChangeGroupMembershipFailure,
+        CommitStatus,
         CreateGroupFailure,
         DatasetId,
         ErrorClassification,
         ErrorClassificationSource,
         ListenerError,
+        MigrationId,
         PublicationFailure,
         PublishFailure,
         PublishFieldRejection,
@@ -16,7 +19,9 @@ use crate::{
         RowId,
         StoreError,
         SummaryFailure,
+        change_group_membership_failure,
         create_group_failure,
+        security::PermittedKeySelectionFailure,
     },
     codecs::messages::RuntimeMessageError,
     delivery::security::DeliverySecurityError,
@@ -30,14 +35,14 @@ use flotsync_core::{
     versions::{UpdateId, VersionVector},
 };
 use flotsync_data_types::{
-    InMemoryValueDataError,
     OperationError,
     schema::datamodel::{DataModelValueError, InitialValueRowsEmbeddingError, SchemaValueError},
 };
 use flotsync_messages::codecs::datamodel::OperationCodecError;
+use flotsync_utils::NonOwningPhantomData;
 use kompact::prelude::PromiseErr;
 use snafu::{IntoError, Location, NoneError, prelude::*};
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 use uuid::Uuid;
 
 /// Boxed source for errors that do not expose a useful typed runtime boundary.
@@ -126,13 +131,14 @@ pub(crate) enum GroupLifecycleTransitionError {
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)), module(accept_migration))]
 pub(crate) enum AcceptMigrationError {
-    #[snafu(display("Target group material could not be prepared: {source}"))]
-    PrepareTarget {
-        #[snafu(source(from(GroupActivationError, Box::new)))]
-        source: Box<GroupActivationError>,
+    #[snafu(display(
+        "Replication-store access failed while accepting migration at {location}: {source}"
+    ))]
+    StoreAccess {
+        source: StoreError,
+        #[snafu(implicit)]
+        location: Location,
     },
-    #[snafu(display("Replication-store access failed while accepting migration: {source}"))]
-    StoreAccess { source: StoreError },
     #[snafu(display("Old-group lifecycle rejected migration acceptance: {source}"))]
     Lifecycle {
         source: GroupLifecycleTransitionError,
@@ -142,8 +148,7 @@ pub(crate) enum AcceptMigrationError {
 impl ErrorClassificationSource for AcceptMigrationError {
     fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::PrepareTarget { source } => source.error_classification(),
-            Self::StoreAccess { source } => source.error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
             Self::Lifecycle { .. } => None,
         }
     }
@@ -164,15 +169,6 @@ pub(super) enum GroupSetupError {
     BuildGroupSetup { source: RuntimeMessageError },
 }
 
-impl From<GroupSetupError> for ChangeGroupMembershipError {
-    fn from(error: GroupSetupError) -> Self {
-        match error {
-            GroupSetupError::Security { source } => Self::Security { source },
-            GroupSetupError::BuildGroupSetup { source } => Self::BuildGroupSetup { source },
-        }
-    }
-}
-
 /// Translate shared bootstrap errors while exposing actionable sources to creation callers.
 pub(super) struct GroupCreationSetupContext;
 
@@ -182,35 +178,239 @@ impl IntoError<CreateGroupFailure> for GroupCreationSetupContext {
     fn into_error(self, source: GroupSetupError) -> CreateGroupFailure {
         use create_group_failure::{KeySelectionSnafu, PreparationSnafu, StoreAccessSnafu};
 
-        match source {
-            GroupSetupError::Security { source } => match *source {
+        match source.into_api_cause() {
+            GroupSetupCause::KeySelection(source) => KeySelectionSnafu.into_error(source),
+            GroupSetupCause::StoreAccess(source) => StoreAccessSnafu.into_error(source),
+            GroupSetupCause::Preparation {
+                source_classification,
+                source,
+            } => PreparationSnafu {
+                source_classification,
+            }
+            .into_error(source),
+        }
+    }
+}
+
+/// Expose the causes of bootstrap preparation failures to membership replacement callers.
+pub(super) struct MembershipSetupContext;
+
+impl IntoError<ChangeGroupMembershipFailure> for MembershipSetupContext {
+    type Source = GroupSetupError;
+
+    fn into_error(self, source: GroupSetupError) -> ChangeGroupMembershipFailure {
+        use change_group_membership_failure::{
+            KeySelectionSnafu,
+            PreparationSnafu,
+            StoreAccessSnafu,
+        };
+
+        match source.into_api_cause() {
+            GroupSetupCause::KeySelection(source) => KeySelectionSnafu.into_error(source),
+            GroupSetupCause::StoreAccess(source) => StoreAccessSnafu.into_error(source),
+            GroupSetupCause::Preparation {
+                source_classification,
+                source,
+            } => PreparationSnafu {
+                source_classification,
+            }
+            .into_error(source),
+        }
+    }
+}
+
+impl GroupSetupError {
+    /// Separate actionable sources from diagnostic failures common to group setup operations.
+    fn into_api_cause(self) -> GroupSetupCause {
+        match self {
+            Self::Security { source } => match *source {
                 DeliverySecurityError::SecurityStore {
                     source: SecurityStoreError::PermittedKeySelection { source },
-                } => KeySelectionSnafu.into_error(source),
+                } => GroupSetupCause::KeySelection(source),
                 DeliverySecurityError::StoreAccess { source, location }
                 | DeliverySecurityError::SecurityStore {
                     source: SecurityStoreError::StoreAccess { source, location },
                 } => {
                     log::warn!("Group setup store access failed at {location}: {source}");
-                    StoreAccessSnafu.into_error(source)
+                    GroupSetupCause::StoreAccess(source)
                 }
                 DeliverySecurityError::SecurityStore {
                     source: SecurityStoreError::InvalidKeyMaterial { source },
-                } => PreparationSnafu {
+                } => GroupSetupCause::Preparation {
                     source_classification: source.error_classification(),
-                }
-                .into_error(source.into()),
-                source => PreparationSnafu {
+                    source: source.into(),
+                },
+                source => GroupSetupCause::Preparation {
                     source_classification: source.error_classification(),
-                }
-                .into_error(source.into()),
+                    source: source.into(),
+                },
             },
-            GroupSetupError::BuildGroupSetup { source } => PreparationSnafu {
+            Self::BuildGroupSetup { source } => GroupSetupCause::Preparation {
                 source_classification: None,
-            }
-            .into_error(source.into()),
+                source: source.into(),
+            },
         }
     }
+}
+
+/// Carries the shared causes selected for a public group setup operation.
+enum GroupSetupCause {
+    /// Policy could not select a permitted member key.
+    KeySelection(PermittedKeySelectionFailure),
+    /// Access to setup data in the store failed.
+    StoreAccess(StoreError),
+    /// The setup could not be prepared for another reason.
+    Preparation {
+        /// This is the source's recovery advice, or `None` if it supplies no classification.
+        source_classification: Option<ErrorClassification>,
+        source: BoxedError,
+    },
+}
+
+/// Attach available source advice to an error before staging is committed.
+pub(super) struct MembershipPreparationContext<E> {
+    /// This selects the source type supplied by the operation.
+    source: NonOwningPhantomData<E>,
+}
+
+impl<E> MembershipPreparationContext<E> {
+    /// Select the available recovery advice from the source.
+    pub(super) const fn new() -> Self {
+        Self {
+            source: PhantomData,
+        }
+    }
+}
+
+impl<E> IntoError<ChangeGroupMembershipFailure> for MembershipPreparationContext<E>
+where
+    E: ErrorClassificationSource + Into<BoxedError>,
+{
+    type Source = E;
+
+    fn into_error(self, source: E) -> ChangeGroupMembershipFailure {
+        change_group_membership_failure::PreparationSnafu {
+            source_classification: source.error_classification(),
+        }
+        .into_error(source.into())
+    }
+}
+
+/// Expose actionable store and group state failures while staging accepted migration work.
+pub(super) struct MembershipStagingContext;
+
+impl IntoError<ChangeGroupMembershipFailure> for MembershipStagingContext {
+    type Source = AcceptMigrationError;
+
+    fn into_error(self, source: AcceptMigrationError) -> ChangeGroupMembershipFailure {
+        use change_group_membership_failure::{
+            GroupNotWritableSnafu,
+            StoreAccessSnafu,
+            UnknownGroupSnafu,
+        };
+
+        match source {
+            AcceptMigrationError::StoreAccess { source, location } => {
+                log_membership_store_failure(&source, location);
+                StoreAccessSnafu.into_error(source)
+            }
+            AcceptMigrationError::Lifecycle {
+                source: GroupLifecycleTransitionError::UnknownGroup { group_id },
+            } => UnknownGroupSnafu { group_id }.build(),
+            AcceptMigrationError::Lifecycle {
+                source: GroupLifecycleTransitionError::NotOpen { group_id, .. },
+            } => GroupNotWritableSnafu { group_id }.build(),
+            source @ AcceptMigrationError::Lifecycle { .. } => {
+                MembershipPreparationContext::new().into_error(source)
+            }
+        }
+    }
+}
+
+/// Preserve the accepted replacement ID and distinguish an unconfirmed activation commit.
+pub(super) struct MembershipActivationContext {
+    /// This identifies the staged replacement whose activation failed.
+    pub(super) migration_id: MigrationId,
+}
+
+impl IntoError<ChangeGroupMembershipFailure> for MembershipActivationContext {
+    type Source = GroupActivationError;
+
+    fn into_error(self, source: GroupActivationError) -> ChangeGroupMembershipFailure {
+        let commit_status = source.commit_status();
+        let source_classification = source.error_classification();
+        let source: BoxedError = match source {
+            GroupActivationError::StoreAccess { source, location }
+            | GroupActivationError::Commit {
+                source, location, ..
+            } => {
+                log_membership_store_failure(&source, location);
+                source.into()
+            }
+            GroupActivationError::InvalidPersistedGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!("Persisted group {group_id} was invalid at {location}: {source}");
+                source
+            }
+            source => source.into(),
+        };
+        change_group_membership_failure::ActivationSnafu {
+            migration_id: self.migration_id,
+            commit_status,
+            source_classification,
+        }
+        .into_error(source)
+    }
+}
+
+/// Classify a store failure while preparing or staging a replacement.
+pub(super) struct MembershipStoreContext {
+    /// This records the replacement when staging commit has been attempted.
+    migration_id: Option<MigrationId>,
+    /// This identifies the internal call site that encountered the failure.
+    location: Location,
+}
+
+impl MembershipStoreContext {
+    /// Record a call site before staging commit is attempted.
+    #[track_caller]
+    pub(super) fn before_commit() -> Self {
+        Self {
+            migration_id: None,
+            location: snafu::location!(),
+        }
+    }
+
+    /// Record the staging commit call site and the ID that may have been accepted.
+    #[track_caller]
+    pub(super) fn staging_commit(migration_id: MigrationId) -> Self {
+        Self {
+            migration_id: Some(migration_id),
+            location: snafu::location!(),
+        }
+    }
+}
+
+impl IntoError<ChangeGroupMembershipFailure> for MembershipStoreContext {
+    type Source = StoreError;
+
+    fn into_error(self, source: StoreError) -> ChangeGroupMembershipFailure {
+        use change_group_membership_failure::{StagingUncertainSnafu, StoreAccessSnafu};
+
+        log_membership_store_failure(&source, self.location);
+        match self.migration_id {
+            Some(migration_id) => StagingUncertainSnafu { migration_id }.into_error(source),
+            None => StoreAccessSnafu.into_error(source),
+        }
+    }
+}
+
+/// Record an underlying membership replacement store fault at its runtime call site.
+fn log_membership_store_failure(source: &StoreError, location: Location) {
+    log::warn!("Membership replacement store access failed at {location}: {source}");
 }
 
 /// Add the allocated group ID only when the installation outcome is uncertain.
@@ -380,85 +580,6 @@ impl ErrorClassificationSource for RuntimeStartupError {
 }
 
 #[derive(Debug, Snafu)]
-#[snafu(visibility(pub(crate)), module(change_membership))]
-pub(crate) enum ChangeGroupMembershipError {
-    #[snafu(display("Successor group name must not be empty after trimming."))]
-    EmptyGroupName,
-    #[snafu(display("A membership change requires a non-nil group id."))]
-    NilGroupId,
-    #[snafu(display("Group {group_id} is not hosted by this runtime."))]
-    UnknownGroup { group_id: GroupId },
-    #[snafu(display("Group {group_id} no longer accepts membership changes."))]
-    GroupNotWritable { group_id: GroupId },
-    #[snafu(display("New group members were invalid: {source}"))]
-    InvalidMembers { source: GroupMembersError },
-    #[snafu(display("New group members must include the local member {local_member}."))]
-    LocalMemberMissing { local_member: MemberIdentity },
-    #[snafu(display("Persisted group {group_id} was invalid at {location}: {source}"))]
-    InvalidPersistedGroup {
-        group_id: GroupId,
-        #[snafu(source(from(GroupInstallError, Box::new)))]
-        source: Box<GroupInstallError>,
-        #[snafu(implicit)]
-        location: Location,
-    },
-    #[snafu(display("Replication-store access failed at {location}: {source}"))]
-    StoreAccess {
-        source: StoreError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-    #[snafu(display("Migration inline snapshot could not project row {row_id}: {source}"))]
-    SnapshotRowValue {
-        row_id: RowId,
-        #[snafu(source(from(InMemoryValueDataError, Box::new)))]
-        source: Box<InMemoryValueDataError>,
-    },
-    #[snafu(display(
-        "Migration inline snapshot scan for dataset '{dataset_id}' in group {group_id} did not exhaust in one storage call."
-    ))]
-    IncompleteInitialSnapshotScan {
-        group_id: GroupId,
-        dataset_id: DatasetId,
-    },
-    #[snafu(display("Failed to prepare secure migration bootstrap material: {source}"))]
-    Security {
-        #[snafu(source(from(DeliverySecurityError, Box::new)))]
-        source: Box<DeliverySecurityError>,
-    },
-    #[snafu(display("Failed to build the migration group-setup runtime message: {source}"))]
-    BuildGroupSetup { source: RuntimeMessageError },
-    #[snafu(display("Failed to activate locally prepared membership state: {source}"))]
-    ActivateGroup {
-        #[snafu(source(from(GroupActivationError, Box::new)))]
-        source: Box<GroupActivationError>,
-    },
-    #[snafu(display("Listener rejected one local migration data-change event: {source}"))]
-    NotifyListener { source: ListenerError },
-}
-
-impl ErrorClassificationSource for ChangeGroupMembershipError {
-    fn error_classification(&self) -> Option<ErrorClassification> {
-        match self {
-            Self::InvalidPersistedGroup { source, .. } => source.error_classification(),
-            Self::StoreAccess { source, .. } => source.error_classification(),
-            Self::Security { source } => source.error_classification(),
-            Self::ActivateGroup { source } => source.error_classification(),
-            Self::EmptyGroupName
-            | Self::NilGroupId
-            | Self::UnknownGroup { .. }
-            | Self::GroupNotWritable { .. }
-            | Self::InvalidMembers { .. }
-            | Self::LocalMemberMissing { .. }
-            | Self::SnapshotRowValue { .. }
-            | Self::IncompleteInitialSnapshotScan { .. }
-            | Self::BuildGroupSetup { .. }
-            | Self::NotifyListener { .. } => None,
-        }
-    }
-}
-
-#[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)), module(activation))]
 pub(crate) enum GroupActivationError {
     #[snafu(display("Accepted group activation {group_id} has no stored group material."))]
@@ -545,6 +666,15 @@ impl GroupActivationError {
     /// Return whether the runtime component cannot safely continue after this error.
     pub(crate) const fn is_unrecoverable(&self) -> bool {
         matches!(self, Self::PostCommitStoreAccess { .. })
+    }
+
+    /// Return the commit status of an activation failure reported before post-commit work.
+    pub(super) const fn commit_status(&self) -> CommitStatus {
+        if matches!(self, Self::Commit { .. }) {
+            CommitStatus::Uncertain
+        } else {
+            CommitStatus::NotAttempted
+        }
     }
 }
 
@@ -1107,7 +1237,7 @@ mod tests {
             .expect_err("group creation should preserve the store failure");
         let membership_error = Err::<(), _>(setup_error())
             .context(group_setup_error::SecuritySnafu)
-            .map_err(ChangeGroupMembershipError::from)
+            .context(MembershipSetupContext)
             .expect_err("membership change should preserve the store failure");
         let store_classification = test_store_error().classification();
 
@@ -1122,7 +1252,7 @@ mod tests {
         );
         assert_eq!(
             membership_error.error_classification(),
-            Some(store_classification)
+            Some(store_classification.with_operation(ErrorOperation::ChangeGroupMembership))
         );
     }
 

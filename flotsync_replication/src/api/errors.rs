@@ -206,6 +206,9 @@ impl<E: StdError + 'static> ApiError<E> {
             Some(ErrorOperation::Publish) => "Publication was not submitted: ",
             Some(ErrorOperation::RequestSummary) => "Summary request was not submitted: ",
             Some(ErrorOperation::CreateGroup) => "Group creation was not submitted: ",
+            Some(ErrorOperation::ChangeGroupMembership) => {
+                "Membership replacement was not submitted: "
+            }
             _ => "",
         }
     }
@@ -221,6 +224,9 @@ impl<E: StdError + 'static> ApiError<E> {
             }
             ErrorOperation::CreateGroup => {
                 "Group creation outcome is unknown: The dispatched request did not return a reply. Reload and reconcile from the store before creating again."
+            }
+            ErrorOperation::ChangeGroupMembership => {
+                "Membership replacement outcome is unknown: The dispatched request did not return a reply. Reload and reconcile from the store before requesting another replacement."
             }
             ErrorOperation::RespondToGroupDecision => {
                 "Group decision outcome is unknown: The dispatched response did not return a runtime reply. It may have committed."
@@ -271,33 +277,6 @@ pub enum ApiOperationFailure {
         /// Concrete operation error retained for diagnostics and downcasting.
         source: BoxError,
     },
-}
-
-impl ApiError {
-    /// Box one error while preserving an explicitly exposed store classification.
-    ///
-    /// Store-classified sources use [`ApiOperationFailure::StoreExternal`].
-    pub(crate) fn from_store_classification_source<E>(source: E) -> Self
-    where
-        E: ErrorClassificationSource + Into<BoxError>,
-    {
-        let store_classification = source
-            .error_classification()
-            .filter(|classification| classification.operation == ErrorOperation::Store);
-        let failure = if let Some(classification) = store_classification {
-            // Snapshot the small classification at this type-erasure boundary so this variant is
-            // always classified while `BoxError` retains ordinary Snafu sourcing and downcasting.
-            ApiOperationFailure::StoreExternal {
-                classification,
-                source: source.into(),
-            }
-        } else {
-            ApiOperationFailure::ApiExternal {
-                source: source.into(),
-            }
-        };
-        failure.into()
-    }
 }
 
 impl ErrorClassificationSource for ApiOperationFailure {
@@ -601,12 +580,15 @@ mod tests {
     }
 
     #[test]
-    fn explicit_api_conversion_preserves_classification_and_concrete_source() {
+    fn api_operation_store_error_exposes_classification_and_concrete_source() {
         let source = test_store_error();
         let classification = source.classification();
         let expected_display =
             format!("Replication API store operation failed [{classification}]: {source}");
-        let error = ApiError::from_store_classification_source(source);
+        let error = ApiError::from(ApiOperationFailure::StoreExternal {
+            classification,
+            source: source.into(),
+        });
 
         assert_eq!(error.error_classification(), Some(test_classification()));
         assert_eq!(error.to_string(), expected_display);
@@ -626,8 +608,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_api_conversion_does_not_invent_an_unknown_classification() {
-        let error = ApiError::from_store_classification_source(UnclassifiedError);
+    fn api_operation_external_error_has_no_classification() {
+        let error = ApiError::from(ApiOperationFailure::ApiExternal {
+            source: UnclassifiedError.into(),
+        });
 
         assert_eq!(error.error_classification(), None);
         match error {

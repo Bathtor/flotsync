@@ -160,6 +160,7 @@ fn print_fingerprint(label: &str, fingerprint: KeyFingerprint) {
 mod tests {
     use super::*;
     use flotsync_replication::{
+        ChangeGroupMembershipError,
         ChangeGroupMembershipRequest,
         CreateGroupRequest,
         MigrationId,
@@ -263,7 +264,7 @@ mod tests {
         fn change_group_membership(
             &self,
             _request: ChangeGroupMembershipRequest,
-        ) -> FutureResult<MigrationId, ApiError> {
+        ) -> FutureResult<MigrationId, ChangeGroupMembershipError> {
             panic!("checklist key tests must not change membership")
         }
     }

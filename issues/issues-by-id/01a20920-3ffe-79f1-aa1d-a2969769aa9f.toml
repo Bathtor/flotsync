@@ -2,15 +2,36 @@ id = "01a20920-3ffe-79f1-aa1d-a2969769aa9f"
 ref = "flotsync-5du"
 title = "Expose membership replacement checkpoints to applications"
 body = """
-A2. Distinguish rejection before staging, source read-only with activation pending, and successor activation committed. Preserve known group identities and distinguish post-commit failure to open the listener row transaction from failed delivery after setup submission. Document how callers recover at each checkpoint and test the intermediate states and lost reply.
+A2. Expose membership replacement checkpoints so an application can distinguish correcting a rejected request from recovering a staged or committed replacement.
 
-## Scope after flotsync-qc7
+## Agreed plan
 
-Implement membership-specific payloads of ApiError<E> for the checkpoints above, including group and successor identities when established. Classify uncertain commit and a dispatched request with a lost reply conservatively. The caller must be able to distinguish reconciliation of an already staged replacement from safe correction of a rejected request. Use the shared runtime variants for dispatch and reply failures."""
-status = "open"
+A. Return FutureResult<MigrationId, ChangeGroupMembershipError> with ChangeGroupMembershipError = ApiError<ChangeGroupMembershipFailure>. Use eager ask and shared pre-dispatch and lost-reply variants. Adapt all callers. Expose actionable input, non-writable group, key selection, preparation, storage, activation, listener preparation and listener failures. Reuse PermittedKeySelectionFailure, CommitStatus where useful, StoreError and ListenerError. Keep diagnostics and locations internal. Prefer Snafu contexts and avoid duplicating variants.
+
+B. Derive MembershipReplacementStatus via ChangeGroupMembershipFailure::status(). NotStaged means this attempt made no change. Preserve source identity where useful without exposing unused successor IDs. StagingUncertain { migration_id } requires reconciliation from storage. ActivationPending { migration_id } confirms the predecessor is read-only with pending work. ActivationUncertain { migration_id } confirms staging but activation may already have committed. Activated { migration_id } confirms a closed predecessor and locally active successor. Never repeat a staged replacement. Explain reload and application view recovery at each checkpoint. ReplyLost has no known successor.
+
+C. After confirmed activation and live installation submit remote setup BEFORE opening the listener row transaction, then notify the listener and await acceptance before success. Preserve proposals for continuing members and invitations for new members. On provider read failure return a typed ListenerPreparation error before faulting the runtime, preserving integrity policy. Listener rejection returns Listener. Both confirm Activated and submission. Separate activation from provider preparation while preserving all other activation paths.
+
+D. Add ErrorOperation::ChangeGroupMembership. Document group management codes GC for creation, GM for membership change and GD for decisions. Reserve GX for the family and keep summary queries at QX. Invalid requests and unknown groups use Request or Group / InvalidRequest / CorrectRequest. Non-writable source and key refusal use Group or Record / ConflictingState / Reconcile. Inherit pre-staging store advice. Uncertain staging uses Request / inherited class / Reconcile. Pending or uncertain activation uses Group / inherited class where available / Reconcile. Listener preparation uses Runtime / inherited class / Recreate. Listener failure uses ApplicationView / Unknown / Reconcile. Lost reply uses Request / Unavailable / Reconcile. Dispatch failure uses Runtime / Unavailable / Recreate.
+
+E. Document that setup submission confirms neither persistence nor delivery or acceptance. Leave reliable delivery and reinitiation after restart to P2 flotsync-p13. No resend changes here.
+
+F. Reuse existing fault injection and mesh fixtures. Test rejection, key refusal, failure before staging, both commits succeeding but reporting failure, pending activation, provider failure and runtime fault, listener rejection, remote setup ordering, success with lineage and snapshot, pre-dispatch failure, lost reply and dropped observer. Check stored, live and listener state. Run formatting, pedantic Clippy, replication and example tests.
+
+Estimate 680–980 LOC including 180–240 API, 130–190 runtime mapping, 80–130 ordering, 250–350 tests, 40–70 docs and consumers."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 3
+assignee = "codex"
 blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
 parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
 created_at = "2026-11-23T15:57:18.206459Z"
-updated_at = "2026-11-28T14:04:27.541971Z"
+updated_at = "2026-12-23T10:04:22.880037Z"
+closed_at = "2026-12-23T10:04:22.880037Z"
+
+[[comments]]
+id = "01a2a25b-ebe0-7d80-9374-290bc74a5817"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-23T10:04:22.880037Z"

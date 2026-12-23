@@ -52,11 +52,7 @@ pub(super) fn activation_failure(
     key: PendingGroupWorkKey,
     source: GroupActivationError,
 ) -> GroupDecisionError {
-    let commit_status = if matches!(source, GroupActivationError::Commit { .. }) {
-        CommitStatus::Uncertain
-    } else {
-        CommitStatus::NotAttempted
-    };
+    let commit_status = source.commit_status();
     GroupDecisionFailure::Activation {
         key,
         commit_status,
@@ -123,6 +119,19 @@ pub(super) struct PendingGroupActivationOutcome {
     pub(super) read_position: DataChangeReadPosition,
     /// Single-consumer stream which owns any read transaction needed for row comparison.
     pub(super) rows: Box<RowProvider>,
+}
+
+/// Describes the committed activation whose row provider has yet to be opened.
+pub(super) struct CommittedPendingGroupActivation {
+    /// This identifies the activated work and the listener event's lineage.
+    pub(super) key: PendingGroupWorkKey,
+    /// This is the schema used to read rows for the listener.
+    pub(super) group_schema: GroupSchema,
+    /// This records the predecessor's local member index and final versions when hosted here.
+    /// It is absent for invitation activations.
+    pub(super) hosted_predecessor: Option<(MemberIndex, VersionVector)>,
+    /// This fixes the successor's read position at activation.
+    pub(super) read_token: GroupReadToken,
 }
 
 /// Verified target-group material together with its current activation state.

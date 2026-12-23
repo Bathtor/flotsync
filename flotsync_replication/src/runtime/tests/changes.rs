@@ -868,15 +868,23 @@ fn membership_change_rejects_empty_replacement_name_and_can_clear_metadata() {
         },
     ))
     .expect_err("empty-after-trim replacement name should fail");
-    match error {
+    let failure = match error {
         ApiError::OperationFailed {
-            source: ApiOperationFailure::ApiExternal { source },
-        } => assert!(matches!(
-            source.downcast_ref::<ChangeGroupMembershipError>(),
-            Some(ChangeGroupMembershipError::EmptyGroupName)
-        )),
+            source: ChangeGroupMembershipFailure::EmptyGroupName,
+        } => ChangeGroupMembershipFailure::EmptyGroupName,
         error => panic!("unexpected API error: {error:?}"),
-    }
+    };
+    assert_eq!(failure.status(), MembershipReplacementStatus::NotStaged);
+    assert_eq!(
+        failure.classification(),
+        ErrorClassification::UNKNOWN
+            .with_operation(ErrorOperation::ChangeGroupMembership)
+            .with_scope(ErrorScope::Request)
+            .with_class(ErrorClass::InvalidRequest)
+            .with_resolution(ErrorResolution::CorrectRequest)
+    );
+    assert_eq!(load_persisted_groups(store.as_ref()).len(), 1);
+    assert_eq!(listener.captured_data_changes().len(), 1);
 
     let migration_id = wait_for_test_reply(runtime.change_group_membership(
         ChangeGroupMembershipRequest {
@@ -922,15 +930,12 @@ fn membership_change_default_rejects_nil_group_id() {
         runtime.change_group_membership(ChangeGroupMembershipRequest::default()),
     )
     .expect_err("default request should be incomplete");
-    match error {
+    assert_matches!(
+        error,
         ApiError::OperationFailed {
-            source: ApiOperationFailure::ApiExternal { source },
-        } => assert!(matches!(
-            source.downcast_ref::<ChangeGroupMembershipError>(),
-            Some(ChangeGroupMembershipError::NilGroupId)
-        )),
-        error => panic!("unexpected API error: {error:?}"),
-    }
+            source: ChangeGroupMembershipFailure::NilGroupId
+        }
+    );
 }
 
 #[test]
@@ -990,16 +995,28 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
         if rejected_group == group_id
     );
     assert_eq!(runtime.group_read_token_for_test(group_id), read_token);
-    assert!(
-        wait_for_test_reply(
-            runtime.change_group_membership(ChangeGroupMembershipRequest {
-                group_id,
-                add_members: HashSet::new(),
-                remove_members: HashSet::new(),
-                ..Default::default()
-            })
+    let error = wait_for_test_reply(runtime.change_group_membership(
+        ChangeGroupMembershipRequest {
+            group_id,
+            ..Default::default()
+        },
+    ))
+    .expect_err("read-only group should reject replacement");
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            ErrorClassification::UNKNOWN
+                .with_operation(ErrorOperation::ChangeGroupMembership)
+                .with_scope(ErrorScope::Group)
+                .with_class(ErrorClass::ConflictingState)
+                .with_resolution(ErrorResolution::Reconcile)
         )
-        .is_err()
+    );
+    assert_matches!(
+        error,
+        ApiError::OperationFailed {
+            source: ChangeGroupMembershipFailure::GroupNotWritable { group_id: rejected_group },
+        } if rejected_group == group_id
     );
 }
 

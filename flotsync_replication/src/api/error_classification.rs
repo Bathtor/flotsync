@@ -289,7 +289,12 @@ define_error_dimension! {
 }
 
 define_error_dimension! {
-    /// Operation the caller attempted.
+    /// Identifies the operation the caller attempted.
+    ///
+    /// The first letter identifies the operation family. The second letter identifies
+    /// a specific operation within that family or pads the code with `X`.
+    /// Group management operations share the prefix `G`. The code `GX` is reserved
+    /// for the family as a whole.
     pub enum ErrorOperation {
         /// Access the replication store.
         Store => "SX",
@@ -302,9 +307,11 @@ define_error_dimension! {
         /// Query a group member's observed version vector.
         RequestSummary => "QX",
         /// Create a new replication group.
-        CreateGroup => "GX",
+        CreateGroup => "GC",
+        /// Replace a replication group with updated membership.
+        ChangeGroupMembership => "GM",
         /// Respond to a pending group invitation or migration proposal.
-        RespondToGroupDecision => "DX",
+        RespondToGroupDecision => "GD",
         /// Read or update local public key state.
         ManagePublicKeys => "KX",
         /// The attempted operation is unspecified or unrecognised.

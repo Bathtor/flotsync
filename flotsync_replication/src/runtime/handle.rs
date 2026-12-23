@@ -29,6 +29,7 @@ use crate::{
         ApiResult,
         ApplicationReadToken,
         ApplicationSchemas,
+        ChangeGroupMembershipError,
         ChangeGroupMembershipRequest,
         CreateGroupError,
         CreateGroupRequest,
@@ -1224,18 +1225,6 @@ impl ReplicationRuntime {
         })
     }
 
-    /// Dispatch a request whose existing API reports a lost reply as runtime unavailability.
-    fn ask_with_legacy_errors<T, E>(
-        &self,
-        build: impl FnOnce(KPromise<ApiResult<T, E>>) -> ReplicationRuntimeMessage + Send + 'static,
-    ) -> FutureApiResult<T, E>
-    where
-        T: Send + 'static,
-        E: StdError + Send + 'static,
-    {
-        self.ask(build).map_err(legacy_dispatch_error).boxed()
-    }
-
     /// Return the live route-establishment actor used by diagnostic queries.
     fn route_establishment_ref(
         &self,
@@ -1291,16 +1280,6 @@ const RESTORE_RUNTIME: ErrorClassification = ErrorClassification::UNKNOWN
     .with_class(ErrorClass::Unavailable)
     .with_resolution(ErrorResolution::Recreate);
 
-/// Keep the existing unclassified outcome for APIs that report a lost reply as unavailability.
-fn legacy_dispatch_error<E: StdError + 'static>(error: ApiError<E>) -> ApiError<E> {
-    match error {
-        ApiError::ReplyLost { .. } => ApiError::RuntimeUnavailable {
-            classification: None,
-        },
-        other => other,
-    }
-}
-
 /// Classify dispatch failures and preserve errors delivered by the operation.
 fn classify_dispatch_error<E: StdError + 'static>(
     mut error: ApiError<E>,
@@ -1337,7 +1316,22 @@ fn classify_summary_dispatch_error(error: SummaryError) -> SummaryError {
 
 /// Require reconciliation if the runtime lost the result of a submitted creation.
 fn classify_group_creation_dispatch_error(error: CreateGroupError) -> CreateGroupError {
-    let restore_runtime = RESTORE_RUNTIME.with_operation(ErrorOperation::CreateGroup);
+    classify_group_write_dispatch_error(error, ErrorOperation::CreateGroup)
+}
+
+/// Require reconciliation if the runtime lost the result of a submitted replacement.
+fn classify_membership_dispatch_error(
+    error: ChangeGroupMembershipError,
+) -> ChangeGroupMembershipError {
+    classify_group_write_dispatch_error(error, ErrorOperation::ChangeGroupMembership)
+}
+
+/// Classify a group write that can commit before the runtime reply is lost.
+fn classify_group_write_dispatch_error<E: StdError + 'static>(
+    error: ApiError<E>,
+    operation: ErrorOperation,
+) -> ApiError<E> {
+    let restore_runtime = RESTORE_RUNTIME.with_operation(operation);
     let reply_lost = restore_runtime
         .with_scope(ErrorScope::Request)
         .with_resolution(ErrorResolution::Reconcile);
@@ -1456,10 +1450,12 @@ impl ReplicationApi for ReplicationRuntime {
     fn change_group_membership(
         &self,
         req: ChangeGroupMembershipRequest,
-    ) -> FutureApiResult<MigrationId> {
-        self.ask_with_legacy_errors(move |promise| {
+    ) -> FutureResult<MigrationId, ChangeGroupMembershipError> {
+        self.ask(move |promise| {
             ReplicationRuntimeMessage::ChangeGroupMembership(Ask::new(promise, req))
         })
+        .map_err(classify_membership_dispatch_error)
+        .boxed()
     }
 }
 
@@ -1554,6 +1550,19 @@ impl ReplicationRuntime {
     #[cfg(test)]
     pub(crate) fn wait_for_direct_peer_route_for_test(&self, peer: &MemberIdentity) {
         self.with_host_for_test(|host| host.wait_for_direct_peer_route(peer));
+    }
+
+    /// Wait until an unrecoverable handler error marks the runtime component as faulty or destroyed.
+    #[cfg(test)]
+    pub(super) fn wait_for_fault_for_test(&self) {
+        self.with_host_for_test(|host| {
+            let component = host.runtime_component();
+            flotsync_io::test_support::eventually(
+                TEST_REPLY_TIMEOUT,
+                || component.is_faulty() || component.is_destroyed(),
+                "runtime component should fault",
+            );
+        });
     }
 
     /// Capture one inbound message at an explicitly observed runtime boundary.
@@ -1737,6 +1746,21 @@ mod tests {
     }
 
     #[test]
+    fn membership_replacement_after_shutdown_reports_pre_dispatch_failure() {
+        let completion = std::future::ready(Ok(())).boxed().shared();
+        let runtime = runtime_with_shutdown_completion(completion);
+        let error = wait_for_test_reply(
+            runtime.change_group_membership(ChangeGroupMembershipRequest::default()),
+        )
+        .expect_err("replacement should fail before dispatch");
+        assert!(matches!(error, ApiError::RuntimeUnavailable { .. }));
+        assert_eq!(
+            error.error_classification(),
+            Some(RESTORE_RUNTIME.with_operation(ErrorOperation::ChangeGroupMembership))
+        );
+    }
+
+    #[test]
     fn lost_replies_preserve_operation_recovery_advice() {
         let classification = ErrorClassification::UNKNOWN;
         let publication =
@@ -1788,13 +1812,19 @@ mod tests {
             )
         );
 
-        let unclassified: ApiError = legacy_dispatch_error(ApiError::ReplyLost { classification });
-        assert!(matches!(
-            unclassified,
-            ApiError::RuntimeUnavailable {
-                classification: None
-            }
-        ));
+        let replacement =
+            classify_membership_dispatch_error(ApiError::ReplyLost { classification });
+        assert!(matches!(&replacement, ApiError::ReplyLost { .. }));
+        assert_eq!(
+            replacement.error_classification(),
+            Some(
+                ErrorClassification::UNKNOWN
+                    .with_operation(ErrorOperation::ChangeGroupMembership)
+                    .with_scope(ErrorScope::Request)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Reconcile)
+            )
+        );
     }
 
     #[test]

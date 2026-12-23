@@ -977,6 +977,17 @@ pub(super) fn load_mutually_trusted_runtime_mesh<const N: usize>(
     ReservedSocketLease,
     [RuntimeFixture<SqliteReplicationStore>; N],
 ) {
+    load_mutually_trusted_runtime_mesh_with_store(entries, |store| store)
+}
+
+/// Load a trusted runtime mesh whose backing stores can be wrapped for test instrumentation.
+pub(super) fn load_mutually_trusted_runtime_mesh_with_store<const N: usize, S>(
+    entries: &[(ApplicationId, MemberIdentity); N],
+    wrap_store: impl Fn(Arc<SqliteReplicationStore>) -> Arc<S>,
+) -> (ReservedSocketLease, [RuntimeFixture<S>; N])
+where
+    S: ReplicationStore + 'static,
+{
     let endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket; N]);
     let stores = entries
         .each_ref()
@@ -995,16 +1006,17 @@ pub(super) fn load_mutually_trusted_runtime_mesh<const N: usize>(
     let fixtures = entries
         .iter()
         .zip(stores)
-        .map(|((application_id, local_member), store)| {
+        .map(|((application_id, local_member), sqlite_owner)| {
             let listener = Arc::new(ListenerStub::default());
+            let store = wrap_store(sqlite_owner.clone());
             let builder = runtime_builder(application_id.clone(), store.clone(), listener.clone());
             let runtime = load_runtime(builder);
             RuntimeFixture {
                 local_member: local_member.clone(),
                 runtime,
                 listener,
-                store: store.clone(),
-                sqlite_owner: store,
+                store,
+                sqlite_owner,
             }
         })
         .collect_array()
