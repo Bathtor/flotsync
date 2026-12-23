@@ -6,9 +6,26 @@ MaintainRS (maintain-rs-m5t.11.1) lists stored member-key bindings for peer sele
 
 Expose the local block status for each reported fingerprint in the known-member-key report. Keep explicit trust evidence separate from the block flag and use the same read transaction for both. Document that the flag reflects the local fingerprint block list. The broader signed revocation model is tracked in flotsync-hitr.
 
-Acceptance: a blocked fingerprint remains visible and is marked as blocked, including when an exact binding still has explicit local trust. A non-blocked fingerprint reports the opposite. If multiple bindings share a fingerprint, they report the same block status. Store lookup failures propagate as errors."""
-status = "open"
+Acceptance: a blocked fingerprint remains visible and is marked as blocked, including when an exact binding still has explicit local trust. A non-blocked fingerprint reports the opposite. If multiple bindings share a fingerprint, they report the same block status. Store lookup failures propagate as errors.
+
+Agreed plan
+
+Add pub globally_blocked: bool to KnownMemberKeyReport, matching PublicKeyBundleReport. Document local fingerprint-wide blocking independently of exact binding trust and permission evaluation. Display both flags using yes/no. Update replicated checklist fixtures. Leave peer selection, signed revocation, storage formats and store APIs unchanged.
+
+Use a report-local HashMap<KeyFingerprint, bool> to look up each distinct fingerprint once with is_key_fingerprint_blocked in the same read transaction as trust. Keep all bindings visible, preserve trust per binding and propagate lookup failures via KnownMemberKeysFailure::StoreRead.
+
+Extend report and display tests for a blocked previously trusted key, an untrusted binding sharing its fingerprint, an unblocked observed key and the local key. Inject a block lookup failure in the runtime test harness and verify error classification. Run affected replication and checklist tests, formatting and pedantic Clippy."""
+status = "closed"
+status_reason = "completed"
 type = "feature"
 priority = 1
+assignee = "codex"
 created_at = "2026-11-24T15:02:23.637703Z"
-updated_at = "2026-11-24T15:02:23.637703Z"
+updated_at = "2026-12-23T14:50:31.032884Z"
+closed_at = "2026-12-23T14:50:31.032884Z"
+
+[[comments]]
+id = "01a2a361-e2f8-7801-b66e-cd871fa6c67f"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-23T14:50:31.032884Z"

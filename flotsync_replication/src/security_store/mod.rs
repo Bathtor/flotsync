@@ -358,7 +358,7 @@ impl SecurityStore {
         .boxed()
     }
 
-    /// Report stored member-key bindings and their local trust evidence.
+    /// Report stored member-key bindings with explicit local trust and fingerprint block status.
     pub(crate) fn known_member_keys_report(
         &self,
     ) -> BoxFuture<'_, Result<KnownMemberKeysReport, KnownMemberKeysFailure>> {

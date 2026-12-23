@@ -1553,9 +1553,9 @@ pub trait ReplicationApi: Send + Sync {
     /// Restore access to the runtime if dispatch fails or the reply is lost.
     fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError<Infallible>>;
 
-    /// Return stored member-key identities together with local trust summaries.
+    /// Return stored member-key identities with explicit local trust and fingerprint block status.
     ///
-    /// This report does not evaluate authority permissions, blocked-key policy,
+    /// This report does not evaluate authority permissions
     /// or whether a later group-creation request will be accepted.
     ///
     /// # Errors

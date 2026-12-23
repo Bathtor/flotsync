@@ -1,19 +1,33 @@
-//! Public-key bundle assessment reports for the security store.
+//! Application-facing key reports for the security store.
 
 use super::*;
 use flotsync_core::member::TrieMap;
+use std::collections::{HashMap, hash_map::Entry};
 
-/// Build the known-member trust report from an already-open store transaction.
+/// Build the known-member key report from an already-open store transaction.
 pub(super) async fn known_member_keys_report_from_transaction(
     transaction: &mut dyn ReplicationStoreReadTransaction,
 ) -> Result<KnownMemberKeysReport, StoreError> {
     let load = transaction.load_member_public_key_ids().await;
     let key_ids = log_store_failure(load)?;
     let mut keys_by_member: TrieMap<Vec<KnownMemberKeyReport>> = TrieMap::new();
+    let mut block_status_by_fingerprint: HashMap<KeyFingerprint, bool> = HashMap::new();
     for key_id in key_ids {
+        let globally_blocked = match block_status_by_fingerprint.entry(key_id.fingerprint) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let block = transaction
+                    .is_key_fingerprint_blocked(&key_id.fingerprint)
+                    .await;
+                let blocked = log_store_failure(block)?;
+                entry.insert(blocked);
+                blocked
+            }
+        };
         let trust = member_key_trust_report_from_transaction(transaction, &key_id).await?;
         let key = KnownMemberKeyReport {
             fingerprint: key_id.fingerprint,
+            globally_blocked,
             trust,
         };
         if let Some(keys) = keys_by_member.get_mut(&key_id.member_id) {

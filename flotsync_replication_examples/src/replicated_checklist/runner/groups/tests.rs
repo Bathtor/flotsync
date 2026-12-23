@@ -177,6 +177,7 @@ fn known_member_reference_sorts_members_and_fingerprints_at_the_ui_boundary() {
                 member_id: bob.clone(),
                 keys: vec![KnownMemberKeyReport {
                     fingerprint: low_fingerprint,
+                    globally_blocked: false,
                     trust: MemberKeyTrustReport {
                         has_local_explicit_trust: false,
                     },
@@ -187,12 +188,14 @@ fn known_member_reference_sorts_members_and_fingerprints_at_the_ui_boundary() {
                 keys: vec![
                     KnownMemberKeyReport {
                         fingerprint: high_fingerprint,
+                        globally_blocked: false,
                         trust: MemberKeyTrustReport {
                             has_local_explicit_trust: false,
                         },
                     },
                     KnownMemberKeyReport {
                         fingerprint: low_fingerprint,
+                        globally_blocked: false,
                         trust: MemberKeyTrustReport {
                             has_local_explicit_trust: false,
                         },

@@ -430,6 +430,11 @@ struct FailingStoreControlState {
     key_write_failure: Option<(KeyFingerprint, ErrorClassification)>,
     /// A one-shot replacement of the outcome of an exact public-key lookup.
     exact_public_key_load_fault: Option<ExactPublicKeyLoadFault>,
+    /// Supplies a store error classification that the next fingerprint block-list lookup consumes.
+    /// This is absent when no block-list lookup failure is scheduled.
+    fingerprint_block_lookup_failure: Option<ErrorClassification>,
+    /// Counts fingerprint block-list lookup attempts, including failed lookups.
+    fingerprint_block_lookup_count: usize,
     read_transaction_failure: ReadTransactionFailure,
     /// Holds the injected post-activation read failure until the test releases it.
     activation_read_failure_release: Option<KFuture<()>>,
@@ -572,6 +577,16 @@ impl<S> FailingStore<S> {
     /// Fail the next explicit read-transaction release.
     fn fail_next_read_release(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control).fail_next_read_release = Some(classification);
+    }
+
+    /// Fail the next fingerprint block-list lookup with the selected store classification.
+    fn fail_next_fingerprint_block_lookup(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).fingerprint_block_lookup_failure = Some(classification);
+    }
+
+    /// Returns the number of fingerprint block-list lookups attempted so far.
+    fn fingerprint_block_lookup_count(&self) -> usize {
+        Self::lock_control(&self.control).fingerprint_block_lookup_count
     }
 
     /// Fail the next snapshot scan with the selected store classification.
@@ -1073,10 +1088,21 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         fingerprint: &'a KeyFingerprint,
     ) -> BoxFuture<'a, Result<bool, StoreError>> {
-        self.inner
-            .as_mut()
-            .expect("failing store transaction must remain open during delegated reads")
-            .is_key_fingerprint_blocked(fingerprint)
+        let failure = {
+            let mut control = Self::lock_control(&self.control);
+            control.fingerprint_block_lookup_count += 1;
+            control.fingerprint_block_lookup_failure.take()
+        };
+        if let Some(classification) = failure {
+            let source = std::io::Error::other("failing store intentionally failed block lookup");
+            let result = Err(StoreError::new(classification, source));
+            futures_util::future::ready(result).boxed()
+        } else {
+            self.inner
+                .as_mut()
+                .expect("failing store transaction must remain open during delegated reads")
+                .is_key_fingerprint_blocked(fingerprint)
+        }
     }
 
     fn load_dataset_rows_into<'call, 'query: 'call>(

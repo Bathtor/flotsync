@@ -198,7 +198,7 @@ pub enum PermittedKeySelectionFailure {
     },
 }
 
-/// Stored member-key bindings and their local trust summaries.
+/// Reports stored member-key bindings with explicit local trust and fingerprint block status.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KnownMemberKeysReport {
     /// Members with stored public key bindings.
@@ -216,8 +216,10 @@ impl fmt::Display for KnownMemberKeysReport {
             for binding in &member.keys {
                 writeln!(
                     f,
-                    "  - fingerprint: {}; {}",
-                    binding.fingerprint, binding.trust
+                    "  - fingerprint: {}; {}; globally blocked: {}",
+                    binding.fingerprint,
+                    binding.trust,
+                    yes_no(binding.globally_blocked)
                 )?;
             }
         }
@@ -234,12 +236,16 @@ pub struct KnownMemberReport {
     pub keys: Vec<KnownMemberKeyReport>,
 }
 
-/// One stored key fingerprint and its local trust summary.
+/// Reports one stored key fingerprint and the local state of its binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownMemberKeyReport {
-    /// Fingerprint identifying this stored public key material.
+    /// Identifies the public key material for this binding.
     pub fingerprint: KeyFingerprint,
-    /// Trust evidence summary for this exact member-key binding.
+    /// Indicates whether the local fingerprint block list includes this fingerprint.
+    ///
+    /// The block applies to every binding with this fingerprint.
+    pub globally_blocked: bool,
+    /// Summarises explicit local trust for this exact binding independently of the block status.
     pub trust: MemberKeyTrustReport,
 }
 
@@ -578,34 +584,51 @@ mod tests {
     #[test]
     fn known_member_keys_report_display_groups_bindings_by_member() {
         let member_id = MemberIdentity::from_array(["display", "alice"]);
+        let other_member_id = MemberIdentity::from_array(["display", "bob"]);
         let trusted_fingerprint = KeyFingerprint::from_bytes([3; 32]);
         let observed_fingerprint = KeyFingerprint::from_bytes([4; 32]);
         let report = KnownMemberKeysReport {
-            members: vec![KnownMemberReport {
-                member_id: member_id.clone(),
-                keys: vec![
-                    KnownMemberKeyReport {
-                        fingerprint: trusted_fingerprint,
-                        trust: MemberKeyTrustReport {
-                            has_local_explicit_trust: true,
+            members: vec![
+                KnownMemberReport {
+                    member_id: member_id.clone(),
+                    keys: vec![
+                        KnownMemberKeyReport {
+                            fingerprint: trusted_fingerprint,
+                            globally_blocked: true,
+                            trust: MemberKeyTrustReport {
+                                has_local_explicit_trust: true,
+                            },
                         },
-                    },
-                    KnownMemberKeyReport {
-                        fingerprint: observed_fingerprint,
+                        KnownMemberKeyReport {
+                            fingerprint: observed_fingerprint,
+                            globally_blocked: false,
+                            trust: MemberKeyTrustReport {
+                                has_local_explicit_trust: false,
+                            },
+                        },
+                    ],
+                },
+                KnownMemberReport {
+                    member_id: other_member_id.clone(),
+                    keys: vec![KnownMemberKeyReport {
+                        fingerprint: trusted_fingerprint,
+                        globally_blocked: true,
                         trust: MemberKeyTrustReport {
                             has_local_explicit_trust: false,
                         },
-                    },
-                ],
-            }],
+                    }],
+                },
+            ],
         };
 
         let output = report.to_string();
         let expected = indoc::formatdoc! {
             "Known member keys
             member: {member_id}
-              - fingerprint: {trusted_fingerprint}; local explicit trust: yes
-              - fingerprint: {observed_fingerprint}; local explicit trust: no
+              - fingerprint: {trusted_fingerprint}; local explicit trust: yes; globally blocked: yes
+              - fingerprint: {observed_fingerprint}; local explicit trust: no; globally blocked: no
+            member: {other_member_id}
+              - fingerprint: {trusted_fingerprint}; local explicit trust: no; globally blocked: yes
             "
         };
 

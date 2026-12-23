@@ -532,20 +532,27 @@ pub(super) fn runtime_api_returns_local_public_key_bundle() {
 }
 
 #[test]
-fn known_member_keys_classifies_read_release_failure() {
+fn known_member_keys_classifies_block_lookup_and_read_release_failures() {
     let fixture =
         load_failing_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
     let classification = retryable_key_store_failure();
+    fixture
+        .store
+        .fail_next_fingerprint_block_lookup(classification);
+    let lookup_error = wait_for_test_reply(fixture.runtime.known_member_keys())
+        .expect_err("the fingerprint block lookup should fail");
     fixture.store.fail_next_read_release(classification);
-    let error = wait_for_test_reply(fixture.runtime.known_member_keys())
+    let release_error = wait_for_test_reply(fixture.runtime.known_member_keys())
         .expect_err("the read release should fail");
-    assert!(matches!(&error, ApiError::OperationFailed {
-        source: KnownMemberKeysFailure::StoreRead { source },
-    } if source.classification() == classification));
-    assert_eq!(
-        error.error_classification(),
-        Some(classification.with_operation(ErrorOperation::ManagePublicKeys))
-    );
+    for error in [lookup_error, release_error] {
+        assert!(matches!(&error, ApiError::OperationFailed {
+            source: KnownMemberKeysFailure::StoreRead { source },
+        } if source.classification() == classification));
+        assert_eq!(
+            error.error_classification(),
+            Some(classification.with_operation(ErrorOperation::ManagePublicKeys))
+        );
+    }
     wait_for_test_reply(fixture.runtime.known_member_keys()).expect("a fresh read should work");
 }
 
@@ -655,12 +662,23 @@ fn known_public_key_bundle_selects_the_exact_local_binding() {
 #[test]
 pub(super) fn runtime_api_reports_known_member_key_trust() {
     let alice = alice_member();
-    let fixture = load_runtime_fixture(app_alice_id(), alice.clone(), ApplicationSchemas::EMPTY);
+    let bob = bob_member();
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice.clone(), ApplicationSchemas::EMPTY);
     let record = MemberPublicKeysRecord::from_public_keys(&test_public_keys(&alice));
+    let fingerprint = record.key_id.fingerprint;
+    let mut shared_record = record.clone();
+    shared_record.key_id.member_id = bob.clone();
     let mut transaction =
         wait_for_test_reply(fixture.store.begin_transaction()).expect("transaction should start");
     wait_for_test_reply(transaction.ensure_member_public_keys(record.clone()))
         .expect("local public keys should store");
+    wait_for_test_reply(transaction.ensure_member_public_keys(shared_record))
+        .expect("the same public keys should store under another identity");
+    wait_for_test_reply(transaction.ensure_member_public_keys(
+        MemberPublicKeysRecord::from_public_keys(&test_public_keys(&bob)),
+    ))
+    .expect("the other member's distinct public keys should store");
     wait_for_test_reply(transaction.ensure_member_key_trust_evidence(
         MemberKeyTrustEvidenceRecord {
             key_id: record.key_id,
@@ -670,8 +688,13 @@ pub(super) fn runtime_api_reports_known_member_key_trust() {
     .expect("local trust evidence should store");
     wait_for_test_reply(transaction.commit()).expect("transaction should commit");
 
+    let previous_lookup_count = fixture.store.fingerprint_block_lookup_count();
     let report = wait_for_test_reply(fixture.runtime.known_member_keys())
         .expect("known-member keys should load");
+    assert_eq!(
+        fixture.store.fingerprint_block_lookup_count() - previous_lookup_count,
+        2
+    );
 
     let local = report
         .members
@@ -679,7 +702,20 @@ pub(super) fn runtime_api_reports_known_member_key_trust() {
         .find(|member| member.member_id == alice)
         .expect("local member keys should be reported");
     assert_eq!(local.keys.len(), 1);
+    assert_eq!(local.keys[0].fingerprint, fingerprint);
     assert!(local.keys[0].trust.has_local_explicit_trust);
+    let other = report
+        .members
+        .iter()
+        .find(|member| member.member_id == bob)
+        .expect("the other member's keys should be reported");
+    assert_eq!(other.keys.len(), 2);
+    let shared_key = other
+        .keys
+        .iter()
+        .find(|key| key.fingerprint == fingerprint)
+        .expect("the shared fingerprint should be reported for both members");
+    assert!(!shared_key.trust.has_local_explicit_trust);
     wait_for_test_reply(fixture.runtime.shutdown()).expect("runtime should shut down");
 }
 
