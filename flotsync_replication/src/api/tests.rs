@@ -335,6 +335,53 @@ fn group_invitation_rejects_mismatched_migration_group_id() {
 }
 
 #[test]
+fn pending_group_authors_use_the_first_proposed_member() {
+    let author = MemberIdentity::from_array(["app", "alice"]);
+    let recipient = MemberIdentity::from_array(["app", "bob"]);
+    let members = vec![author.clone(), recipient];
+    let migration_id = MigrationId {
+        old_group_id: GroupId(Uuid::from_u128(91_020)),
+        new_group_id: GroupId(Uuid::from_u128(91_021)),
+    };
+    let invitations = [
+        GroupInvitation::new_creation(
+            migration_id.new_group_id,
+            members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        ),
+        GroupInvitation::new_migration(
+            migration_id,
+            members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        ),
+    ];
+    for mut invitation in invitations {
+        assert_eq!(invitation.author(), Some(&author));
+        invitation.proposed_members.clear();
+        assert_eq!(invitation.author(), None);
+    }
+
+    let mut proposal = MigrationProposal {
+        migration_id,
+        final_versions: VersionVector::initial(NonZeroUsize::new(2).unwrap()),
+        proposed_members: members,
+        group_schema: GroupSchema::default(),
+        initial_snapshot: InitialSnapshot::Empty,
+        group_name: None,
+        message: None,
+    };
+    assert_eq!(proposal.author(), Some(&author));
+    proposal.proposed_members.clear();
+    assert_eq!(proposal.author(), None);
+}
+
+#[test]
 fn pending_group_debug_includes_metadata_values() {
     let old_group_id = GroupId(uuid::Uuid::from_u128(91_010));
     let new_group_id = GroupId(uuid::Uuid::from_u128(91_011));

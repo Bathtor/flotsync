@@ -373,6 +373,17 @@ pub enum GroupInvitationError {
 }
 
 impl GroupInvitation {
+    /// Returns the author of this invitation.
+    ///
+    /// For invitations delivered by the runtime, including invitations replayed
+    /// at startup, the author is the authenticated group setup sender.
+    /// Returns `Some` with the first proposed member or `None` if the list is
+    /// empty. This accessor does not authenticate caller-supplied membership.
+    #[must_use]
+    pub fn author(&self) -> Option<&MemberIdentity> {
+        self.proposed_members.first()
+    }
+
     /// Return whether another invitation carries the same pending work.
     ///
     /// Name and message metadata are excluded; pending source and snapshot
@@ -515,6 +526,17 @@ impl fmt::Debug for MigrationProposal {
 }
 
 impl MigrationProposal {
+    /// Returns the author of this proposal.
+    ///
+    /// For proposals delivered by the runtime, including proposals replayed
+    /// at startup, the author is the authenticated group setup sender.
+    /// Returns `Some` with the first proposed member or `None` if the list is
+    /// empty. This accessor does not authenticate caller-supplied membership.
+    #[must_use]
+    pub fn author(&self) -> Option<&MemberIdentity> {
+        self.proposed_members.first()
+    }
+
     /// Return whether another proposal carries the same pending work.
     ///
     /// Name and message metadata are excluded; the pending initial snapshot

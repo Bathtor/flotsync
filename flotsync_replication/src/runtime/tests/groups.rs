@@ -1116,6 +1116,107 @@ fn assert_invalid_creation_request(failure: &CreateGroupFailure) {
 }
 
 #[test]
+fn pending_group_decisions_expose_the_setup_author_live_and_on_startup() {
+    let author = alice_member();
+    let recipient = bob_member();
+    let old_members = vec![author.clone(), recipient.clone()];
+    let proposed_members = vec![author.clone(), recipient.clone(), carol_member()];
+    let members = GroupMembers::from_ordered_members(proposed_members.clone())
+        .expect("proposed members should be valid");
+    let migration_id = runtime_test_migration_id();
+    let invitation_migration_id = MigrationId {
+        old_group_id: migration_id.old_group_id,
+        new_group_id: GroupId(Uuid::from_u128(70_003)),
+    };
+    let decisions = [
+        PendingGroupDecisionRecord::GroupInvitation(GroupInvitation::new_creation(
+            GroupId(Uuid::from_u128(70_004)),
+            proposed_members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        )),
+        PendingGroupDecisionRecord::GroupInvitation(GroupInvitation::new_migration(
+            invitation_migration_id,
+            proposed_members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        )),
+        migration_proposal_decision(
+            migration_id.old_group_id,
+            migration_id.new_group_id,
+            proposed_members,
+        ),
+    ];
+
+    for decision in decisions {
+        let store = sqlite_store(recipient.clone());
+        provision_test_security(store.as_ref(), &recipient, [author.clone()]);
+        let listener = Arc::new(ListenerStub::default());
+        let runtime = load_runtime(runtime_builder(
+            app_bob_id(),
+            store.clone(),
+            listener.clone(),
+        ));
+        if matches!(decision, PendingGroupDecisionRecord::MigrationProposal(_)) {
+            let predecessor = GroupMembers::from_ordered_members(old_members.clone())
+                .expect("predecessor members should be valid");
+            runtime
+                .install_group_for_test(migration_id.old_group_id, predecessor)
+                .expect("predecessor should install");
+        }
+        let key = decision.key();
+        let setup = prepare_group_setup_for_members(key.group_id(), &author, &members);
+        runtime
+            .apply_pending_group_for_test(author.clone(), decision, setup)
+            .expect("pending decision should reach the runtime");
+        assert_pending_group_event_author(&listener, key, &author);
+        wait_for_test_reply(runtime.shutdown()).expect("first runtime should shut down");
+
+        let listener = Arc::new(ListenerStub::default());
+        let restarted = load_runtime(runtime_builder(
+            app_bob_id(),
+            store.clone(),
+            listener.clone(),
+        ));
+        assert_pending_group_event_author(&listener, key, &author);
+        wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
+    }
+}
+
+/// Checks the author and decision key on the single event delivered to the listener.
+fn assert_pending_group_event_author(
+    listener: &ListenerStub,
+    expected_key: PendingGroupWorkKey,
+    expected_author: &MemberIdentity,
+) {
+    listener.wait_for_pending_group_event_count(1);
+    let [event] = listener
+        .take_pending_group_events()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one pending decision event"));
+    let actual_key = match event {
+        CapturedPendingGroupEvent::GroupInvitation { invitation, .. } => {
+            assert_eq!(invitation.author(), Some(expected_author));
+            PendingGroupWorkKey::GroupInvitation {
+                group_id: invitation.group_id,
+                source: invitation.source,
+            }
+        }
+        CapturedPendingGroupEvent::MigrationProposal { proposal, .. } => {
+            assert_eq!(proposal.author(), Some(expected_author));
+            PendingGroupWorkKey::MigrationProposal {
+                migration_id: proposal.migration_id,
+            }
+        }
+    };
+    assert_eq!(actual_key, expected_key);
+}
+
+#[test]
 fn runtime_replays_pending_group_decisions_and_persists_responses_on_startup() {
     let store = sqlite_store(alice_member());
     let invited_group_id = GroupId(Uuid::from_u128(60_101));
