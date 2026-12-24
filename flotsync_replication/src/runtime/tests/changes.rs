@@ -417,7 +417,14 @@ fn remote_summary_requires_a_local_store_read_and_times_out_without_an_observati
         .with_scope(ErrorScope::Connection)
         .with_class(ErrorClass::Unavailable)
         .with_resolution(ErrorResolution::WaitForResume);
-    fixture.store.fail_next_read_release(store_classification);
+    fixture
+        .store
+        .fail_next_group_read_release(group_id, store_classification);
+    // Background reads can finish between group creation and the summary request.
+    let unrelated = wait_for_test_reply(fixture.store.begin_read_transaction())
+        .expect("an unrelated read should start");
+    wait_for_test_reply(unrelated.release()).expect("an unrelated release should succeed");
+
     let error = wait_for_test_reply(fixture.runtime.request_summary(request.clone()))
         .expect_err("the local store failure should end the request");
     assert_matches!(&error, ApiError::OperationFailed { source: SummaryFailure::StoreAccess { source } }

@@ -7,6 +7,10 @@
 use super::*;
 
 /// Build a schema that covers every supported CRDT/data-type combination in the operations model.
+///
+/// # Panics
+///
+/// Panics if the fixture fields do not form a valid schema.
 #[must_use]
 #[allow(
     clippy::too_many_lines,

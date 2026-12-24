@@ -439,6 +439,9 @@ struct FailingStoreControlState {
     /// Holds the injected post-activation read failure until the test releases it.
     activation_read_failure_release: Option<KFuture<()>>,
     fail_next_read_release: Option<ErrorClassification>,
+    /// The next read-only lookup of this group takes the failure for its transaction's release.
+    /// This is absent until a test schedules a failure or after a matching lookup takes it.
+    group_read_release_failure: Option<(GroupId, ErrorClassification)>,
     read_release_count: usize,
     snapshot_scan_failures: VecDeque<ErrorClassification>,
     replication_update_load_failures: VecDeque<ErrorClassification>,
@@ -579,6 +582,12 @@ impl<S> FailingStore<S> {
         Self::lock_control(&self.control).fail_next_read_release = Some(classification);
     }
 
+    /// Fails release of the next read-only transaction that looks up the specified group.
+    fn fail_next_group_read_release(&self, group_id: GroupId, classification: ErrorClassification) {
+        Self::lock_control(&self.control).group_read_release_failure =
+            Some((group_id, classification));
+    }
+
     /// Fail the next fingerprint block-list lookup with the selected store classification.
     fn fail_next_fingerprint_block_lookup(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control).fingerprint_block_lookup_failure = Some(classification);
@@ -655,6 +664,7 @@ where
             Ok(Box::new(FailingStoreTransaction {
                 standalone_transaction_id: StoreTransactionId::new_random(),
                 inner: Some(FailingStoreTransactionInner::Write(inner)),
+                group_read_release_failure: None,
                 control,
                 hide_local_private_keys,
                 provider_scan: None,
@@ -707,6 +717,7 @@ where
             Ok(Box::new(FailingStoreTransaction {
                 standalone_transaction_id: StoreTransactionId::new_random(),
                 inner: Some(FailingStoreTransactionInner::Read(inner)),
+                group_read_release_failure: None,
                 hide_local_private_keys,
                 control,
                 provider_scan: None,
@@ -810,6 +821,8 @@ struct FailingStoreTransaction {
     standalone_transaction_id: StoreTransactionId,
     /// Actual store transaction, absent only in deterministic provider unit tests.
     inner: Option<FailingStoreTransactionInner>,
+    /// A matching group lookup sets this failure for release. It is absent for other transactions.
+    group_read_release_failure: Option<ErrorClassification>,
     /// Whether this transaction emulates an absent local-private key record.
     hide_local_private_keys: bool,
     /// Failure injection shared with the wrapping store.
@@ -883,6 +896,13 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             if control.hide_next_group_lookup.as_ref() == Some(group_id) {
                 control.hide_next_group_lookup = None;
                 return futures_util::future::ready(Ok(None)).boxed();
+            }
+            if let Some((target, classification)) = control.group_read_release_failure
+                && target == *group_id
+                && matches!(self.inner, Some(FailingStoreTransactionInner::Read(_)))
+            {
+                self.group_read_release_failure = Some(classification);
+                control.group_read_release_failure = None;
             }
         }
         self.inner
@@ -1354,6 +1374,7 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             inner,
             control,
             provider_scan,
+            group_read_release_failure,
             ..
         } = *self;
         if let Some(provider_scan) = provider_scan {
@@ -1368,7 +1389,7 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         let release_failure = {
             let mut control = Self::lock_control(&control);
             control.read_release_count += 1;
-            std::mem::take(&mut control.fail_next_read_release)
+            group_read_release_failure.or_else(|| control.fail_next_read_release.take())
         };
         if let Some(classification) = release_failure {
             let source = std::io::Error::other(
@@ -2239,6 +2260,7 @@ pub(in crate::runtime) fn provider_test_read_transaction(
     let transaction = FailingStoreTransaction {
         standalone_transaction_id: StoreTransactionId::new_random(),
         inner: None,
+        group_read_release_failure: None,
         hide_local_private_keys: false,
         control: Arc::new(Mutex::new(FailingStoreControlState::default())),
         provider_scan: Some(ProviderTestScanBehaviour {
