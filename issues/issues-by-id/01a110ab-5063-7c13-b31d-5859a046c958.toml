@@ -19,13 +19,12 @@ A02. Published consumers do not compile or run buffa-build for this generation s
 A03. Generated public APIs and protobuf behaviour remain covered by the existing relevant tests, with additional coverage only where the change requires it.
 A04. Document and verify the laptop release workflow, including generation before packaging and inspection of packaged contents.
 
-P01. Derive dependency order from Cargo metadata in scripts/publish.nu.
-P02. Prepare temporary manifests and bundle private build support for messages and UDPour.
-P03. Add descriptions, licence and repository metadata for the ten libraries.
-P04. Test the extracted libraries together and keep the protobuf package checks.
-P05. Publish sequentially only on explicit request. Check existing versions before resuming and stop on failures.
-P06. Document both modes, check cleanup and exercise only dry runs during implementation.
-P07. Export verified archives on request in dry-run mode. In a dedicated Linux workflow triggered only by pushes to main and published GitHub releases, transfer those archives and a standalone fixture to a fresh consumer job with no repository checkout, Buf or shared build cache. Resolve FlotSync from the extracted archives, verify the dependency graph and run a replication example."""
+P01. Keep explicit ordered publish and ignored lists, validate exact workspace membership and dependency order against prepared Cargo metadata. Include descriptions, licence, repository and versions for all ten libraries. Bundle private compiler helpers for messages and UDPour.
+P02. Require a clean checkout. Use temporary detached worktrees with targeted cleanup on success and failure. Dry-run (default) and --prepare share generation, transformation, lockfile update, commit creation and verification. Export main into a candidate with the previous release as first parent and source revision second, or only the source for the first release. Only --prepare advances and pushes release after verification. Guard against overwriting incomplete releases.
+P03. Use --publish only for a verified prepared release, with no regeneration or source edits. Check source ancestry, existing checksums and yanks, publish missing versions sequentially with per-crate registry dry runs and stop on error. Tag the prepared revision after success. Resume from that revision even if main advances. Print ordered crate versions and outcomes on success, failure and resumption.
+P04. Use normal Cargo package verification without an offline workaround. Verify exact generated filenames, packaged dependencies and library and message API tests in isolation. Keep local rehearsal and registry checks distinct. Cover validation errors, cleanup and simulated publication without live registry writes.
+P05. Export verified archives on request. Linux rehearses main pushes, verifies prepared release pushes and published tags without Buf, and passes archives to a checkout-free standalone consumer with no Buf or shared cache. Preserve downstream provenance checks, SQLite and protobuf tests. No rehearsal on PRs.
+P06. Split Nushell scripts into named documented helpers, including dependency checks and lookup-registry-entry. Keep a short checklist in root RELEASING.md with no README link. Cover rehearsal, preparation, downstream CI and publication with prerequisites and outcomes. Explain recovery from incomplete releases, interrupted uploads, yanks and checksum conflicts. Leave optional verification and export at the end. Omit implementation and CI fixture details. Preserve development builds. No changes to the caller’s branch, index or files. No live release during implementation."""
 status = "in-progress"
 status_reason = "in review"
 type = "task"
@@ -33,10 +32,22 @@ priority = 3
 assignee = "Codex"
 parent = "01a10696-f564-7c42-80c9-4fe0acf4f1dc"
 created_at = "2026-10-06T10:03:45.123603Z"
-updated_at = "2026-12-24T10:40:44.280794Z"
+updated_at = "2026-12-24T12:44:29.785658Z"
 
 [[comments]]
 id = "01a2a757-f809-7a33-b058-0b315a695602"
 author = "Codex"
 body = "Review R01 expanded the message-only rehearsal to a dependency-ordered release of the replication libraries. Include publication metadata and safe resumption. No uploads during implementation."
 created_at = "2026-12-24T09:18:09.929376Z"
+
+[[comments]]
+id = "01a2a7f3-80dc-7641-bc9d-15bdadc812e0"
+author = "Codex"
+body = "PR 50 review replaces dynamic sorting with explicit lists and introduces script-managed release commits to preserve clean Cargo revision metadata. A shared detached worktree prepares the same candidate in dry-run and preparation modes. Publication consumes that revision."
+created_at = "2026-12-24T12:08:03.036254Z"
+
+[[comments]]
+id = "01a2a7f6-4d00-70e3-bae9-650c44b50117"
+author = "Codex"
+body = "If Cargo reports no hash listed for a local dependency while verifying a workspace package, check for --offline or CARGO_NET_OFFLINE first. A minimal two-library workspace with one versioned path dependency reproduced this offline on Cargo 1.96.0, 1.100.1 and 1.102.0-nightly. Normal online verification passed on stable and nightly. Use normal verification with registry access."
+created_at = "2026-12-24T12:11:06.368876Z"

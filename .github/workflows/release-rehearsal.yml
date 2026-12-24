@@ -2,7 +2,7 @@ name: release-rehearsal
 
 on:
     push:
-        branches: [main]
+        branches: [main, release]
     release:
         types: [published]
 
@@ -19,6 +19,7 @@ jobs:
         steps:
             - uses: actions/checkout@v6
               with:
+                  fetch-depth: 0
                   persist-credentials: false
             - name: Install discovery dependencies
               run: |
@@ -29,13 +30,22 @@ jobs:
               uses: hustcer/setup-nu@v3.29
               with:
                   version: "0.117.0"
+            - name: Test release planning and publication
+              run: nu scripts/test-release-packages.nu
+            - name: Test release Git lifecycle
+              run: nu scripts/test-release-git.nu
             - name: Install Buf
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
               uses: bufbuild/buf-setup-action@v1
               with:
                   version: 1.67.0
                   github_token: ${{ secrets.GITHUB_TOKEN }}
-            - name: Verify the library archives
+            - name: Rehearse release preparation from main
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
               run: nu scripts/publish.nu --dry-run --export-to archives
+            - name: Verify the prepared release
+              if: github.event_name == 'release' || github.ref == 'refs/heads/release'
+              run: nu scripts/publish.nu --verify --export-to archives
             - uses: actions/upload-artifact@v7
               with:
                   name: linux-release-consumer
