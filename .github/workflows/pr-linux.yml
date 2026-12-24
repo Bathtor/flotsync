@@ -167,6 +167,10 @@ jobs:
         runs-on: ubuntu-latest
         # Keep this runner free of the repository, Buf and shared build caches.
         steps:
+            - name: Install D-Bus development files for the default Linux keyring backend
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libdbus-1-dev pkg-config
             - uses: dtolnay/rust-toolchain@stable
             - *install-nu
             - uses: actions/download-artifact@v8
