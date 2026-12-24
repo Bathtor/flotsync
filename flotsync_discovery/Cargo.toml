@@ -33,7 +33,7 @@ derive_more = { version = "2", features = ["deref", "display", "from"] }
 snafu = { workspace = true }
 log = "0.4"
 netdev = { version = "0.45", default-features = false }
-itertools = "0.14"
+itertools = { workspace = true }
 hostname = "0.4"
 base64 = { workspace = true }
 bitflags = { workspace = true }

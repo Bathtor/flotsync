@@ -409,7 +409,7 @@ impl SummaryRequestManagerComponent {
             } else {
                 let request = self
                     .internal_summaries
-                    .remove2(&correlation_id)
+                    .remove2(correlation_id)
                     .whatever_unrecoverable(
                         "validated internal summary operation must remain indexed",
                     )?;
@@ -427,7 +427,7 @@ impl SummaryRequestManagerComponent {
         correlation_id: Uuid,
         expected_timer: &ScheduledTimer,
     ) -> HandlerResult {
-        if let Some(mut request) = self.internal_summaries.get2_mut(&correlation_id)
+        if let Some(mut request) = self.internal_summaries.get2_mut(correlation_id)
             && request.timeout_timer.as_ref() == Some(expected_timer)
         {
             request.timeout_timer = None;

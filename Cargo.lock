@@ -1527,6 +1527,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1550,9 +1570,9 @@ name = "flotsync_core"
 version = "0.1.0"
 dependencies = [
  "ahash",
- "base64 0.22.1",
+ "base64 0.23.1",
  "flotsync_utils",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "maplit",
  "niceware",
  "proptest",
@@ -1568,7 +1588,7 @@ dependencies = [
  "ahash",
  "bytes",
  "flotsync_utils",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "jiff",
  "ordered-float",
  "self_cell",
@@ -1581,7 +1601,7 @@ dependencies = [
 name = "flotsync_discovery"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bitflags",
  "blocking",
  "bytes",
@@ -1593,7 +1613,7 @@ dependencies = [
  "flotsync_utils",
  "futures-util",
  "hostname",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "kompact",
  "log",
  "netdev",
@@ -1650,7 +1670,7 @@ dependencies = [
  "http",
  "httparse",
  "indoc",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "itoa",
  "kompact",
  "log",
@@ -1677,7 +1697,7 @@ dependencies = [
  "flotsync_io",
  "flotsync_utils",
  "futures-util",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "ordered-float",
  "snafu",
  "uuid",
@@ -1689,7 +1709,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-std",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blocking",
  "borrowize",
  "bytes",
@@ -1706,7 +1726,7 @@ dependencies = [
  "iddqd",
  "indoc",
  "intervallum",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "jiff",
  "kompact",
  "log",
@@ -1732,7 +1752,7 @@ dependencies = [
  "flotsync_security",
  "futures-util",
  "indoc",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "jiff",
  "kompact",
  "log",
@@ -1773,7 +1793,7 @@ version = "0.1.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chacha20poly1305",
  "dbus-secret-service-keyring-store",
@@ -1813,7 +1833,7 @@ version = "0.1.0"
 dependencies = [
  "async-std",
  "futures-util",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
  "iddqd",
  "kompact",
  "pin-project-lite",
@@ -2102,6 +2122,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "allocator-api2",
+ "equivalent",
+ "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -2340,13 +2362,24 @@ dependencies = [
 
 [[package]]
 name = "iddqd"
-version = "0.4.6"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8450e1521a7518a32addf0b805ffcfbc8f9c558d2ad5769f068f2aeef5a81126"
+checksum = "b91cb39edce7817db07a6d733bf06e074e29d0430cfe7239fc9fc1afd6c51c76"
 dependencies = [
  "allocator-api2",
  "equivalent",
+ "foldhash 0.2.0",
  "hashbrown 0.17.2",
+ "iddqd-btree",
+]
+
+[[package]]
+name = "iddqd-btree"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be212d582b17d07ad169f0adb5908f01362d279969def0476326b585ed561282"
+dependencies = [
+ "allocator-api2",
 ]
 
 [[package]]
@@ -2462,9 +2495,9 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -2701,6 +2734,12 @@ dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsqlite3-sys"
@@ -3572,12 +3611,14 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "roaring"
-version = "0.10.12"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19e8d2cfa184d94d0726d650a9f4a1be7f9b76ac9fdb954219878dc00c1c1e7b"
+checksum = "eccfaa25083dbde9444486adda410c9cd23565d7f54a2df916c0bdf4bee44931"
 dependencies = [
  "bytemuck",
  "byteorder",
+ "fearless_simd",
+ "fearless_simd_macros",
 ]
 
 [[package]]
@@ -3852,9 +3893,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "similar"
-version = "2.7.0"
+version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
 dependencies = [
  "bstr",
  "unicode-segmentation",
