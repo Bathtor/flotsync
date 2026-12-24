@@ -6,7 +6,7 @@ use super::{
     UnixTimestamp,
 };
 use crate::{Decode, DecodeValueError};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use std::{any::type_name, borrow::Cow, fmt};
 
@@ -387,7 +387,7 @@ impl Decode for Vec<u8> {
     }
 }
 
-impl Decode for NaiveDate {
+impl Decode for Date {
     fn decode(value: NullableBasicValueRef<'_>) -> Result<Cow<'_, Self>, DecodeValueError> {
         match require_primitive::<Self>(value)? {
             PrimitiveValueRef::Date(v) => Ok(Cow::Owned(v)),
@@ -426,7 +426,7 @@ impl_decode_integer_vec!(isize);
 impl_decode_exact_vec!(OrderedFloat<f64>, Float);
 impl_decode_exact_vec!(bool, Boolean);
 impl_decode_exact_vec!(Vec<u8>, Binary);
-impl_decode_exact_vec!(NaiveDate, Date);
+impl_decode_exact_vec!(Date, Date);
 
 impl Decode for Vec<f64> {
     fn decode(value: NullableBasicValueRef<'_>) -> Result<Cow<'_, Self>, DecodeValueError> {
@@ -493,7 +493,7 @@ impl_decode_box_slice_via_vec!(String);
 impl_decode_box_slice_via_vec!(OrderedFloat<f64>);
 impl_decode_box_slice_via_vec!(bool);
 impl_decode_box_slice_via_vec!(Vec<u8>);
-impl_decode_box_slice_via_vec!(NaiveDate);
+impl_decode_box_slice_via_vec!(Date);
 
 impl_decode_integer_slice!(u8);
 impl_decode_integer_slice!(u16);
@@ -511,4 +511,4 @@ impl_decode_exact_slice!(String, String);
 impl_decode_exact_slice!(OrderedFloat<f64>, Float);
 impl_decode_exact_slice!(bool, Boolean);
 impl_decode_exact_slice!(Vec<u8>, Binary);
-impl_decode_exact_slice!(NaiveDate, Date);
+impl_decode_exact_slice!(Date, Date);

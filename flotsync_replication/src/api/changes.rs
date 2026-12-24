@@ -311,9 +311,9 @@ impl ApplicationReadToken {
 
     /// Apply one listener data-change position, including group replacement semantics.
     ///
-    /// Ordinary updates advance or insert the supplied group. Replacements also
-    /// retire the predecessor group before advancing the successor, so callers
-    /// do not need to implement token lifecycle rules themselves.
+    /// An introduction adds the supplied group position. Ordinary updates
+    /// merge progress for the supplied group. A replacement retires the
+    /// predecessor group before advancing the successor.
     ///
     /// # Panics
     ///
@@ -715,6 +715,18 @@ pub trait BatchProvider: Send {
     /// Allocate a fresh empty batch using this provider's batching policy.
     fn new_batch(&self) -> Self::Batch;
 
+    /// Read the next non-empty batch, or return `Ok(None)` after natural exhaustion.
+    ///
+    /// Apply all rows through exhaustion before recording the position supplied
+    /// with a startup group or listener event.
+    ///
+    /// # Errors
+    ///
+    /// A terminal error on a runtime-supplied row stream prevents completing it.
+    /// For startup streams, recover through a fresh runtime load after addressing
+    /// any prerequisite in the first error. For live event streams, report the
+    /// listener failure and reconcile any partial application against its last
+    /// coherent position.
     fn fill_batch(
         &mut self,
         reuse: Self::Batch,

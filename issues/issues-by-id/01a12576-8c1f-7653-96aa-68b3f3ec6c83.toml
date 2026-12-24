@@ -2,13 +2,34 @@ id = "01a12576-8c1f-7653-96aa-68b3f3ec6c83"
 ref = "flotsync-3ai"
 title = "Complete replication API re-exports for application consumers"
 body = """
-Discovered during maintain-rs-m5t.4.3 review in /Users/lkroll/Programming/maintain-rs. flotsync_replication already re-exports some row/value APIs, but application schema codecs still require direct flotsync_core and flotsync_data_types dependencies for GroupId, Field, Schema, scalar/nullability types, NullableBasicValue and primitive value representations. Consumers should be able to use the replication application API through one coherent public import surface, with the exact dependency types used by replication.
+## Goal
 
-Audit the public application API and re-export the required identity, schema, value, decoding and error types through flotsync_replication. Choose clear namespaces where flat names would collide; do not create duplicate wrapper types. Add an external consumer compile fixture depending only on flotsync_replication that defines schemas, constructs identities and values, and encodes/decodes rows. Document the imports and identify which low-level testing APIs still legitimately require separate dependencies. Explain the dependency/version consistency benefit accurately: separate direct dependencies do not inherently diverge when Cargo resolves them to the same source/version. Align on the concrete API before implementation. Source context: src-tauri/Cargo.toml and src-tauri/src/replication in MaintainRS.
+Let applications use the Flotsync replication API with the exact dependency types it uses. The maintain-rs-m5t.4.3 review found that schema codecs needed direct flotsync_core and flotsync_data_types dependencies to name identities, schemas, scalar/nullability types and row values. During the maintain-rs-m5t.5.2 review, matching typed failures nested in LocalStoreSecretError also required direct flotsync_security and keyring-core dependencies. See src-tauri/Cargo.toml, src-tauri/src/replication and src-tauri/src/user_facing_failures.rs in MaintainRS.
 
-Additional evidence from maintain-rs-m5t.5.2 review, 18 October 2026: the application now needs a direct keyring-core dependency solely to match typed credential-store errors nested in LocalStoreSecretError (for example NoStorageAccess, NoEntry and invalid-record errors). Include these error types in the public-surface audit: expose the exact keyring error type through an appropriate security namespace and make it reachable through the replication application import surface. Also cover LocalStoreSecretError, currently imported directly from flotsync_security. Extend the external consumer fixture to classify these credential-store failures using only the supported replication imports, with the relevant credential-manager features enabled. Preserve feature/target gating and avoid a second wrapper/error vocabulary. This is a follow-up requirement only; no dependency or upstream implementation changes are requested in MaintainRS here."""
-status = "open"
+## Agreed plan
+
+P01. Use a public deps module with explicit whole-crate re-exports under their Rust crate names. Consumers can reuse the exact types exposed by Flotsync. Separate direct dependencies can also share type identity if Cargo resolves them to the same crate instance. For an API exposed through another crate, follow its owning crate's re-export path.
+
+P02. Audit replication's public application, store, delivery, runtime and feature-gated test-support APIs. Publish the dependencies exposed by these APIs under flotsync_replication::deps. Keep existing item re-exports valid and document the new import path. Dependencies used for separate tools or test utilities outside the public API can remain direct dependencies of their callers.
+
+P03. Re-export keyring_core from flotsync_security::deps under the existing local-secret-manager feature. Replication consumers reach LocalStoreSecretError through flotsync_replication::deps::flotsync_security and the typed keyring errors through its deps module. Preserve existing feature and target selection.
+
+P04. Add an AGENTS.md rule for reviewing dependencies in new or changed public Rust APIs, including signatures, fields, aliases, trait implementations and typed errors. Reviewers report missing dependency re-export paths. Use routine build checks to verify the feature configurations. The API coverage is a review target, with no dedicated consumer fixture.
+
+P05. Record each agreed exclusion in a source comment beside the exposing crate's deps declaration, with the dependency name, specific API and reason. Revisit the exclusion if its scope or rationale changes.
+
+Estimated implementation size is 45–75 LOC. The MaintainRS imports and dependency versions are outside this task."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 1
+assignee = "codex"
 created_at = "2026-10-10T10:58:08.543704Z"
-updated_at = "2026-10-18T13:30:47.934195Z"
+updated_at = "2026-11-23T08:33:23.133263Z"
+closed_at = "2026-11-23T08:33:23.133263Z"
+
+[[comments]]
+id = "01a20789-d4bd-7070-8029-756ef2677521"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-23T08:33:23.133263Z"

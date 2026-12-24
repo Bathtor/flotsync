@@ -1,0 +1,45 @@
+id = "01a20920-3f70-7e33-9cb5-c589f8625295"
+ref = "flotsync-hb4"
+title = "Expose group creation outcomes after local persistence"
+body = """
+Expose actionable group creation outcomes. Creating again allocates a different group. Applications need to know when to correct input, when to reconcile and when the existing group can be used.
+
+## Agreed plan
+
+A. Return FutureResult<GroupId, CreateGroupError> from ReplicationApi::create_group, where CreateGroupError = ApiError<CreateGroupFailure>. Use the shared eager ask path, classify dispatch failures and lost replies at the creation boundary and adapt all callers including checklist and test doubles. Distinguish invalid name, missing creator, invalid members, key-policy refusal (reuse PermittedKeySelectionFailure from flotsync-euh), preparation, store access, installation and listener failure. Preserve actionable sources and store classifications. Use the existing CommitStatus where useful internally and custom Snafu contexts for repeated source-dependent conversions. Keep internal diagnostics internal. Protect shared membership-change behaviour.
+
+B. Derive GroupCreationStatus from CreateGroupFailure::status(). NotCreated covers all definite failures before local commit, regardless of allocation. Omit unused IDs from those public failure payloads. CreationUncertain { group_id } means the commit outcome requires reconciliation. Created { group_id } confirms local creation despite a listener error. Keep these facts in the variants and derive the accessor without duplicating state. Shared pre-dispatch failure means no creation. Shared ReplyLost gives no known group ID and requires reconciliation before repeating the request.
+
+C. Add ErrorOperation::CreateGroup. Classify invalid requests as Request / InvalidRequest / CorrectRequest, key refusal as Record / ConflictingState / Reconcile, pre-commit store failures with inherited scope/class/resolution, uncertain commits as Request / source class / Reconcile, listener errors as ApplicationView / Unknown / Reconcile, lost replies as Request / Unavailable / Reconcile and handle unavailability as Runtime / Unavailable / Recreate. Preserve useful underlying advice and otherwise give conservative unknown advice.
+
+D. After confirmed local commit and installation, initiate invitations for every remote member BEFORE notifying the local GroupIntroduced listener. Await listener completion before returning success. Listener rejection must report Created with the ID and listener error. Applications must recover their local view without repeating creation. Dropping the optional reply observer must not cancel work. Document only observable guarantees: the group is accessible locally, invitations were initiated and on success the listener accepted the introduction with its initial position. Delivery, invitation persistence and acceptance are unconfirmed. Separate work covers crash recovery between group commit and delivery persistence. Exclude automatic retries, idempotent creation and resend APIs.
+
+E. Test public outcomes and classifications against persisted groups, live state, listener effects and actual invitation submission. Include invalid input, typed key refusal, pre-commit failure, a commit that succeeded but reported failure, pre-dispatch and lost replies, success and dropped observer. Prove initiation before listener completion with a remote member, listener rejection after creation, and distinct IDs on repeat. Reuse existing test fixtures and deterministic observations. Run formatting, pedantic Clippy, replication and example tests.
+
+Estimate 540–840 changed lines (150–220 API, 130–200 runtime, 220–350 tests, 40–70 docs/examples)."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "codex"
+blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.064793Z"
+updated_at = "2026-12-22T18:00:42.734594Z"
+closed_at = "2026-12-22T18:00:42.734594Z"
+
+[[links]]
+target = "01a1071c-102b-7160-9a01-ea553fbc6180"
+label = "supersedes creation ordering in"
+
+[[comments]]
+id = "01a29e86-ff07-7500-b953-972f9cb1091d"
+author = "lkroll"
+body = "The agreed creation order supersedes the older listener-first assumptions in flotsync-zop E04, flotsync-zop.11 S02 and flotsync-zop.12 S03. Future flow work must preserve invitation initiation before listener notification. The separate crash window documented in flotsync-b6lc remains open. Recovery would need to account for a crash after a successful creation write but before reliable delivery has stored every invitation, including when a commit reports an ambiguous result."
+created_at = "2026-12-22T16:12:56.967256Z"
+
+[[comments]]
+id = "01a29ee9-a7ee-7220-8890-b7e013e8d48d"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-22T18:00:42.734594Z"

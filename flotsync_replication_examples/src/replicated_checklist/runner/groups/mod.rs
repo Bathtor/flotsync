@@ -252,7 +252,7 @@ impl ChecklistSession {
         changes: &[RowChange],
     ) -> Result<(), ReplicatedChecklistError> {
         match lineage {
-            DataChangeLineage::Update => {
+            DataChangeLineage::GroupIntroduced | DataChangeLineage::Update => {
                 for change in changes {
                     let group_id = change.row_id().group_id;
                     let is_readable = groups
@@ -338,7 +338,7 @@ impl ChecklistRepl {
                 let groups = self
                     .replication
                     .group_state()
-                    .context(repl_error::ReplicationSnafu)?;
+                    .context(repl_error::ReplicationAccessSnafu)?;
                 let group_id = self.session.set_default(groups.as_ref(), &selector)?;
                 println!(
                     "default group: {}",
@@ -358,7 +358,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         match self.session.repair_default_group(groups.as_ref()) {
             DefaultGroupRepair::Unchanged => {
                 // No default is selected, or the selected default remains open;
@@ -405,7 +405,7 @@ impl ChecklistRepl {
             .replication
             .known_member_keys()
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::KnownMemberKeysSnafu)?;
         sort_known_members_for_display(&mut known_members);
         println!("{known_members}");
         println!("creator (position 0): {}", self.local_member);
@@ -425,14 +425,14 @@ impl ChecklistRepl {
             .replication
             .create_group(request)
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::GroupCreationSnafu)?;
         self.repair_default_group()?;
         let drain_report = self.drain_listener_queue(dialog)?;
         self.write_reconciliation_follow_up(dialog, &drain_report)?;
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         println!(
             "created group: {}",
             ChecklistSession::group_label(groups.as_ref(), group_id)
@@ -498,14 +498,14 @@ impl ChecklistRepl {
             .respond
             .accept()
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::GroupDecisionSnafu)?;
         self.repair_default_group()?;
         let drain_report = self.drain_listener_queue(dialog)?;
         self.write_reconciliation_follow_up(dialog, &drain_report)?;
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         println!(
             "accepted group invitation: {}",
             ChecklistSession::group_label(groups.as_ref(), group_id)
@@ -524,7 +524,7 @@ impl ChecklistRepl {
             .respond
             .reject(RejectionReason::UserDenied)
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::GroupDecisionSnafu)?;
         println!("rejected group invitation: {group_id}");
         Ok(())
     }
@@ -549,7 +549,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let group = self.session.default_group(groups.as_ref())?;
         println!(
             "group {}",
@@ -573,7 +573,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let group = self.session.default_group(groups.as_ref())?;
         let group_id = group.group_id();
         let mut members = group.members().collect::<Vec<_>>();
@@ -614,7 +614,7 @@ impl ChecklistRepl {
         let groups = self
             .replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let mut readable_groups = groups.readable_groups().collect::<Vec<_>>();
         if readable_groups.is_empty() {
             println!("groups: none");
@@ -842,6 +842,7 @@ pub mod test_support {
         ReplicationStore,
         current_slice_placeholder_group_security_material,
         current_slice_placeholder_group_security_material_with_key_id,
+        deps::flotsync_utils::FutureResult,
         providers::VecRowProvider,
         test_support::{
             SqliteStoreTestOwner,
@@ -851,7 +852,6 @@ pub mod test_support {
             test_replication_security_secrets,
         },
     };
-    use futures_util::future;
     use std::sync::Mutex;
 
     use crate::replicated_checklist::runner::repl::{
@@ -899,36 +899,41 @@ pub mod test_support {
     }
 
     impl GroupInvitationResponder for RecordingInvitationResponder {
-        fn accept(self: Box<Self>) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send>> {
-            async move {
-                if let Some(event) = self.accepted_event {
-                    event
-                        .listener
-                        .on_event(ReplicationEvent::DataChanged {
-                            position: event.read_position,
-                            rows: Box::new(VecRowProvider::new(event.changes)),
-                        })
-                        .await
-                        .expect("accepted test event should reach the listener");
-                }
-                self.decisions
-                    .lock()
-                    .expect("decision lock should be available")
-                    .push(RecordedInvitationDecision::Accepted);
-                Ok(())
+        fn accept(mut self: Box<Self>) -> FutureResult<(), GroupDecisionError> {
+            if let Some(event) = self.accepted_event.take() {
+                // This listener drains the in-memory provider and sends to an unbounded queue.
+                event
+                    .listener
+                    .on_event(ReplicationEvent::DataChanged {
+                        position: event.read_position,
+                        rows: Box::new(VecRowProvider::new(event.changes)),
+                    })
+                    .now_or_never()
+                    .expect("in-memory activation delivery should complete immediately")
+                    .expect("accepted test event should reach the listener");
             }
-            .boxed()
+            self.record(RecordedInvitationDecision::Accepted)
         }
 
         fn reject(
             self: Box<Self>,
             reason: RejectionReason,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send>> {
+        ) -> FutureResult<(), GroupDecisionError> {
+            self.record(RecordedInvitationDecision::Rejected(reason))
+        }
+    }
+
+    impl RecordingInvitationResponder {
+        /// Record the decision before returning its completion observer.
+        fn record(
+            &self,
+            decision: RecordedInvitationDecision,
+        ) -> FutureResult<(), GroupDecisionError> {
             self.decisions
                 .lock()
                 .expect("decision lock should be available")
-                .push(RecordedInvitationDecision::Rejected(reason));
-            future::ready(Ok(())).boxed()
+                .push(decision);
+            FutureResult::ready_ok(())
         }
     }
 

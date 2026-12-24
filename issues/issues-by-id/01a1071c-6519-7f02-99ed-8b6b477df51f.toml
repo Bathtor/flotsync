@@ -26,12 +26,12 @@ Compatibility must combine owned field/record intervals with aliases, database i
 Start with compatible read/security/preparation work while preserving group/DecisionSet boundaries, whole-map writer ownership and one listener lane. Batches retain their group/lane through all callbacks. An activation provider can retain a read transaction and wait for a listener already occupied by work awaiting a store writer; reserve the lane before opening the provider where needed to exclude that cycle. Callback re-entry must not await a conflicting new flow. .01's tests characterise current blocking order only: add positive overlap, conflicting deferral, head fairness, provider/writer waits and failure-at-commit/publication/listener tests without claiming the existing gates alone prove concurrency."""
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 blocked_by = ["01a1071c-63fc-7301-abda-8e9449035063"]
 blocks = ["01a1071c-6637-7470-bd1d-f64411ba59f0"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:31:03.833158Z"
-updated_at = "2026-10-05T13:57:16.333067Z"
+updated_at = "2026-11-23T14:23:41.158457Z"
 
 [[comments]]
 id = "01a10c5a-bfad-7613-a44c-90f61b66f1b7"

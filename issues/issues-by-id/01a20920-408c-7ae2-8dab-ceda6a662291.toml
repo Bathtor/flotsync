@@ -1,0 +1,30 @@
+id = "01a20920-408c-7ae2-8dab-ceda6a662291"
+ref = "flotsync-ett"
+title = "Distinguish stale decisions and consumed unsupported invitations"
+body = """
+Correct the public one-shot invitation and migration proposal responder contracts. Responding to resolved work is an application contract violation.
+
+## Agreed implementation (option A)
+
+1. Share GroupDecisionError = ApiError<GroupDecisionFailure> across accept and reject on both responders. Keep FutureResult<(), GroupDecisionError>. Calling consumes the handle and dispatches immediately. Dropping the observer leaves work in flight. Acceptance succeeds after activation commits and the DataChanged listener returns success. Rejection succeeds after matching work and inactive material cleanup commit.
+2. Compare the existing PendingGroupWorkKey in the decision transaction. Absent or superseded work returns AlreadyResolved { key }, with Request / Contract / FixBug, without mutation, listener event or damage to competing/replacement work. Use exact-key removal success to guard rejection cleanup. Never infer who resolved it.
+3. Keep metadata-only cleanup terminal. Return UnsupportedInitialSnapshot { key } only after successful decision and inactive material removal commit. Earlier failures report the actual transaction outcome.
+4. Represent failures at both transaction boundaries. Before decision commit this attempt made no persistent change. If decision commit is uncertain reconcile. Once acceptance commits, failed pre-commit activation remains resumable by runtime on startup. An uncertain activation commit leaves acceptance known. A failed listener after activation commit requires application-view reconciliation. Preserve source diagnostics and store advice where appropriate, use existing CommitStatus, and keep the existing unrecoverable runtime fault on post-commit provider construction failure.
+5. Add ErrorOperation::RespondToGroupDecision for both responders/actions. Classify lost mailbox replies with shared ReplyLost and reconciliation advice. Only a live handler with confirmed absent work may report AlreadyResolved.
+6. Exercise both public responder types, accept/reject success, stale accept/reject including competing proposals and replacement work, terminal metadata-only cleanup, and transaction, activation, listener and lost-reply boundaries with existing fixtures. Check public error classifications, persisted state and listener effects. Run relevant tests and pedantic Clippy. Estimate 400–650 changed lines."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "codex"
+blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.348601Z"
+updated_at = "2026-11-30T11:42:41.646036Z"
+closed_at = "2026-11-30T11:42:41.646036Z"
+
+[[comments]]
+id = "01a22c43-a9ee-71a3-ac27-0f9ecf9bcaee"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-30T11:42:41.646036Z"

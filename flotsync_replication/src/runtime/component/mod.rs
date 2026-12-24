@@ -11,34 +11,37 @@ use super::{
     config_keys,
     errors::{
         AcceptMigrationError,
-        BuildGroupSetupSnafu,
-        ChangeGroupMembershipError,
+        CommitGroupSnafu,
         ConflictingExistingGroupSnafu,
-        CreateGroupError,
-        CreatorNotInMembersSnafu,
-        EmptyGroupNameSnafu,
         GroupActivationError,
+        GroupCreationInstallContext,
+        GroupCreationSetupContext,
         GroupInstallError,
         GroupLifecycleTransitionError,
+        GroupSetupError,
         InboundDeliveryError,
         InboundFailureAction,
-        InvalidMembersSnafu,
-        LocalMemberMissingSnafu,
+        MembershipActivationContext,
+        MembershipPreparationContext,
+        MembershipSetupContext,
+        MembershipStagingContext,
+        MembershipStoreContext,
         PendingGroupActivationResumeSnafu,
-        PublishChangesError,
+        PendingGroupPolicySnafu,
+        PendingGroupResolutionSnafu,
+        PublishContext,
+        PublishStoreContext,
         ReplayPendingDecisionSnafu,
+        ReplayPendingMigrationProposalsSnafu,
         RuntimeStartupError,
-        SecuritySnafu,
         StoreGroupSnafu,
         StoreStartupSnafu,
-        SummaryError,
+        SummaryStoreAccessSnafu,
         accept_migration,
         activation,
-        change_membership,
         group_lifecycle,
+        group_setup_error,
         inbound,
-        publish,
-        summary,
     },
     group_state::SharedGroupState,
     in_memory::{
@@ -56,10 +59,9 @@ use super::{
     },
     pending_group,
     replay,
-    summary_request_manager::SummaryRequestManagerMessage,
+    reply_api,
+    summary_request_manager::{SummaryRequestManagerMessage, validate_summary_membership},
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::api::MemberKeyId;
 #[cfg(any(test, feature = "test-support"))]
 use crate::test_support::{test_group_key, test_public_member_keys};
 use crate::{
@@ -67,7 +69,12 @@ use crate::{
     api::{
         ApiError,
         BatchProvider,
+        ChangeGroupMembershipError,
+        ChangeGroupMembershipFailure,
         ChangeGroupMembershipRequest,
+        CommitStatus,
+        CreateGroupError,
+        CreateGroupFailure,
         CreateGroupRequest,
         DataChangeLineage,
         DataChangeReadPosition,
@@ -77,6 +84,8 @@ use crate::{
         DatasetUpdateRecord,
         EncryptedGroupSecurityMaterial,
         GroupDatasetSchemaRef,
+        GroupDecisionError,
+        GroupDecisionFailure,
         GroupInvitation,
         GroupInvitationResponder,
         GroupMemberKeys,
@@ -86,6 +95,7 @@ use crate::{
         GroupSchema,
         InitialSnapshot,
         ListenerError,
+        MemberKeyId,
         MigrationCandidateProposal,
         MigrationId,
         MigrationProposal,
@@ -97,8 +107,13 @@ use crate::{
         PendingGroupWorkKey,
         PolicyDecision,
         ProviderExternalSnafu,
+        PublicationFailure,
         PublishChangesRequest,
+        PublishError,
+        PublishGroupFailure,
+        PublishGroupRejection,
         PublishReceipt,
+        PublishUncertainty,
         RejectionReason,
         ReplicationConfig,
         ReplicationEvent,
@@ -120,16 +135,25 @@ use crate::{
         RowProviderError,
         StoreError,
         Summary,
+        SummaryError,
+        SummaryFailure,
         SummaryRequest,
         VecPageBatch,
-        api_error::ApiExternalSnafu,
+        change_group_membership_failure as membership_failure,
+        create_group_failure,
+        group_decision_failure,
         providers::VecRowProvider,
         security::{
             AssessPublicKeyBundleRequest,
+            KnownMemberKeysError,
             KnownMemberKeysReport,
+            KnownPublicKeyBundleError,
+            PublicKeyBundleAssessmentError,
+            PublicKeyBundleFeedbackError,
             PublicKeyBundleReport,
             RecordPublicKeyBundleFeedbackRequest,
         },
+        summary_failure,
     },
     codecs::messages::{
         BootstrapMemberKeyMessage,
@@ -189,9 +213,10 @@ use itertools::Itertools;
 use kompact::prelude::*;
 use roaring::RoaringBitmap;
 use smallvec::{SmallVec, smallvec};
-use snafu::{IntoError, prelude::*};
+use snafu::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -204,10 +229,12 @@ mod listeners;
 
 use activation_provider::StoreActivationRowProvider;
 use group_work::{
+    CommittedPendingGroupActivation,
     ComponentBackedPendingGroupResponder,
+    DecisionContext,
     MigrationProposalArrival,
-    PendingGroupAcceptOutcome,
     PendingGroupActivationOutcome,
+    PendingGroupDecisionOutcome,
     PreparedCreatedGroup,
     PreparedGroupSetup,
     PreparedMembershipDispatch,
@@ -231,6 +258,7 @@ use listeners::{
     ListenerDataChanges,
     notify_listener_batches,
     notify_listener_data_change,
+    notify_listener_data_changes,
     notify_pending_activation_data_changes,
 };
 
@@ -271,25 +299,39 @@ pub(crate) enum PendingGroupDecisionResponseKind {
 #[derive(Debug)]
 pub enum ReplicationRuntimeMessage {
     /// Return the local member's shareable public key bundle through the component interface.
-    LocalPublicKeyBundle(Ask<(), Result<PublicKeyBundle, ApiError>>),
+    LocalPublicKeyBundle(Ask<(), Result<PublicKeyBundle, ApiError<Infallible>>>),
     /// Return stored member-key bindings and local trust through the component interface.
-    KnownMemberKeys(Ask<(), Result<KnownMemberKeysReport, ApiError>>),
+    KnownMemberKeys(Ask<(), Result<KnownMemberKeysReport, KnownMemberKeysError>>),
+    /// Look up the local public key bundle for the exact member and fingerprint.
+    ///
+    /// `Some` contains the bundle regardless of trust or block state. `None` means the binding
+    /// is absent.
+    KnownPublicKeyBundle(
+        Ask<MemberKeyId, Result<Option<PublicKeyBundle>, KnownPublicKeyBundleError>>,
+    ),
     /// Assess one decoded public key bundle through the component interface.
     AssessPublicKeyBundle(
-        Ask<AssessPublicKeyBundleRequest, Result<PublicKeyBundleReport, ApiError>>,
+        Ask<
+            AssessPublicKeyBundleRequest,
+            Result<PublicKeyBundleReport, PublicKeyBundleAssessmentError>,
+        >,
     ),
     /// Record public key bundle feedback through the component interface.
-    RecordPublicKeyBundleFeedback(Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), ApiError>>),
+    RecordPublicKeyBundleFeedback(
+        Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), PublicKeyBundleFeedbackError>>,
+    ),
     /// Submit one local publish request through the component interface.
-    PublishChanges(Ask<PublishChangesRequest, Result<PublishReceipt, ApiError>>),
+    PublishChanges(Ask<PublishChangesRequest, Result<PublishReceipt, PublishError>>),
     /// Ask one group member for its current group version vector.
-    RequestSummary(Ask<SummaryRequest, Result<Summary, ApiError>>),
+    RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
     /// Create one new fixed-membership group through the component interface.
-    CreateGroup(Ask<CreateGroupRequest, Result<GroupId, ApiError>>),
+    CreateGroup(Ask<CreateGroupRequest, Result<GroupId, CreateGroupError>>),
     /// Request one group-membership change through the component interface.
-    ChangeGroupMembership(Ask<ChangeGroupMembershipRequest, Result<MigrationId, ApiError>>),
+    ChangeGroupMembership(
+        Ask<ChangeGroupMembershipRequest, Result<MigrationId, ChangeGroupMembershipError>>,
+    ),
     /// Resolve one listener-mediated pending group decision through the component.
-    PendingGroupDecisionResponse(Ask<PendingGroupDecisionResponse, Result<(), ApiError>>),
+    PendingGroupDecisionResponse(Ask<PendingGroupDecisionResponse, Result<(), GroupDecisionError>>),
     /// Test-support command channel for runtime fixture setup and assertions.
     #[cfg(any(test, feature = "test-support"))]
     Test(ReplicationRuntimeTestMessage),
@@ -411,6 +453,19 @@ impl ReplicationRuntimeMessage {
             (sender, Box::new(record), group_setup),
         )))
     }
+
+    /// Send an acceptance for stored work without first asking the listener.
+    #[cfg(test)]
+    pub(super) fn test_accept_pending_group(
+        promise: KPromise<Result<(), GroupDecisionError>>,
+        key: PendingGroupWorkKey,
+    ) -> Self {
+        let response = PendingGroupDecisionResponse {
+            key,
+            response: PendingGroupDecisionResponseKind::Accept,
+        };
+        Self::PendingGroupDecisionResponse(Ask::new(promise, response))
+    }
 }
 
 /// Stateful Kompact component that hosts one replication runtime.
@@ -498,19 +553,6 @@ impl ReplicationRuntimeComponent {
         listener: Arc<dyn ReplicationEventListener>,
     ) {
         self.listener = listener;
-    }
-
-    fn reply_api<T>(
-        &self,
-        promise: KPromise<Result<T, ApiError>>,
-        operation: &'static str,
-        reply: Result<T, ApiError>,
-    ) where
-        T: Send + 'static,
-    {
-        if promise.fulfil(reply).is_err() {
-            warn!(self.log(), "dropping {operation} reply");
-        }
     }
 
     /// Load one current group position without restoring the removed snapshot API.
@@ -1007,17 +1049,10 @@ impl ReplicationRuntimeComponent {
             .hold()
             .expect("replication runtime actor ref must be available while running");
         match record {
-            PendingGroupDecisionRecord::GroupInvitation(invitation) => {
-                let key = PendingGroupDecisionRecord::GroupInvitation(invitation.clone()).key();
-                let responder = ComponentBackedPendingGroupResponder::new(runtime_ref, key);
-                self.listener
-                    .on_event(ReplicationEvent::GroupInvitation {
-                        invitation,
-                        respond: Box::new(responder),
-                    })
-                    .await
-                    .context(inbound::NotifyPendingGroupDecisionSnafu)
-            }
+            invitation @ PendingGroupDecisionRecord::GroupInvitation(_) => self
+                .emit_pending_group_decision(runtime_ref, invitation)
+                .await
+                .context(inbound::NotifyPendingGroupDecisionSnafu),
             PendingGroupDecisionRecord::MigrationProposal(proposal) => {
                 self.notify_migration_proposal_candidates(
                     runtime_ref,
@@ -1026,6 +1061,16 @@ impl ReplicationRuntimeComponent {
                 .await
             }
         }
+    }
+
+    /// Ask the listener to resolve a single stored decision.
+    async fn emit_pending_group_decision(
+        &mut self,
+        runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
+        work: PendingGroupDecisionRecord,
+    ) -> Result<(), ListenerError> {
+        let responder = ComponentBackedPendingGroupResponder::new(runtime_ref, work.key());
+        self.listener.on_event(work.to_event(responder)).await
     }
 
     /// Load and emit the complete undecided candidate set for one old group.
@@ -1053,26 +1098,40 @@ impl ReplicationRuntimeComponent {
                 PendingGroupDecisionRecord::MigrationProposal(proposal)
                     if proposal.migration_id.old_group_id == old_group_id =>
                 {
-                    let key = PendingGroupWorkKey::MigrationProposal {
-                        migration_id: proposal.migration_id,
-                    };
-                    let responder =
-                        ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
-                    Some(MigrationCandidateProposal {
-                        proposal,
-                        respond: Box::new(responder),
-                    })
+                    Some(proposal)
                 }
                 _ => None,
-            })
-            .collect::<SmallVec<[_; 1]>>();
-        if proposals.is_empty() {
-            return Ok(());
-        }
-        self.listener
-            .on_event(ReplicationEvent::MigrationProposals { proposals })
+            });
+        self.emit_migration_proposals(runtime_ref, proposals)
             .await
             .context(inbound::NotifyPendingGroupDecisionSnafu)
+    }
+
+    /// Ask the listener to resolve the supplied candidates for one old group.
+    async fn emit_migration_proposals(
+        &mut self,
+        runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
+        proposals: impl IntoIterator<Item = MigrationProposal>,
+    ) -> Result<(), ListenerError> {
+        let proposals = proposals
+            .into_iter()
+            .map(|proposal| {
+                let key = PendingGroupWorkKey::MigrationProposal {
+                    migration_id: proposal.migration_id,
+                };
+                let responder = ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
+                MigrationCandidateProposal {
+                    proposal,
+                    respond: Box::new(responder),
+                }
+            })
+            .collect::<SmallVec<[_; 1]>>();
+        if !proposals.is_empty() {
+            self.listener
+                .on_event(ReplicationEvent::MigrationProposals { proposals })
+                .await?;
+        }
+        Ok(())
     }
 
     fn notify_catch_up_needed(&self, group_id: GroupId, ranges: Vec<UpdateRangeMessage>) {
@@ -1103,24 +1162,6 @@ impl ReplicationRuntimeComponent {
                 group_id,
                 final_versions,
             });
-    }
-
-    fn validate_summary_request(&self, request: &SummaryRequest) -> Result<(), SummaryError> {
-        let memberships = self.group_memberships.snapshot();
-        let members =
-            memberships
-                .members(&request.group_id)
-                .context(summary::UnknownGroupSnafu {
-                    group_id: request.group_id,
-                })?;
-        ensure!(
-            members.contains(&request.target),
-            summary::TargetNotInGroupSnafu {
-                group_id: request.group_id,
-                target: request.target.clone(),
-            }
-        );
-        Ok(())
     }
 
     async fn load_summary_versions_from_store(
@@ -1209,13 +1250,13 @@ impl ReplicationRuntimeComponent {
         transaction
             .commit()
             .await
-            .context(StoreGroupSnafu { group_id })?;
+            .context(CommitGroupSnafu { group_id })?;
         self.group_memberships.replace(next_group_state);
         Ok(persisted_group)
     }
 
-    /// Re-fire unresolved listener-mediated group decisions after startup.
-    async fn replay_pending_group_decisions(
+    /// Apply current policy to unresolved decisions before resuming accepted activations.
+    async fn reevaluate_pending_group_decisions(
         &mut self,
         runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
     ) -> Result<(), RuntimeStartupError> {
@@ -1230,50 +1271,75 @@ impl ReplicationRuntimeComponent {
             .context(StoreStartupSnafu)?;
         transaction.release().await.context(StoreStartupSnafu)?;
 
-        let mut migration_groups: HashMap<GroupId, Vec<MigrationProposal>> = HashMap::new();
+        let mut migration_groups =
+            HashMap::<GroupId, Vec<(MigrationProposal, PolicyDecision)>>::new();
         for work in pending_work_items {
+            let key = work.key();
+            let policy = self
+                .pending_group_policy_decision(&work)
+                .await
+                .context(PendingGroupPolicySnafu { key })?;
+            if policy == PolicyDecision::AutoReject {
+                self.apply_startup_group_decision(
+                    key,
+                    PendingGroupDecisionResponseKind::Reject {
+                        reason: RejectionReason::PolicyDenied,
+                    },
+                )
+                .await?;
+                continue;
+            }
+
             match work {
-                PendingGroupDecisionRecord::GroupInvitation(invitation) => {
-                    let key = PendingGroupDecisionRecord::GroupInvitation(invitation.clone()).key();
-                    let responder =
-                        ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
-                    let event = ReplicationEvent::GroupInvitation {
-                        invitation,
-                        respond: Box::new(responder),
-                    };
-                    self.listener
-                        .on_event(event)
-                        .await
-                        .context(ReplayPendingDecisionSnafu)?;
+                invitation @ PendingGroupDecisionRecord::GroupInvitation(_) => {
+                    if policy == PolicyDecision::AutoAccept {
+                        self.apply_startup_group_decision(
+                            key,
+                            PendingGroupDecisionResponseKind::Accept,
+                        )
+                        .await?;
+                    } else {
+                        self.emit_pending_group_decision(runtime_ref.clone(), invitation)
+                            .await
+                            .context(ReplayPendingDecisionSnafu { key })?;
+                    }
                 }
                 PendingGroupDecisionRecord::MigrationProposal(proposal) => {
                     migration_groups
                         .entry(proposal.migration_id.old_group_id)
                         .or_default()
-                        .push(proposal);
+                        .push((proposal, policy));
                 }
             }
         }
-        for proposals in migration_groups.into_values() {
-            let proposals = proposals
-                .into_iter()
-                .map(|proposal| {
-                    let key = PendingGroupWorkKey::MigrationProposal {
-                        migration_id: proposal.migration_id,
-                    };
-                    let responder =
-                        ComponentBackedPendingGroupResponder::new(runtime_ref.clone(), key);
-                    MigrationCandidateProposal {
-                        proposal,
-                        respond: Box::new(responder),
-                    }
-                })
-                .collect::<SmallVec<[_; 1]>>();
-            self.listener
-                .on_event(ReplicationEvent::MigrationProposals { proposals })
-                .await
-                .context(ReplayPendingDecisionSnafu)?;
+
+        for (old_group_id, proposals) in migration_groups {
+            // A policy may approve multiple candidates, but only the listener may pick among them.
+            if let [(proposal, PolicyDecision::AutoAccept)] = proposals.as_slice() {
+                let key = PendingGroupWorkKey::MigrationProposal {
+                    migration_id: proposal.migration_id,
+                };
+                self.apply_startup_group_decision(key, PendingGroupDecisionResponseKind::Accept)
+                    .await?;
+            } else {
+                let candidates = proposals.into_iter().map(|(proposal, _)| proposal);
+                self.emit_migration_proposals(runtime_ref.clone(), candidates)
+                    .await
+                    .context(ReplayPendingMigrationProposalsSnafu { old_group_id })?;
+            }
         }
+        Ok(())
+    }
+
+    /// Resolve stored work by policy and leave any resulting activation for the next startup phase.
+    async fn apply_startup_group_decision(
+        &mut self,
+        key: PendingGroupWorkKey,
+        response: PendingGroupDecisionResponseKind,
+    ) -> Result<(), RuntimeStartupError> {
+        self.apply_pending_group_decision_response(PendingGroupDecisionResponse { key, response })
+            .await
+            .context(PendingGroupResolutionSnafu { key })?;
         Ok(())
     }
 
@@ -1291,14 +1357,15 @@ impl ReplicationRuntimeComponent {
         transaction.release().await.context(StoreStartupSnafu)?;
 
         for activation in pending_activations {
+            let key = activation.key();
             let outcome = self
                 .activate_pending_group_record(activation)
                 .await
-                .context(PendingGroupActivationResumeSnafu)?;
+                .context(PendingGroupActivationResumeSnafu { key })?;
             notify_pending_activation_data_changes(self.listener.clone(), outcome)
                 .await
                 .context(activation::NotifyListenerSnafu)
-                .context(PendingGroupActivationResumeSnafu)?;
+                .context(PendingGroupActivationResumeSnafu { key })?;
         }
         Ok(())
     }
@@ -1369,25 +1436,18 @@ impl ReplicationRuntimeComponent {
     async fn accept_pending_group_work(
         transaction: &mut dyn ReplicationStoreTransaction,
         key: PendingGroupWorkKey,
-    ) -> Result<PendingGroupAcceptOutcome, ApiError> {
+    ) -> Result<PendingGroupDecisionOutcome, GroupDecisionError> {
         let group_id = key.group_id();
         let pending_work = transaction
             .load_pending_group_decision(&group_id)
             .await
-            .map_err(ApiError::from_store_classification_source)?;
-        let Some(work) = pending_work.filter(|value| value.key() == key) else {
-            return Ok(PendingGroupAcceptOutcome::Missing);
-        };
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        let work = pending_work
+            .filter(|value| value.key() == key)
+            .context(group_decision_failure::AlreadyResolvedSnafu { key })?;
         if work.requires_snapshot_fetch() {
-            transaction
-                .remove_pending_group_decision(key)
-                .await
-                .map_err(ApiError::from_store_classification_source)?;
-            transaction
-                .remove_inactive_replication_group_material(group_id)
-                .await
-                .map_err(ApiError::from_store_classification_source)?;
-            return Ok(PendingGroupAcceptOutcome::UnsupportedSnapshot(group_id));
+            Self::remove_pending_group_work(transaction, key).await?;
+            return Ok(PendingGroupDecisionOutcome::UnsupportedSnapshot);
         }
         let activation = match work {
             PendingGroupDecisionRecord::GroupInvitation(invitation) => {
@@ -1395,96 +1455,82 @@ impl ReplicationRuntimeComponent {
                 transaction
                     .upsert_pending_group_activation(activation.clone())
                     .await
-                    .map_err(ApiError::from_store_classification_source)?;
+                    .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
                 activation
             }
             PendingGroupDecisionRecord::MigrationProposal(proposal) => {
                 Self::accept_migration_proposal(transaction, proposal)
                     .await
-                    .map_err(ApiError::from_store_classification_source)?
+                    .context(DecisionContext::new(key, CommitStatus::NotAttempted))?
             }
         };
-        Ok(PendingGroupAcceptOutcome::Activation(Box::new(activation)))
+        Ok(PendingGroupDecisionOutcome::Activation(Box::new(
+            activation,
+        )))
     }
 
-    /// Apply one listener response and return accepted work requiring activation.
+    /// Remove inactive material only after the exact addressed decision was removed.
+    async fn remove_pending_group_work(
+        transaction: &mut dyn ReplicationStoreTransaction,
+        key: PendingGroupWorkKey,
+    ) -> Result<(), GroupDecisionError> {
+        let removed = transaction
+            .remove_pending_group_decision(key)
+            .await
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        ensure!(
+            removed,
+            group_decision_failure::AlreadyResolvedSnafu { key }
+        );
+        transaction
+            .remove_inactive_replication_group_material(key.group_id())
+            .await
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        Ok(())
+    }
+
+    /// Commit one response from policy or the listener and return its effect on pending work.
     async fn apply_pending_group_decision_response(
         &mut self,
         response: PendingGroupDecisionResponse,
-    ) -> Result<Option<Box<PendingGroupActivationRecord>>, ApiError> {
-        let mut accepted_activation = None;
-        let mut unsupported_activation = None;
+    ) -> Result<PendingGroupDecisionOutcome, GroupDecisionError> {
+        let key = response.key;
         let mut transaction = self
             .store
             .begin_transaction()
             .await
-            .map_err(ApiError::from_store_classification_source)?;
-        match response.response {
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
+        let outcome = match response.response {
             PendingGroupDecisionResponseKind::Accept => {
-                match Self::accept_pending_group_work(transaction.as_mut(), response.key).await? {
-                    PendingGroupAcceptOutcome::Missing => {
-                        // A responder may outlive work resolved through another
-                        // listener event. Acceptance is idempotent once no work
-                        // remains, but log the stale response for diagnostics.
-                        debug!(
-                            self.log(),
-                            "ignoring acceptance for missing pending group work {:?}", response.key,
-                        );
-                    }
-                    PendingGroupAcceptOutcome::UnsupportedSnapshot(group_id) => {
-                        unsupported_activation = Some(group_id);
-                    }
-                    PendingGroupAcceptOutcome::Activation(activation) => {
-                        accepted_activation = Some(activation);
-                    }
-                }
+                Self::accept_pending_group_work(transaction.as_mut(), key).await?
             }
             PendingGroupDecisionResponseKind::Reject { .. } => {
-                let rejected_group_id = match response.key {
-                    PendingGroupWorkKey::GroupInvitation { group_id, .. } => group_id,
-                    PendingGroupWorkKey::MigrationProposal { migration_id } => {
-                        migration_id.new_group_id
-                    }
-                };
-                transaction
-                    .remove_pending_group_decision(response.key)
-                    .await
-                    .map_err(ApiError::from_store_classification_source)?;
-                transaction
-                    .remove_inactive_replication_group_material(rejected_group_id)
-                    .await
-                    .map_err(ApiError::from_store_classification_source)?;
+                Self::remove_pending_group_work(transaction.as_mut(), key).await?;
+                PendingGroupDecisionOutcome::Rejected
             }
-        }
+        };
         let active_groups = transaction
             .load_replication_groups()
             .await
-            .map_err(ApiError::from_store_classification_source)?;
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
         let next_group_state = self
             .group_memberships
             .build_runtime_state_from_active_records(&self.local_member, active_groups)
-            .boxed()
-            .context(ApiExternalSnafu)?;
+            .context(DecisionContext::new(key, CommitStatus::NotAttempted))?;
         transaction
             .commit()
             .await
-            .map_err(ApiError::from_store_classification_source)?;
+            .context(DecisionContext::new(key, CommitStatus::Uncertain))?;
         self.group_memberships.replace(next_group_state);
-        if let Some(PendingGroupActivationRecord::MigrationProposal(proposal)) =
-            accepted_activation.as_deref()
+        if let PendingGroupDecisionOutcome::Activation(activation) = &outcome
+            && let PendingGroupActivationRecord::MigrationProposal(proposal) = activation.as_ref()
         {
             self.notify_catch_up_finalised(
                 proposal.migration_id.old_group_id,
                 proposal.final_versions.clone(),
             );
         }
-        if let Some(group_id) = unsupported_activation {
-            return activation::UnsupportedInitialSnapshotSnafu { group_id }
-                .fail::<Option<Box<PendingGroupActivationRecord>>>()
-                .boxed()
-                .context(ApiExternalSnafu);
-        }
-        Ok(accepted_activation)
+        Ok(outcome)
     }
 
     /// Submit one encoded live update to the group-broadcast layer.
@@ -1619,7 +1665,7 @@ impl ReplicationRuntimeComponent {
         }
     }
 
-    /// Build the proposal value retained by reliable delivery and activation recovery.
+    /// Build the proposal used for reliable delivery and activation recovery.
     fn prepared_migration_proposal(prepared: &PreparedMembershipMigration) -> MigrationProposal {
         MigrationProposal {
             migration_id: prepared.migration_id,
@@ -1632,12 +1678,11 @@ impl ReplicationRuntimeComponent {
         }
     }
 
-    /// Validate one create-group request and derive the canonical persisted
-    /// group record that should be written if the request succeeds.
+    /// Validate creation input and allocate the ID used to prepare the new group.
     fn prepare_created_group(
         &self,
         req: CreateGroupRequest,
-    ) -> Result<PreparedCreatedGroup, CreateGroupError> {
+    ) -> Result<PreparedCreatedGroup, CreateGroupFailure> {
         let CreateGroupRequest {
             group_name,
             message,
@@ -1647,17 +1692,11 @@ impl ReplicationRuntimeComponent {
         let group_name = group_name.map(|name| name.trim().to_owned());
         ensure!(
             group_name.as_ref().is_none_or(|name| !name.is_empty()),
-            EmptyGroupNameSnafu
+            create_group_failure::EmptyGroupNameSnafu
         );
         let requested_members = creator_first_member_order(members, &self.local_member)?;
-        let members =
-            GroupMembers::from_ordered_members(requested_members).context(InvalidMembersSnafu)?;
-        ensure!(
-            members.contains(&self.local_member),
-            LocalMemberMissingSnafu {
-                local_member: self.local_member.clone(),
-            }
-        );
+        let members = GroupMembers::from_ordered_members(requested_members)
+            .context(create_group_failure::InvalidMembersSnafu)?;
 
         Ok(PreparedCreatedGroup {
             group_id: GroupId::new_random(),
@@ -1676,17 +1715,22 @@ impl ReplicationRuntimeComponent {
         )
     }
 
+    /// Prepare a store-encrypted group secret and the setup message for bootstrap recipients.
+    ///
+    /// The setup message carries full public key bundles up to and including the configured
+    /// member-count limit. Larger groups carry key fingerprints.
     pub(super) async fn prepare_group_setup(
         security: &DeliverySecurity,
         max_inline_public_key_bundles: usize,
         group_id: GroupId,
         members: &GroupMembers,
-    ) -> Result<PreparedGroupSetup, CreateGroupError> {
-        let group_key = DeliverySecurity::generate_group_key().context(SecuritySnafu)?;
+    ) -> Result<PreparedGroupSetup, GroupSetupError> {
+        let group_key =
+            DeliverySecurity::generate_group_key().context(group_setup_error::SecuritySnafu)?;
         let public_keys = security
             .public_keys_for_members(members)
             .await
-            .context(SecuritySnafu)?;
+            .context(group_setup_error::SecuritySnafu)?;
         let inline_public_bundles = members.len() <= max_inline_public_key_bundles;
         let setup_member_keys = public_keys.map_values(|public_keys| {
             if inline_public_bundles {
@@ -1697,42 +1741,18 @@ impl ReplicationRuntimeComponent {
         });
         let security_material = security
             .seal_group_secret(group_id.0, &group_key)
-            .context(SecuritySnafu)?;
+            .context(group_setup_error::SecuritySnafu)?;
         let group_setup = GroupSetupMessage::new(
             members.ordered_members(),
             setup_member_keys,
             GROUP_CIPHER_SUITE_CHACHA20_POLY1305,
             GroupSetupKey::from_group_key(group_key),
         )
-        .context(BuildGroupSetupSnafu)?;
+        .context(group_setup_error::BuildGroupSetupSnafu)?;
         Ok(PreparedGroupSetup {
             security_material,
             group_setup: Arc::new(group_setup),
         })
-    }
-
-    /// Translate group-bootstrap preparation errors into membership-change failures.
-    fn map_create_group_error(error: CreateGroupError) -> ChangeGroupMembershipError {
-        match error {
-            CreateGroupError::EmptyGroupName => ChangeGroupMembershipError::EmptyGroupName,
-            CreateGroupError::LocalMemberMissing { local_member } => {
-                ChangeGroupMembershipError::LocalMemberMissing { local_member }
-            }
-            CreateGroupError::CreatorNotInMembers { creator } => {
-                ChangeGroupMembershipError::LocalMemberMissing {
-                    local_member: creator,
-                }
-            }
-            CreateGroupError::InvalidMembers { source } => {
-                ChangeGroupMembershipError::InvalidMembers { source }
-            }
-            CreateGroupError::Security { source } => {
-                ChangeGroupMembershipError::Security { source }
-            }
-            CreateGroupError::BuildGroupSetup { source } => {
-                ChangeGroupMembershipError::BuildGroupSetup { source }
-            }
-        }
     }
 
     /// Compute canonical proposed membership and outbound recipient classifications.
@@ -1740,22 +1760,17 @@ impl ReplicationRuntimeComponent {
         &self,
         current_members: &GroupMembers,
         req: &ChangeGroupMembershipRequest,
-    ) -> Result<ProposedMembershipChange, ChangeGroupMembershipError> {
+    ) -> Result<ProposedMembershipChange, ChangeGroupMembershipFailure> {
         let current_member_set = current_members.iter().collect::<HashSet<_>>();
-        ensure!(
-            current_member_set.contains(&self.local_member),
-            change_membership::LocalMemberMissingSnafu {
-                local_member: self.local_member.clone(),
-            }
-        );
         let mut final_members = current_member_set.clone();
         for member in &req.remove_members {
             final_members.remove(member);
         }
         final_members.extend(req.add_members.iter().cloned());
+        let includes_local_member = final_members.remove(&self.local_member);
         ensure!(
-            final_members.remove(&self.local_member),
-            change_membership::LocalMemberMissingSnafu {
+            includes_local_member,
+            membership_failure::LocalMemberMissingSnafu {
                 local_member: self.local_member.clone(),
             }
         );
@@ -1772,7 +1787,7 @@ impl ReplicationRuntimeComponent {
             proposed_member_list.push(member);
         }
         let proposed_members = GroupMembers::from_ordered_members(proposed_member_list)
-            .context(change_membership::InvalidMembersSnafu)?;
+            .context(membership_failure::InvalidMembersSnafu)?;
         Ok(ProposedMembershipChange {
             proposed_members,
             added_member_indices,
@@ -1783,27 +1798,27 @@ impl ReplicationRuntimeComponent {
     async fn prepare_membership_migration(
         &mut self,
         req: ChangeGroupMembershipRequest,
-    ) -> Result<PreparedMembershipMigration, ChangeGroupMembershipError> {
+    ) -> Result<PreparedMembershipMigration, ChangeGroupMembershipFailure> {
         let old_group_id = req.group_id;
         ensure!(
             old_group_id != GroupId::NIL,
-            change_membership::NilGroupIdSnafu
+            membership_failure::NilGroupIdSnafu
         );
         let mut transaction = self
             .store
             .begin_read_transaction()
             .await
-            .context(change_membership::StoreAccessSnafu)?;
+            .with_context(|_| MembershipStoreContext::before_commit())?;
         let persisted_group = transaction
             .load_replication_group(&old_group_id)
             .await
-            .context(change_membership::StoreAccessSnafu)?
-            .context(change_membership::UnknownGroupSnafu {
+            .with_context(|_| MembershipStoreContext::before_commit())?
+            .context(membership_failure::UnknownGroupSnafu {
                 group_id: old_group_id,
             })?;
         ensure!(
             persisted_group.lifecycle.is_writable(),
-            change_membership::GroupNotWritableSnafu {
+            membership_failure::GroupNotWritableSnafu {
                 group_id: old_group_id,
             }
         );
@@ -1811,16 +1826,14 @@ impl ReplicationRuntimeComponent {
         let inherited_group_name = persisted_group.group_name.clone();
         let local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
-                .context(change_membership::InvalidPersistedGroupSnafu {
-                    group_id: old_group_id,
-                })?;
+                .context(MembershipPreparationContext::new())?;
         let proposed_change = self.proposed_members_for_change(&local_group.members, &req)?;
         let group_name = match req.group_name {
             GroupNameUpdate::Clear => None,
             GroupNameUpdate::Inherit => inherited_group_name,
             GroupNameUpdate::Set(name) => {
                 let name = name.trim().to_owned();
-                ensure!(!name.is_empty(), change_membership::EmptyGroupNameSnafu);
+                ensure!(!name.is_empty(), membership_failure::EmptyGroupNameSnafu);
                 Some(name)
             }
         };
@@ -1834,7 +1847,7 @@ impl ReplicationRuntimeComponent {
         transaction
             .release()
             .await
-            .context(change_membership::StoreAccessSnafu)?;
+            .with_context(|_| MembershipStoreContext::before_commit())?;
 
         let new_group_id = GroupId::new_random();
         let prepared_setup = Self::prepare_group_setup(
@@ -1844,7 +1857,7 @@ impl ReplicationRuntimeComponent {
             &proposed_change.proposed_members,
         )
         .await
-        .map_err(Self::map_create_group_error)?;
+        .context(MembershipSetupContext)?;
         let migration_id = MigrationId {
             old_group_id,
             new_group_id,
@@ -1883,37 +1896,36 @@ impl ReplicationRuntimeComponent {
     async fn stage_prepared_membership_migration(
         &mut self,
         prepared: &PreparedMembershipMigration,
-    ) -> Result<PendingGroupActivationRecord, AcceptMigrationError> {
+    ) -> Result<PendingGroupActivationRecord, ChangeGroupMembershipFailure> {
         let record = self
             .prepared_migration_group_record(prepared)
-            .context(accept_migration::PrepareTargetSnafu)?;
+            .context(MembershipPreparationContext::new())?;
         let (material, _) = record.into_parts();
         let proposal = Self::prepared_migration_proposal(prepared);
         let mut transaction = self
             .store
             .begin_transaction()
             .await
-            .context(accept_migration::StoreAccessSnafu)?;
+            .with_context(|_| MembershipStoreContext::before_commit())?;
         transaction
             .ensure_replication_group_material(material)
             .await
-            .context(accept_migration::StoreAccessSnafu)?;
-        let activation = Self::accept_migration_proposal(transaction.as_mut(), proposal).await?;
+            .with_context(|_| MembershipStoreContext::before_commit())?;
+        let activation = Self::accept_migration_proposal(transaction.as_mut(), proposal)
+            .await
+            .context(MembershipStagingContext)?;
         let active_groups = transaction
             .load_replication_groups()
             .await
-            .context(accept_migration::StoreAccessSnafu)?;
+            .with_context(|_| MembershipStoreContext::before_commit())?;
         let next_group_state = self
             .group_memberships
             .build_runtime_state_from_active_records(&self.local_member, active_groups)
-            .context(activation::InstallGroupSnafu {
-                group_id: prepared.migration_id.new_group_id,
-            })
-            .context(accept_migration::PrepareTargetSnafu)?;
+            .context(MembershipPreparationContext::new())?;
         transaction
             .commit()
             .await
-            .context(accept_migration::StoreAccessSnafu)?;
+            .with_context(|_| MembershipStoreContext::staging_commit(prepared.migration_id))?;
         self.group_memberships.replace(next_group_state);
         self.notify_catch_up_finalised(
             prepared.migration_id.old_group_id,
@@ -1922,11 +1934,23 @@ impl ReplicationRuntimeComponent {
         Ok(activation)
     }
 
-    /// Activate accepted pending work using its atomically stored group material.
+    /// Activate accepted pending work and prepare its listener event.
     async fn activate_pending_group_record(
         &mut self,
         record: PendingGroupActivationRecord,
     ) -> Result<PendingGroupActivationOutcome, GroupActivationError> {
+        let committed = self.commit_pending_group_activation(record).await?;
+        let group_id = committed.key.group_id();
+        self.build_pending_activation_outcome(committed)
+            .await
+            .context(activation::PostCommitStoreAccessSnafu { group_id })
+    }
+
+    /// Activate accepted work using its stored group material and install the new live state.
+    async fn commit_pending_group_activation(
+        &mut self,
+        record: PendingGroupActivationRecord,
+    ) -> Result<CommittedPendingGroupActivation, GroupActivationError> {
         let activation_record = record.into_activation_record();
         let key = activation_record.key;
         let group_id = activation_record.group_id;
@@ -2006,12 +2030,14 @@ impl ReplicationRuntimeComponent {
         transaction
             .commit()
             .await
-            .context(activation::StoreAccessSnafu)?;
+            .context(activation::CommitSnafu { group_id })?;
         self.group_memberships.replace(next_group_state);
-        let outcome = self
-            .build_pending_activation_outcome(key, &group_schema, hosted_predecessor, read_token)
-            .await?;
-        Ok(outcome)
+        Ok(CommittedPendingGroupActivation {
+            key,
+            group_schema,
+            hosted_predecessor,
+            read_token,
+        })
     }
 
     /// Build the listener event payload after the accepted activation has committed.
@@ -2021,27 +2047,25 @@ impl ReplicationRuntimeComponent {
     /// fault so the application can restart and explicitly resynchronise rows.
     async fn build_pending_activation_outcome(
         &mut self,
-        key: PendingGroupWorkKey,
-        group_schema: &GroupSchema,
-        hosted_predecessor: Option<(MemberIndex, VersionVector)>,
-        read_token: GroupReadToken,
-    ) -> Result<PendingGroupActivationOutcome, GroupActivationError> {
-        let group_id = key.group_id();
-        let read_transaction = self
-            .store
-            .begin_read_transaction()
-            .await
-            .context(activation::PostCommitStoreAccessSnafu { group_id })?;
+        committed: CommittedPendingGroupActivation,
+    ) -> Result<PendingGroupActivationOutcome, StoreError> {
+        let CommittedPendingGroupActivation {
+            key,
+            group_schema,
+            hosted_predecessor,
+            read_token,
+        } = committed;
+        let read_transaction = self.store.begin_read_transaction().await?;
         let (read_position, rows): (DataChangeReadPosition, Box<RowProvider>) = match key {
             PendingGroupWorkKey::GroupInvitation {
                 group_id,
                 source: crate::api::GroupInvitationSource::Creation,
             } => (
-                DataChangeReadPosition::new(DataChangeLineage::Update, read_token),
+                DataChangeReadPosition::new(DataChangeLineage::GroupIntroduced, read_token),
                 Box::new(StoreActivationRowProvider::for_creation(
                     read_transaction,
                     group_id,
-                    group_schema,
+                    &group_schema,
                 )),
             ),
             PendingGroupWorkKey::GroupInvitation {
@@ -2055,7 +2079,7 @@ impl ReplicationRuntimeComponent {
                 Box::new(StoreActivationRowProvider::unavailable_replacement(
                     read_transaction,
                     migration_id,
-                    group_schema,
+                    &group_schema,
                 )),
             ),
             PendingGroupWorkKey::MigrationProposal { migration_id } => {
@@ -2069,7 +2093,7 @@ impl ReplicationRuntimeComponent {
                     Box::new(StoreActivationRowProvider::hosted_replacement(
                         read_transaction,
                         migration_id,
-                        group_schema,
+                        &group_schema,
                         local_member_index,
                         final_versions,
                     )),
@@ -2085,11 +2109,11 @@ impl ReplicationRuntimeComponent {
     fn next_local_update_id(
         local_group: &LoadedGroupMeta,
         group_id: GroupId,
-    ) -> Result<UpdateId, PublishChangesError> {
+    ) -> Result<UpdateId, PublicationFailure> {
         let applied_version = local_group.applied_version(local_group.local_member_index);
         ensure!(
             applied_version < MAX_VERSION_VALUE,
-            publish::ExhaustedUpdateIdsSnafu { group_id }
+            PublishContext::group_failure(group_id, PublishGroupFailure::ExhaustedUpdateIds)
         );
         let next_local_version = applied_version + 1;
         Ok(UpdateId {
@@ -2115,7 +2139,7 @@ impl ReplicationRuntimeComponent {
         changes: Vec<RowMutation>,
         update_id: UpdateId,
         last_changed_versions: &VersionVector,
-    ) -> Result<PreparedLocalChanges, PublishChangesError> {
+    ) -> Result<PreparedLocalChanges, PublicationFailure> {
         let mut encoded_operations: HashMap<
             DatasetId,
             Vec<flotsync_messages::datamodel::SchemaOperation>,
@@ -2152,7 +2176,7 @@ impl ReplicationRuntimeComponent {
 
         ensure!(
             !encoded_operations.is_empty(),
-            publish::NoEffectiveChangesSnafu { group_id }
+            PublishContext::group_rejection(group_id, PublishGroupRejection::NoEffectiveChanges)
         );
         let dataset_updates = encoded_operations
             .into_iter()
@@ -2201,12 +2225,12 @@ impl ReplicationRuntimeComponent {
     /// Publish one local change batch through one store transaction.
     #[allow(
         clippy::too_many_lines,
-        reason = "The transactional publish flow is kept together so store writes, listener notifications, and rollback boundaries stay visible."
+        reason = "Keep request validation, store writes and the commit boundary in one flow."
     )]
     async fn publish_changes_transactionally(
         &mut self,
         request: PublishChangesRequest,
-    ) -> Result<PreparedLocalPublish, PublishChangesError> {
+    ) -> Result<PreparedLocalPublish, PublicationFailure> {
         let PublishChangesRequest {
             read_token,
             changes,
@@ -2215,55 +2239,82 @@ impl ReplicationRuntimeComponent {
             group_id,
             dataset_rows,
         } = collect_group_row_scope(&changes)?;
-        let group_schema = self
-            .group_memberships
-            .group_schema(&group_id)
-            .context(publish::UnknownGroupSnafu { group_id })?;
-        for dataset_id in dataset_rows.keys() {
-            ensure!(
-                group_schema.schema(dataset_id).is_some(),
-                publish::MissingDatasetSchemaSnafu {
-                    group_id,
-                    dataset_id: dataset_id.clone(),
-                }
-            );
-        }
+        let group_schema = self.group_memberships.group_schema(&group_id).context(
+            PublishContext::group_rejection(group_id, PublishGroupRejection::UnknownGroup),
+        )?;
         let mut transaction = self
             .store
             .begin_transaction()
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         let persisted_group = transaction
             .load_replication_group(&group_id)
             .await
-            .context(publish::StoreAccessSnafu)?;
-        let persisted_group = persisted_group.context(publish::UnknownGroupSnafu { group_id })?;
+            .context(PublishStoreContext::new(group_id))?;
+        let persisted_group = persisted_group.with_context(|| {
+            error!(
+                self.log(),
+                "Hosted publication group {group_id} is missing from the store"
+            );
+            PublishContext::group_failure(group_id, PublishGroupFailure::InconsistentGroupState)
+        })?;
         ensure!(
             persisted_group.lifecycle.is_writable(),
-            publish::GroupNotWritableSnafu { group_id }
+            PublishContext::group_rejection(group_id, PublishGroupRejection::GroupNotWritable)
         );
+        for dataset_id in dataset_rows.keys() {
+            ensure!(
+                group_schema.schema(dataset_id).is_some(),
+                PublishContext::group_rejection(
+                    group_id,
+                    PublishGroupRejection::UnknownDataset {
+                        dataset_id: dataset_id.clone(),
+                    }
+                )
+            );
+        }
         let mut local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
-                .context(publish::InvalidPersistedGroupSnafu { group_id })?;
+                .map_err(|source| {
+                    error!(
+                        self.log(),
+                        "Invalid stored metadata for publication group {group_id}: {source:?}"
+                    );
+                    PublishContext::group_failure(
+                        group_id,
+                        PublishGroupFailure::InconsistentGroupState,
+                    )
+                    .build()
+                })?;
         ensure!(
             read_token.group_id() == group_id,
-            publish::ReadTokenGroupMismatchSnafu {
+            PublishContext::group_rejection(
                 group_id,
-                read_token_group_id: read_token.group_id(),
-            }
+                PublishGroupRejection::ReadTokenGroupMismatch {
+                    read_token_group_id: read_token.group_id(),
+                }
+            )
         );
         let read_versions = read_token.version().clone();
         ensure!(
             read_versions.num_members() == local_group.member_count(),
-            publish::ReadTokenMemberCountMismatchSnafu {
+            PublishContext::group_rejection(
                 group_id,
-                read_token_member_count: read_versions.num_members().get(),
-                persisted_member_count: local_group.member_count().get(),
-            }
+                PublishGroupRejection::ReadTokenMemberCountMismatch {
+                    read_token_member_count: read_versions.num_members().get(),
+                    persisted_member_count: local_group.member_count().get(),
+                }
+            )
         );
         ensure!(
-            local_group.version_vector >= read_versions,
-            publish::ReadTokenAheadOfLocalStateSnafu { group_id }
+            matches!(
+                local_group.version_vector.partial_cmp(&read_versions),
+                Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater)
+            ),
+            PublishContext::group_rejection(
+                group_id,
+                PublishGroupRejection::ReadTokenIncludesUnappliedUpdates,
+            )
         );
         let mut dataset_state = replay::load_publish_dataset_state(
             transaction.as_mut(),
@@ -2299,20 +2350,26 @@ impl ReplicationRuntimeComponent {
             prepared_local_changes.row_patches,
         )
         .await
-        .context(publish::StoreAccessSnafu)?;
+        .context(PublishStoreContext::new(group_id))?;
         transaction
             .append_replication_update(persisted_update)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         transaction
             .update_replication_group_version_vector(&group_id, local_group.version_vector)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         let read_token = read_token.with_update_applied(update_id);
-        transaction
-            .commit()
-            .await
-            .context(publish::StoreAccessSnafu)?;
+        transaction.commit().await.map_err(|source| {
+            let location = snafu::location!();
+            error!(
+                self.log(),
+                "Commit for publication group {group_id} failed at {location}: {source:?}"
+            );
+            PublicationFailure::OutcomeUnknown {
+                source: PublishUncertainty::Commit { source },
+            }
+        })?;
 
         let message = RuntimeMessage::Update(Box::new(UpdateMessage {
             group_id,
@@ -3291,7 +3348,7 @@ impl ReplicationRuntimeComponent {
 
     fn handle_publish_changes(
         &mut self,
-        ask: Ask<PublishChangesRequest, Result<PublishReceipt, ApiError>>,
+        ask: Ask<PublishChangesRequest, Result<PublishReceipt, PublishError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
@@ -3304,32 +3361,39 @@ impl ReplicationRuntimeComponent {
                         prepared_publish.group_id,
                         vec![UpdateRangeMessage::from(update_id)],
                     );
-                    match notify_listener_batches(
+                    let notification = notify_listener_data_changes(
                         async_self.listener.clone(),
                         smallvec![ListenerDataChanges {
                             read_token: read_token.clone(),
                             row_changes: prepared_publish.row_changes,
                         }],
                     )
-                    .await
-                    {
+                    .await;
+                    match notification {
                         Ok(()) => Ok(PublishReceipt {
                             update_id,
                             read_token,
                         }),
-                        Err(error) => Err(error).boxed().context(ApiExternalSnafu),
+                        Err(source) => Err(PublicationFailure::CommittedListenerFailed {
+                            update_id,
+                            read_token,
+                            source,
+                        }),
                     }
                 }
-                Err(error) => Err(ApiError::from_store_classification_source(error)),
+                Err(error) => Err(error),
             };
-            async_self.reply_api(promise, "publish_changes", reply);
+            reply_api(async_self.log(), promise, reply.map_err(ApiError::from));
             Handled::OK
         })
     }
 
     fn handle_assess_public_key_bundle(
         &mut self,
-        ask: Ask<AssessPublicKeyBundleRequest, Result<PublicKeyBundleReport, ApiError>>,
+        ask: Ask<
+            AssessPublicKeyBundleRequest,
+            Result<PublicKeyBundleReport, PublicKeyBundleAssessmentError>,
+        >,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         let security = self.security.clone();
@@ -3337,8 +3401,8 @@ impl ReplicationRuntimeComponent {
             let reply = security
                 .assess_public_key_bundle(request)
                 .await
-                .map_err(ApiError::from_store_classification_source);
-            async_self.reply_api(promise, "assess_public_key_bundle", reply);
+                .map_err(ApiError::from);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
         Handled::OK
@@ -3346,7 +3410,7 @@ impl ReplicationRuntimeComponent {
 
     fn handle_record_public_key_bundle_feedback(
         &mut self,
-        ask: Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), ApiError>>,
+        ask: Ask<RecordPublicKeyBundleFeedbackRequest, Result<(), PublicKeyBundleFeedbackError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
         let security = self.security.clone();
@@ -3354,8 +3418,8 @@ impl ReplicationRuntimeComponent {
             let reply = security
                 .record_public_key_bundle_feedback(request)
                 .await
-                .map_err(ApiError::from_store_classification_source);
-            async_self.reply_api(promise, "record_public_key_bundle_feedback", reply);
+                .map_err(ApiError::from);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
         Handled::OK
@@ -3363,17 +3427,17 @@ impl ReplicationRuntimeComponent {
 
     fn handle_local_public_key_bundle(
         &mut self,
-        ask: Ask<(), Result<PublicKeyBundle, ApiError>>,
+        ask: Ask<(), Result<PublicKeyBundle, ApiError<Infallible>>>,
     ) -> HandlerResult {
         let (promise, ()) = ask.take();
         let reply = Ok(self.security.local_public_key_bundle());
-        self.reply_api(promise, "local_public_key_bundle", reply);
+        reply_api(self.log(), promise, reply);
         Handled::OK
     }
 
     fn handle_known_member_keys(
         &mut self,
-        ask: Ask<(), Result<KnownMemberKeysReport, ApiError>>,
+        ask: Ask<(), Result<KnownMemberKeysReport, KnownMemberKeysError>>,
     ) -> HandlerResult {
         let (promise, ()) = ask.take();
         let security = self.security.clone();
@@ -3381,8 +3445,26 @@ impl ReplicationRuntimeComponent {
             let reply = security
                 .known_member_keys_report()
                 .await
-                .map_err(ApiError::from_store_classification_source);
-            async_self.reply_api(promise, "known_member_keys", reply);
+                .map_err(ApiError::from);
+            reply_api(async_self.log(), promise, reply);
+            Handled::OK
+        });
+        Handled::OK
+    }
+
+    /// Look up a stored bundle and reply to the application without evaluating local trust.
+    fn handle_known_public_key_bundle(
+        &mut self,
+        ask: Ask<MemberKeyId, Result<Option<PublicKeyBundle>, KnownPublicKeyBundleError>>,
+    ) -> HandlerResult {
+        let (promise, key_id) = ask.take();
+        self.spawn_local(move |async_self| async move {
+            let reply = async_self
+                .security
+                .known_public_key_bundle(key_id)
+                .await
+                .map_err(ApiError::from);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         });
         Handled::OK
@@ -3390,12 +3472,11 @@ impl ReplicationRuntimeComponent {
 
     fn handle_request_summary(
         &mut self,
-        ask: Ask<SummaryRequest, Result<Summary, ApiError>>,
+        ask: Ask<SummaryRequest, Result<Summary, SummaryError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
-        if let Err(error) = self.validate_summary_request(&request) {
-            let reply = Err(ApiError::from_store_classification_source(error));
-            self.reply_api(promise, "request_summary", reply);
+        if let Err(error) = validate_summary_membership(self.group_memberships.as_ref(), &request) {
+            reply_api(self.log(), promise, Err(error.into()));
             return Handled::OK;
         }
         Handled::block_on(self, async move |async_self| {
@@ -3406,28 +3487,28 @@ impl ReplicationRuntimeComponent {
                 let mut transaction = store
                     .begin_read_transaction()
                     .await
-                    .context(summary::StoreAccessSnafu)?;
+                    .context(SummaryStoreAccessSnafu { group_id })?;
                 let group = transaction
                     .load_replication_group(&group_id)
                     .await
-                    .context(summary::StoreAccessSnafu)?
-                    .context(summary::UnknownGroupSnafu { group_id })?;
+                    .context(SummaryStoreAccessSnafu { group_id })?;
                 transaction
                     .release()
                     .await
-                    .context(summary::StoreAccessSnafu)?;
+                    .context(SummaryStoreAccessSnafu { group_id })?;
+                let group = group.context(summary_failure::MissingStoredGroupSnafu { group_id })?;
                 ensure!(
                     group.lifecycle.is_readable(),
-                    summary::GroupClosedSnafu { group_id }
+                    summary_failure::GroupClosedSnafu { group_id }
                 );
-                Ok::<_, SummaryError>(group.version_vector)
+                Ok::<_, SummaryFailure>(group.version_vector)
             }
             .await;
             match reply {
                 Ok(has_versions) if request.target == local_member => {
                     let summary =
                         Self::summary_for_request(request.group_id, local_member, has_versions);
-                    async_self.reply_api(promise, "request_summary", Ok(summary));
+                    reply_api(async_self.log(), promise, Ok(summary));
                 }
                 Ok(_) => {
                     // Temporary glue: public runtime API requests currently enter through
@@ -3438,8 +3519,7 @@ impl ReplicationRuntimeComponent {
                     );
                 }
                 Err(error) => {
-                    let reply = Err(ApiError::from_store_classification_source(error));
-                    async_self.reply_api(promise, "request_summary", reply);
+                    reply_api(async_self.log(), promise, Err(error.into()));
                 }
             }
             Handled::OK
@@ -3528,187 +3608,148 @@ impl ReplicationRuntimeComponent {
         Handled::OK
     }
 
-    /// Persist and install a prepared local group, notify the application, and invite peers.
-    async fn complete_group_creation(
+    /// Create a local group, initiate its invitations and await its introduction to the listener.
+    async fn create_local_group(
         &mut self,
-        group_id: GroupId,
-        record: ReplicationGroupRecord,
-        group_setup: &GroupSetupMessage,
-        invitation_payload: &bytes::Bytes,
-    ) -> Result<GroupId, ApiError> {
-        let persisted_group = self
-            .store_new_replication_group(record)
-            .await
-            .map_err(ApiError::from_store_classification_source)?;
-        let read_token =
-            GroupReadToken::from_group_version(group_id, persisted_group.version_vector.clone());
-        notify_listener_data_change(
-            self.listener.clone(),
-            ListenerDataChanges {
-                read_token,
-                row_changes: Vec::new(),
-            },
-        )
-        .await
-        .boxed()
-        .context(ApiExternalSnafu)?;
-        self.submit_group_creation_invitation_messages(group_id, group_setup, invitation_payload);
-        Ok(group_id)
-    }
-
-    fn handle_create_group(
-        &mut self,
-        ask: Ask<CreateGroupRequest, Result<GroupId, ApiError>>,
-    ) -> HandlerResult {
-        let (promise, req) = ask.take();
-        let created_group = self.prepare_created_group(req);
-        let created_group = match created_group {
-            Ok(created_group) => created_group,
-            Err(error) => {
-                let reply = Err(ApiError::from_store_classification_source(error));
-                self.reply_api(promise, "create_group", reply);
-                return Handled::OK;
-            }
-        };
+        request: CreateGroupRequest,
+    ) -> Result<GroupId, CreateGroupFailure> {
         let PreparedCreatedGroup {
             group_id,
             group_name,
             message,
             members,
             group_schema,
-        } = created_group;
+        } = self.prepare_created_group(request)?;
+        let PreparedGroupSetup {
+            security_material,
+            group_setup,
+        } = Self::prepare_group_setup(
+            &self.security,
+            self.max_inline_bootstrap_public_key_bundles,
+            group_id,
+            &members,
+        )
+        .await
+        .context(GroupCreationSetupContext)?;
+        let preparation = create_group_failure::PreparationSnafu {
+            source_classification: None,
+        };
+        let member_keys =
+            GroupMemberKeys::from_ordered_member_keys(group_setup.ordered_member_key_ids())
+                .boxed()
+                .context(preparation)?;
+        let invitation = GroupInvitation::new_creation(
+            group_id,
+            group_setup.members().to_vec(),
+            group_schema.clone(),
+            InitialSnapshot::Empty,
+            group_name.clone(),
+            message,
+        );
+        let invitation_message =
+            GroupInvitationMessage::try_new(invitation, Arc::clone(&group_setup))
+                .boxed()
+                .context(preparation)?;
+        let invitation_payload =
+            RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
+        let record = self.build_replication_group_record(
+            group_id,
+            group_name,
+            member_keys,
+            group_schema,
+            security_material,
+        );
+        let persisted_group = self
+            .store_new_replication_group(record)
+            .await
+            .context(GroupCreationInstallContext)?;
+        self.submit_group_creation_invitation_messages(group_id, &group_setup, &invitation_payload);
+        let read_token =
+            GroupReadToken::from_group_version(group_id, persisted_group.version_vector);
+        notify_listener_data_change(
+            self.listener.clone(),
+            DataChangeLineage::GroupIntroduced,
+            ListenerDataChanges {
+                read_token,
+                row_changes: Vec::new(),
+            },
+        )
+        .await
+        .context(create_group_failure::ListenerSnafu { group_id })?;
+        Ok(group_id)
+    }
+
+    fn handle_create_group(
+        &mut self,
+        ask: Ask<CreateGroupRequest, Result<GroupId, CreateGroupError>>,
+    ) -> HandlerResult {
+        let (promise, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
-            let prepared_setup = Self::prepare_group_setup(
-                &async_self.security,
-                async_self.max_inline_bootstrap_public_key_bundles,
-                group_id,
-                &members,
-            )
-            .await;
-            let prepared_setup = match prepared_setup {
-                Ok(prepared_setup) => prepared_setup,
-                Err(error) => {
-                    let reply = Err(ApiError::from_store_classification_source(error));
-                    async_self.reply_api(promise, "create_group", reply);
-                    return Handled::OK;
-                }
-            };
-            let member_keys = match GroupMemberKeys::from_ordered_member_keys(
-                prepared_setup.group_setup.ordered_member_key_ids(),
-            ) {
-                Ok(member_keys) => member_keys,
-                Err(source) => {
-                    let error = CreateGroupError::InvalidMembers { source };
-                    let reply = Err(ApiError::from_store_classification_source(error));
-                    async_self.reply_api(promise, "create_group", reply);
-                    return Handled::OK;
-                }
-            };
-            let invitation = GroupInvitation::new_creation(
-                group_id,
-                prepared_setup.group_setup.members().to_vec(),
-                group_schema.clone(),
-                InitialSnapshot::Empty,
-                group_name.clone(),
-                message.clone(),
-            );
-            let invitation_message = GroupInvitationMessage::try_new(
-                invitation,
-                Arc::clone(&prepared_setup.group_setup),
-            )
-            .expect("created-group invitation members match prepared group setup");
-            let invitation_payload =
-                RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
-            let record = async_self.build_replication_group_record(
-                group_id,
-                group_name,
-                member_keys,
-                group_schema,
-                prepared_setup.security_material,
-            );
             let reply = async_self
-                .complete_group_creation(
-                    group_id,
-                    record,
-                    &prepared_setup.group_setup,
-                    &invitation_payload,
-                )
-                .await;
-            async_self.reply_api(promise, "create_group", reply);
+                .create_local_group(request)
+                .await
+                .map_err(ApiError::from);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
     }
 
+    /// Replace the group locally, submit remote setup, then await the local application listener.
+    async fn replace_group_membership(
+        &mut self,
+        request: ChangeGroupMembershipRequest,
+    ) -> Result<MigrationId, ChangeGroupMembershipFailure> {
+        let prepared = self.prepare_membership_migration(request).await?;
+        let migration_id = prepared.migration_id;
+        let dispatch = Self::prepare_membership_dispatch(&prepared);
+        let activation = self.stage_prepared_membership_migration(&prepared).await?;
+        let committed = self
+            .commit_pending_group_activation(activation)
+            .await
+            .context(MembershipActivationContext { migration_id })?;
+        self.submit_membership_migration_messages(&dispatch);
+        let outcome = self
+            .build_pending_activation_outcome(committed)
+            .await
+            .context(membership_failure::ListenerPreparationSnafu { migration_id })?;
+        notify_pending_activation_data_changes(self.listener.clone(), outcome)
+            .await
+            .context(membership_failure::ListenerSnafu { migration_id })?;
+        Ok(migration_id)
+    }
+
     fn handle_change_group_membership(
         &mut self,
-        ask: Ask<ChangeGroupMembershipRequest, Result<MigrationId, ApiError>>,
+        ask: Ask<ChangeGroupMembershipRequest, Result<MigrationId, ChangeGroupMembershipError>>,
     ) -> HandlerResult {
-        let (promise, req) = ask.take();
+        let (promise, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
-            let reply = match async_self.prepare_membership_migration(req).await {
-                Ok(prepared) => {
-                    let migration_id = prepared.migration_id;
-                    let dispatch = Self::prepare_membership_dispatch(&prepared);
-                    let staging_result = async_self
-                        .stage_prepared_membership_migration(&prepared)
-                        .await;
-                    match staging_result {
-                        Ok(activation) => {
-                            let activation_result =
-                                async_self.activate_pending_group_record(activation).await;
-                            match activation_result {
-                                Ok(outcome) => {
-                                    async_self.submit_membership_migration_messages(&dispatch);
-                                    let notification_result =
-                                        notify_pending_activation_data_changes(
-                                            async_self.listener.clone(),
-                                            outcome,
-                                        )
-                                        .await;
-                                    match notification_result {
-                                        Ok(()) => Ok(migration_id),
-                                        Err(error) => {
-                                            let error =
-                                                ChangeGroupMembershipError::NotifyListener {
-                                                    source: error,
-                                                };
-                                            Err(ApiError::from_store_classification_source(error))
-                                        }
-                                    }
-                                }
-                                Err(error) if error.is_unrecoverable() => {
-                                    return Err(error).whatever_unrecoverable(
-                                        "membership activation failed after commit",
-                                    );
-                                }
-                                Err(error) => {
-                                    let error =
-                                        change_membership::ActivateGroupSnafu.into_error(error);
-                                    Err(ApiError::from_store_classification_source(error))
-                                }
-                            }
-                        }
-                        Err(error) => Err(ApiError::from_store_classification_source(error)),
-                    }
+            let result = async_self.replace_group_membership(request).await;
+            let handled = match &result {
+                Err(ChangeGroupMembershipFailure::ListenerPreparation { migration_id, source }) => {
+                    Err(Arc::clone(source)).whatever_unrecoverable(format!(
+                        "Could not open listener rows for committed membership replacement {migration_id}"
+                    ))
                 }
-                Err(error) => Err(ApiError::from_store_classification_source(error)),
+                _ => Handled::OK,
             };
-            async_self.reply_api(promise, "change_group_membership", reply);
-            Handled::OK
+            reply_api(async_self.log(), promise, result.map_err(ApiError::from));
+            handled
         })
     }
 
     fn handle_pending_group_decision_response(
         &mut self,
-        ask: Ask<PendingGroupDecisionResponse, Result<(), ApiError>>,
+        ask: Ask<PendingGroupDecisionResponse, Result<(), GroupDecisionError>>,
     ) -> HandlerResult {
         let (promise, response) = ask.take();
+        let key = response.key;
         Handled::block_on(self, async move |mut async_self| {
             let reply = match async_self
                 .apply_pending_group_decision_response(response)
                 .await
             {
-                Ok(Some(activation)) => {
+                Ok(PendingGroupDecisionOutcome::Activation(activation)) => {
                     match async_self.activate_pending_group_record(*activation).await {
                         Ok(outcome) => {
                             let res = notify_pending_activation_data_changes(
@@ -3716,20 +3757,24 @@ impl ReplicationRuntimeComponent {
                                 outcome,
                             )
                             .await;
-                            res.boxed().context(ApiExternalSnafu)
+                            res.context(group_decision_failure::ListenerSnafu { key })
+                                .map_err(ApiError::from)
                         }
                         Err(error) if error.is_unrecoverable() => {
                             return Err(error).whatever_unrecoverable(
                                 "pending group activation failed after commit",
                             );
                         }
-                        Err(error) => Err(ApiError::from_store_classification_source(error)),
+                        Err(source) => Err(group_work::activation_failure(key, source)),
                     }
                 }
-                Ok(None) => Ok(()),
+                Ok(PendingGroupDecisionOutcome::Rejected) => Ok(()),
+                Ok(PendingGroupDecisionOutcome::UnsupportedSnapshot) => {
+                    Err(GroupDecisionFailure::UnsupportedInitialSnapshot { key }.into())
+                }
                 Err(error) => Err(error),
             };
-            async_self.reply_api(promise, "pending_group_decision_response", reply);
+            reply_api(async_self.log(), promise, reply);
             Handled::OK
         })
     }
@@ -3883,7 +3928,7 @@ impl ComponentLifecycle for ReplicationRuntimeComponent {
                 .hold()
                 .whatever_unrecoverable("replication runtime actor ref was unavailable")?;
             async_self
-                .replay_pending_group_decisions(runtime_ref)
+                .reevaluate_pending_group_decisions(runtime_ref)
                 .await
                 .whatever_unrecoverable("replication runtime startup failed")?;
             async_self
@@ -3938,6 +3983,9 @@ impl Actor for ReplicationRuntimeComponent {
                 self.handle_local_public_key_bundle(ask)
             }
             ReplicationRuntimeMessage::KnownMemberKeys(ask) => self.handle_known_member_keys(ask),
+            ReplicationRuntimeMessage::KnownPublicKeyBundle(ask) => {
+                self.handle_known_public_key_bundle(ask)
+            }
             ReplicationRuntimeMessage::AssessPublicKeyBundle(ask) => {
                 self.handle_assess_public_key_bundle(ask)
             }
@@ -4000,46 +4048,56 @@ mod tests {
 
     #[test]
     fn migration_policy_classifies_top_level_membership_differences() {
-        let policy = GroupMigrationPolicy {
-            epoch_change: PolicyDecision::AutoAccept,
-            member_added: PolicyDecision::AskListener,
-            member_removed: PolicyDecision::AutoReject,
-            ..GroupMigrationPolicy::default()
-        };
+        use PolicyDecision::{AskListener, AutoAccept, AutoReject};
+
         let alice_bob = policy_test_members(&["alice", "bob"]);
         let alice_bob_carol = policy_test_members(&["alice", "bob", "carol"]);
         let alice_carol = policy_test_members(&["alice", "carol"]);
+        let changes = [
+            ("unchanged", &alice_bob, &alice_bob),
+            ("added", &alice_bob, &alice_bob_carol),
+            ("removed", &alice_bob_carol, &alice_bob),
+            ("mixed", &alice_bob, &alice_carol),
+        ];
 
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy, &alice_bob, &alice_bob,
+        for (epoch_change, member_added, member_removed, expected) in [
+            (
+                AutoAccept,
+                AskListener,
+                AutoReject,
+                [AutoAccept, AskListener, AutoReject, AutoReject],
             ),
-            PolicyDecision::AutoAccept
-        );
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy,
-                &alice_bob,
-                &alice_bob_carol,
+            (
+                AutoAccept,
+                AutoReject,
+                AskListener,
+                [AutoAccept, AutoReject, AskListener, AutoReject],
             ),
-            PolicyDecision::AskListener
-        );
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy,
-                &alice_bob_carol,
-                &alice_bob,
+            (AskListener, AutoAccept, AutoAccept, [AskListener; 4]),
+            (AutoReject, AutoAccept, AutoAccept, [AutoReject; 4]),
+            (
+                AskListener,
+                AutoReject,
+                AutoAccept,
+                [AskListener, AutoReject, AskListener, AutoReject],
             ),
-            PolicyDecision::AutoReject
-        );
-        assert_eq!(
-            ReplicationRuntimeComponent::migration_policy_decision_for_members(
-                &policy,
-                &alice_bob,
-                &alice_carol,
-            ),
-            PolicyDecision::AutoReject
-        );
+        ] {
+            let policy = GroupMigrationPolicy {
+                epoch_change,
+                member_added,
+                member_removed,
+                ..GroupMigrationPolicy::default()
+            };
+            for ((change, current, proposed), expected) in changes.into_iter().zip(expected) {
+                assert_eq!(
+                    ReplicationRuntimeComponent::migration_policy_decision_for_members(
+                        &policy, current, proposed,
+                    ),
+                    expected,
+                    "{change} with epoch={epoch_change:?}, added={member_added:?}, removed={member_removed:?}",
+                );
+            }
+        }
     }
 
     #[test]
@@ -4212,7 +4270,7 @@ mod tests {
 
         assert_matches!(
             error,
-            CreateGroupError::CreatorNotInMembers {
+            CreateGroupFailure::CreatorNotInMembers {
                 creator: rejected_creator,
             } if rejected_creator == creator
         );

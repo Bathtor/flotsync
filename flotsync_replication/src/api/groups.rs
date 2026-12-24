@@ -1,6 +1,8 @@
 //! Group, pending-group, invitation, and lifecycle API types.
 
 use super::{load_security_error::LocalStoreSecretSnafu, *};
+use flotsync_utils::FutureResult;
+use std::convert::Infallible;
 
 /// Default maximum number of rows emitted in one startup synchronisation batch.
 pub const DEFAULT_APPLICATION_SYNCHRONISATION_BATCH_SIZE: NonZeroUsize =
@@ -47,24 +49,24 @@ impl Default for GroupInvitationPolicy {
     }
 }
 
-/// Policy for handling membership migration proposals.
+/// This policy determines how the runtime handles group migration proposals.
 ///
-/// The current inline migration flow classifies top-level member additions and
-/// removals. Device-level and local-member-removal classifications are reserved
-/// for later identity and local-removal flows.
+/// Every migration creates a new group key epoch. When evaluating a proposal,
+/// the runtime takes the most restrictive decision among `epoch_change` and
+/// the policies for any top-level member additions and removals.
 ///
-/// If more than one supported behaviour applies to a change, the most
-/// restrictive behaviour is used.
+/// For example, if `epoch_change` is [`PolicyDecision::AskListener`] and
+/// `member_added` is [`PolicyDecision::AutoAccept`], the policy still yields
+/// `AskListener` for a proposal that adds members without removing any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMigrationPolicy {
-    /// Applied if the migration contains only an epoch change, so that the group does not run out
-    /// of change versions.
+    /// This decision applies to every proposal, including when membership is unchanged.
     pub epoch_change: PolicyDecision,
-    /// Applied when a new top-level member was added to the group.
+    /// This decision also applies when the proposal adds at least one top-level member.
     pub member_added: PolicyDecision,
     /// Reserved for classifying a new device under an existing top-level member.
     pub member_device_added: PolicyDecision,
-    /// Applied when a top-level member is removed from the group.
+    /// This decision also applies when the proposal removes at least one top-level member.
     pub member_removed: PolicyDecision,
     /// Reserved for classifying removal of a device under an existing member.
     pub member_device_removed: PolicyDecision,
@@ -257,9 +259,9 @@ pub struct CreateGroupRequest {
     pub group_name: Option<String>,
     /// Optional user-facing invitation message carried verbatim, including an empty value.
     ///
-    /// The message is retained only while invitation work is pending and is discarded after
-    /// activation.
+    /// There is no message when the field is absent. The runtime discards the message after activation.
     pub message: Option<String>,
+    /// This lists the requested members and must include the local creator.
     pub members: Vec<MemberIdentity>,
     /// Dataset schemas fixed for the lifetime of the new group.
     pub group_schema: GroupSchema,
@@ -305,10 +307,12 @@ impl Default for ChangeGroupMembershipRequest {
     }
 }
 
-/// Receipt returned by `publish_changes`.
+/// Successful local publication, including acceptance of any required listener handoff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishReceipt {
+    /// Identity of the replication update committed to the local store.
     pub update_id: UpdateId,
+    /// The request's read position advanced by the committed update.
     pub read_token: GroupReadToken,
 }
 
@@ -369,6 +373,17 @@ pub enum GroupInvitationError {
 }
 
 impl GroupInvitation {
+    /// Returns the author of this invitation.
+    ///
+    /// For invitations delivered by the runtime, including invitations replayed
+    /// at startup, the author is the authenticated group setup sender.
+    /// Returns `Some` with the first proposed member or `None` if the list is
+    /// empty. This accessor does not authenticate caller-supplied membership.
+    #[must_use]
+    pub fn author(&self) -> Option<&MemberIdentity> {
+        self.proposed_members.first()
+    }
+
     /// Return whether another invitation carries the same pending work.
     ///
     /// Name and message metadata are excluded; pending source and snapshot
@@ -511,6 +526,17 @@ impl fmt::Debug for MigrationProposal {
 }
 
 impl MigrationProposal {
+    /// Returns the author of this proposal.
+    ///
+    /// For proposals delivered by the runtime, including proposals replayed
+    /// at startup, the author is the authenticated group setup sender.
+    /// Returns `Some` with the first proposed member or `None` if the list is
+    /// empty. This accessor does not authenticate caller-supplied membership.
+    #[must_use]
+    pub fn author(&self) -> Option<&MemberIdentity> {
+        self.proposed_members.first()
+    }
+
     /// Return whether another proposal carries the same pending work.
     ///
     /// Name and message metadata are excluded; the pending initial snapshot
@@ -779,16 +805,22 @@ pub struct AcceptedMigrationCutover {
     reason = "Listener events are infrequent, and keeping invitation values direct avoids public API indirection."
 )]
 pub enum ReplicationEvent {
-    /// One streamed application-view update.
+    /// One streamed application-view transition.
+    ///
+    /// [`DataChangeLineage::GroupIntroduced`] introduces a group with its
+    /// complete initial row stream, which can be empty. An application can
+    /// commit its new local group record, initial rows and bound read token in
+    /// one transaction after consuming the provider.
     ///
     /// [`DataChangeLineage::GroupReplacement`] represents one atomic old-to-new
     /// application-view transition across the complete row provider. Applications
     /// must apply complete `DataChanged` transitions in listener delivery order:
-    /// consume and record every row, then pass `position` to
+    /// consume the stream through natural exhaustion and apply every row, then pass `position` to
     /// [`ApplicationReadToken::apply_data_change`]. The runtime awaits each
     /// listener callback and does not emit the next transition until the current
-    /// callback completes. Dropping the provider abandons the remainder of that
-    /// transition.
+    /// callback completes. If the stream fails or is abandoned, return a
+    /// listener error, retain the last fully applied position and reconcile
+    /// any partial application before processing later transitions.
     ///
     /// Only independent group positions obtained from startup synchronisation, publish
     /// receipts, or other compatible group-local progress may be merged out of
@@ -834,6 +866,8 @@ impl fmt::Debug for ReplicationEvent {
 /// Batch-level relationship between emitted data changes and a preceding group view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataChangeLineage {
+    /// A new group view with its initial rows and read position.
+    GroupIntroduced,
     /// An update to data within an existing group occurrence.
     Update,
     /// One atomic replacement of an old group view by its migration successor.
@@ -861,50 +895,573 @@ impl fmt::Debug for MigrationCandidateProposal {
     }
 }
 
+/// Reports an unsuccessful group creation request.
+pub type CreateGroupError = ApiError<CreateGroupFailure>;
+
+/// Describes what is known about local creation after an operation failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroupCreationStatus {
+    /// This request did not create a group.
+    NotCreated,
+    /// The commit returned an error, and the live group view may omit a committed group.
+    /// Reload and reconcile from the store before deciding whether to create again.
+    CreationUncertain {
+        /// This identifies the group whose commit outcome must be reconciled.
+        group_id: GroupId,
+    },
+    /// The group committed and is accessible locally. Recover the application view.
+    Created {
+        /// This identifies the created group.
+        group_id: GroupId,
+    },
+}
+
+/// Describes why group creation failed and what was created locally.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum CreateGroupFailure {
+    /// The supplied name is empty after trimming.
+    #[snafu(display("Group name must not be empty after trimming."))]
+    EmptyGroupName,
+    /// The requested members omit the local creator.
+    #[snafu(display("Group creator {creator} must be included in the requested member list."))]
+    CreatorNotInMembers {
+        /// This identifies the local member who requested creation.
+        creator: MemberIdentity,
+    },
+    /// The requested members do not form a valid group.
+    #[snafu(display("Group member list is invalid: {source}"))]
+    InvalidMembers {
+        /// This reports the membership constraint that failed.
+        source: GroupMembersError,
+    },
+    /// Key policy could not select exactly one permitted key for a member.
+    #[snafu(display("Group creation requires a permitted member key: {source}"))]
+    KeySelection {
+        /// This describes the member, authority scope and selection failure.
+        source: security::PermittedKeySelectionFailure,
+    },
+    /// The runtime could not prepare the new group's setup.
+    #[snafu(display("Failed to prepare group creation: {source}"))]
+    Preparation {
+        /// This is the source's recovery advice, or `None` if it supplies no classification.
+        source_classification: Option<ErrorClassification>,
+        /// This is the diagnostic source of the preparation failure.
+        source: BoxError,
+    },
+    /// The store failed before the new group's commit was attempted.
+    #[snafu(display("Replication-store access failed during group creation: {source}"))]
+    StoreAccess {
+        /// This reports the store failure and its classification.
+        source: StoreError,
+    },
+    /// The runtime could not construct the live group state before commit.
+    #[snafu(display("Failed to prepare live group state: {source}"))]
+    Installation {
+        /// This is the diagnostic source of the installation failure.
+        source: BoxError,
+    },
+    /// The store returned a commit error and may already contain the new group.
+    #[snafu(display(
+        "The commit outcome for group {group_id} is uncertain. Reload and reconcile from the store before creating again: {source}"
+    ))]
+    CommitUncertain {
+        /// This identifies the group whose commit outcome must be reconciled.
+        group_id: GroupId,
+        /// This reports the commit failure and its classification.
+        source: StoreError,
+    },
+    /// The group committed and invitations were initiated, but the listener failed.
+    #[snafu(display(
+        "Group {group_id} was created. Recover its application view after the listener failure: {source}"
+    ))]
+    Listener {
+        /// This identifies the group that is accessible locally.
+        group_id: GroupId,
+        /// This reports why the application view could not accept the introduction.
+        source: ListenerError,
+    },
+}
+
+impl CreateGroupFailure {
+    /// Return the known local creation outcome.
+    #[must_use]
+    pub fn status(&self) -> GroupCreationStatus {
+        match self {
+            Self::EmptyGroupName
+            | Self::CreatorNotInMembers { .. }
+            | Self::InvalidMembers { .. }
+            | Self::KeySelection { .. }
+            | Self::Preparation { .. }
+            | Self::StoreAccess { .. }
+            | Self::Installation { .. } => GroupCreationStatus::NotCreated,
+            Self::CommitUncertain { group_id, .. } => GroupCreationStatus::CreationUncertain {
+                group_id: *group_id,
+            },
+            Self::Listener { group_id, .. } => GroupCreationStatus::Created {
+                group_id: *group_id,
+            },
+        }
+    }
+
+    /// Return recovery advice for the creation failure.
+    #[must_use]
+    pub fn classification(&self) -> ErrorClassification {
+        const BASE: ErrorClassification =
+            ErrorClassification::UNKNOWN.with_operation(ErrorOperation::CreateGroup);
+        match self {
+            Self::EmptyGroupName
+            | Self::CreatorNotInMembers { .. }
+            | Self::InvalidMembers { .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::InvalidRequest)
+                .with_resolution(ErrorResolution::CorrectRequest),
+            Self::KeySelection { .. } => BASE
+                .with_scope(ErrorScope::Record)
+                .with_class(ErrorClass::ConflictingState)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::Preparation {
+                source_classification,
+                ..
+            } => source_classification
+                .unwrap_or(BASE)
+                .with_operation(BASE.operation),
+            Self::Installation { .. } => BASE,
+            Self::StoreAccess { source } => source.classification().with_operation(BASE.operation),
+            Self::CommitUncertain { source, .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(source.classification().class)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::Listener { .. } => BASE
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
+        }
+    }
+}
+
+impl ErrorClassificationSource for CreateGroupFailure {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
+    }
+}
+
+/// Reports an unsuccessful group membership replacement request.
+pub type ChangeGroupMembershipError = ApiError<ChangeGroupMembershipFailure>;
+
+/// Describes what is known about local membership replacement after an operation failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MembershipReplacementStatus {
+    /// This attempt made no change to the stored or live groups.
+    NotStaged,
+    /// The staging commit returned an error before remote setup submission. Reload and check the
+    /// store for the accepted direction before deciding whether another request is appropriate.
+    StagingUncertain {
+        /// This identifies the proposed replacement whose staging must be checked.
+        migration_id: MigrationId,
+    },
+    /// Staging committed and the predecessor became read-only. Reload to resume local activation.
+    /// This attempt stopped before remote setup submission.
+    ActivationPending {
+        /// This identifies the staged replacement.
+        migration_id: MigrationId,
+    },
+    /// Staging committed, and the activation commit returned an error before remote setup
+    /// submission. Reload to reconcile group state and recover the application view.
+    ActivationUncertain {
+        /// This identifies the replacement whose activation must be checked.
+        migration_id: MigrationId,
+    },
+    /// The predecessor closed and the successor became locally active. Remote setup was submitted.
+    /// Recover the application view for the existing successor.
+    Activated {
+        /// This identifies the completed local replacement.
+        migration_id: MigrationId,
+    },
+}
+
+/// Describes why group membership replacement failed and how far the operation progressed.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum ChangeGroupMembershipFailure {
+    /// The replacement name is empty after trimming.
+    #[snafu(display("Successor group name must not be empty after trimming."))]
+    EmptyGroupName,
+    /// The request uses the nil group ID.
+    #[snafu(display("A membership change requires a non-nil group ID."))]
+    NilGroupId,
+    /// The requested predecessor is unknown to the runtime.
+    #[snafu(display("Group {group_id} is not hosted by this runtime."))]
+    UnknownGroup {
+        /// This identifies the requested predecessor.
+        group_id: GroupId,
+    },
+    /// The predecessor is read-only or closed.
+    #[snafu(display("Group {group_id} no longer accepts membership changes."))]
+    GroupNotWritable {
+        /// This identifies the predecessor that already has an accepted direction.
+        group_id: GroupId,
+    },
+    /// The requested change would remove the local member.
+    #[snafu(display("The successor group must include the local member {local_member}."))]
+    LocalMemberMissing {
+        /// This identifies the local member requesting the replacement.
+        local_member: MemberIdentity,
+    },
+    /// The proposed membership does not form a valid group.
+    #[snafu(display("Successor group members are invalid: {source}"))]
+    InvalidMembers {
+        /// This reports the membership constraint that failed.
+        source: GroupMembersError,
+    },
+    /// Key policy could not select exactly one permitted key for a member.
+    #[snafu(display("Membership replacement requires a permitted member key: {source}"))]
+    KeySelection {
+        /// This describes the member, authority scope and selection failure.
+        source: security::PermittedKeySelectionFailure,
+    },
+    /// The runtime could not prepare the replacement for staging.
+    #[snafu(display("Failed to prepare membership replacement: {source}"))]
+    Preparation {
+        /// This is the source's recovery advice, or `None` if it supplies no classification.
+        source_classification: Option<ErrorClassification>,
+        /// This is the diagnostic source of the preparation failure.
+        source: BoxError,
+    },
+    /// The store failed before the staging commit was attempted.
+    #[snafu(display(
+        "Replication-store access failed before staging membership replacement: {source}"
+    ))]
+    StoreAccess {
+        /// This reports the store failure and its classification.
+        source: StoreError,
+    },
+    /// The staging commit returned an error and may already have accepted the replacement.
+    #[snafu(display(
+        "Staging membership replacement {migration_id} has an uncertain commit outcome: {source}"
+    ))]
+    StagingUncertain {
+        /// This identifies the replacement whose staging must be checked.
+        migration_id: MigrationId,
+        /// This reports the staging commit failure and its classification.
+        source: StoreError,
+    },
+    /// Staging committed, but activation failed before commit or returned a commit error.
+    #[snafu(display(
+        "Activation of staged membership replacement {migration_id} returned an error ({commit_status}): {source}"
+    ))]
+    Activation {
+        /// This identifies the staged replacement.
+        migration_id: MigrationId,
+        /// This records whether the activation commit was attempted.
+        commit_status: CommitStatus,
+        /// This is the source's classification, or `None` if it supplies no classification.
+        source_classification: Option<ErrorClassification>,
+        /// This is the diagnostic source of the activation failure.
+        source: BoxError,
+    },
+    /// Activation and remote setup submission succeeded, but opening the listener's row
+    /// transaction failed. Recreate the runtime and resynchronise the application rows.
+    #[snafu(display(
+        "Membership replacement {migration_id} activated, but listener preparation failed: {source}"
+    ))]
+    ListenerPreparation {
+        /// This identifies the locally active replacement.
+        migration_id: MigrationId,
+        /// This reports why the listener row transaction could not be opened.
+        #[snafu(source(from(StoreError, Arc::new)))]
+        source: Arc<StoreError>,
+    },
+    /// Activation and remote setup submission succeeded, but the listener failed. Recover the
+    /// application view for the successor.
+    #[snafu(display(
+        "Membership replacement {migration_id} activated, but the listener failed: {source}"
+    ))]
+    Listener {
+        /// This identifies the locally active replacement.
+        migration_id: MigrationId,
+        /// This reports why the application view could not accept the replacement.
+        source: ListenerError,
+    },
+}
+
+impl ChangeGroupMembershipFailure {
+    /// Return the known local checkpoint. The application must recover any staged replacement
+    /// using the existing direction.
+    #[must_use]
+    pub fn status(&self) -> MembershipReplacementStatus {
+        match self {
+            Self::EmptyGroupName
+            | Self::NilGroupId
+            | Self::UnknownGroup { .. }
+            | Self::GroupNotWritable { .. }
+            | Self::LocalMemberMissing { .. }
+            | Self::InvalidMembers { .. }
+            | Self::KeySelection { .. }
+            | Self::Preparation { .. }
+            | Self::StoreAccess { .. } => MembershipReplacementStatus::NotStaged,
+            Self::StagingUncertain { migration_id, .. } => {
+                MembershipReplacementStatus::StagingUncertain {
+                    migration_id: *migration_id,
+                }
+            }
+            Self::Activation {
+                migration_id,
+                commit_status: CommitStatus::NotAttempted,
+                ..
+            } => MembershipReplacementStatus::ActivationPending {
+                migration_id: *migration_id,
+            },
+            Self::Activation {
+                migration_id,
+                commit_status: CommitStatus::Uncertain,
+                ..
+            } => MembershipReplacementStatus::ActivationUncertain {
+                migration_id: *migration_id,
+            },
+            Self::ListenerPreparation { migration_id, .. }
+            | Self::Listener { migration_id, .. } => MembershipReplacementStatus::Activated {
+                migration_id: *migration_id,
+            },
+        }
+    }
+
+    /// Return recovery advice for the membership replacement failure.
+    #[must_use]
+    pub fn classification(&self) -> ErrorClassification {
+        const BASE: ErrorClassification =
+            ErrorClassification::UNKNOWN.with_operation(ErrorOperation::ChangeGroupMembership);
+        const INVALID_REQUEST: ErrorClassification = BASE
+            .with_class(ErrorClass::InvalidRequest)
+            .with_resolution(ErrorResolution::CorrectRequest);
+        const GROUP_CONFLICT: ErrorClassification = BASE
+            .with_class(ErrorClass::ConflictingState)
+            .with_resolution(ErrorResolution::Reconcile);
+        match self {
+            Self::EmptyGroupName
+            | Self::NilGroupId
+            | Self::InvalidMembers { .. }
+            | Self::LocalMemberMissing { .. } => INVALID_REQUEST.with_scope(ErrorScope::Request),
+            Self::UnknownGroup { .. } => INVALID_REQUEST.with_scope(ErrorScope::Group),
+            Self::GroupNotWritable { .. } => GROUP_CONFLICT.with_scope(ErrorScope::Group),
+            Self::KeySelection { .. } => GROUP_CONFLICT.with_scope(ErrorScope::Record),
+            Self::Preparation {
+                source_classification,
+                ..
+            } => source_classification
+                .unwrap_or(BASE)
+                .with_operation(BASE.operation),
+            Self::StoreAccess { source } => source.classification().with_operation(BASE.operation),
+            Self::StagingUncertain { source, .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(source.classification().class)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::Activation {
+                source_classification,
+                ..
+            } => BASE
+                .with_scope(ErrorScope::Group)
+                .with_class(source_classification.unwrap_or(BASE).class)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::ListenerPreparation { source, .. } => BASE
+                .with_scope(ErrorScope::Runtime)
+                .with_class(source.classification().class)
+                .with_resolution(ErrorResolution::Recreate),
+            Self::Listener { .. } => BASE
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
+        }
+    }
+}
+
+impl ErrorClassificationSource for ChangeGroupMembershipFailure {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
+    }
+}
+
+/// Reports the outcome of an unsuccessful group invitation or migration proposal response.
+pub type GroupDecisionError = ApiError<GroupDecisionFailure>;
+
+/// Describes where a response to pending group work failed and which changes may have committed.
+#[derive(Debug, Snafu)]
+#[non_exhaustive]
+#[snafu(visibility(pub(crate)), module)]
+pub enum GroupDecisionFailure {
+    /// The matching decision is no longer pending. Fix the caller so it responds only to pending work.
+    #[snafu(display("Group decision {key:?} is no longer pending."))]
+    AlreadyResolved {
+        /// This identifies the work addressed by the responder.
+        key: PendingGroupWorkKey,
+    },
+    /// The metadata-only snapshot cannot be fetched. Removal of the pending work and its inactive material committed.
+    /// Review the result and consider whether to ask for a new invitation or proposal.
+    #[snafu(display(
+        "Group decision {key:?} was removed because its initial snapshot cannot be fetched."
+    ))]
+    UnsupportedInitialSnapshot {
+        /// This identifies the work removed by the response.
+        key: PendingGroupWorkKey,
+    },
+    /// The decision transaction failed before commit or returned a commit error.
+    #[snafu(display("Group decision {key:?} failed ({commit_status}): {source}"))]
+    Decision {
+        /// This identifies the work addressed by the responder.
+        key: PendingGroupWorkKey,
+        /// Before commit, this attempt made no persistent change. Reconcile if commit is uncertain.
+        commit_status: CommitStatus,
+        /// This is the source's classification, when available.
+        source_classification: Option<ErrorClassification>,
+        /// This is the original error.
+        source: BoxError,
+    },
+    /// Acceptance committed, but activation failed before commit or returned a commit error.
+    #[snafu(display(
+        "Group decision {key:?} was accepted, but activation failed ({commit_status}): {source}"
+    ))]
+    Activation {
+        /// This identifies the accepted work.
+        key: PendingGroupWorkKey,
+        /// The runtime resumes accepted work during startup if activation did not commit.
+        /// If activation commit is uncertain, reconcile group and application state.
+        commit_status: CommitStatus,
+        /// This is the source's classification, when available.
+        source_classification: Option<ErrorClassification>,
+        /// This is the original error.
+        source: BoxError,
+    },
+    /// Activation committed, but the application listener failed. Reconcile the application view.
+    #[snafu(display("Group decision {key:?} activated, but the listener failed: {source}"))]
+    Listener {
+        /// This identifies the activated work.
+        key: PendingGroupWorkKey,
+        /// This is the original listener error.
+        source: ListenerError,
+    },
+}
+
+impl GroupDecisionFailure {
+    /// Return recovery advice for the decision, activation or listener outcome.
+    #[must_use]
+    pub fn classification(&self) -> ErrorClassification {
+        const BASE: ErrorClassification =
+            ErrorClassification::UNKNOWN.with_operation(ErrorOperation::RespondToGroupDecision);
+        match self {
+            Self::AlreadyResolved { .. } => BASE
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::Contract)
+                .with_resolution(ErrorResolution::FixBug),
+            Self::UnsupportedInitialSnapshot { .. } => BASE
+                .with_scope(ErrorScope::Group)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::ReviewRequest),
+            Self::Decision {
+                commit_status,
+                source_classification,
+                ..
+            } => classify_group_decision_transaction(BASE, *commit_status, *source_classification),
+            Self::Activation {
+                commit_status,
+                source_classification,
+                ..
+            } => {
+                let classification = classify_group_decision_transaction(
+                    BASE,
+                    *commit_status,
+                    *source_classification,
+                );
+                match commit_status {
+                    CommitStatus::NotAttempted
+                        if matches!(
+                            classification.resolution,
+                            ErrorResolution::Retry | ErrorResolution::WaitForResume
+                        ) =>
+                    {
+                        classification
+                            .with_scope(ErrorScope::Runtime)
+                            .with_resolution(ErrorResolution::Recreate)
+                    }
+                    CommitStatus::NotAttempted | CommitStatus::Uncertain => classification,
+                }
+            }
+            Self::Listener { .. } => BASE
+                .with_scope(ErrorScope::ApplicationView)
+                .with_resolution(ErrorResolution::Reconcile),
+        }
+    }
+}
+
+impl ErrorClassificationSource for GroupDecisionFailure {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        Some(self.classification())
+    }
+}
+
+/// Apply the response operation and reconciliation advice to a transaction failure.
+fn classify_group_decision_transaction(
+    base: ErrorClassification,
+    commit_status: CommitStatus,
+    source_classification: Option<ErrorClassification>,
+) -> ErrorClassification {
+    let source = source_classification.unwrap_or(base);
+    match commit_status {
+        CommitStatus::NotAttempted => source.with_operation(base.operation),
+        CommitStatus::Uncertain => base
+            .with_scope(ErrorScope::Request)
+            .with_class(source.class)
+            .with_resolution(ErrorResolution::Reconcile),
+    }
+}
+
 /// Callback for applications to accept or reject one group invitation.
 ///
-/// The callback is one-shot by construction: calling either method consumes the responder.
+/// Calling either method consumes the responder and submits the decision immediately.
+/// Await the returned observer to learn the outcome. Dropping it leaves the decision in flight.
+/// The application must only respond to pending work. If recovery calls for retrying a
+/// decision that failed before commit, obtain a fresh responder for that work.
 pub trait GroupInvitationResponder: Send {
     /// Accept the invitation into local activation state.
     ///
     /// Empty and inline initial snapshots activate before this call succeeds.
-    /// On success, the activated snapshot's rows and read position have also
-    /// been delivered through [`ReplicationEventListener`] as a
-    /// [`ReplicationEvent::DataChanged`] event. Applications should ingest the
-    /// activation through that listener event rather than independently loading
-    /// the same snapshot. A migration-sourced invitation emits
+    /// On success, [`ReplicationEventListener`] has accepted the activated
+    /// snapshot's rows and read position in a [`ReplicationEvent::DataChanged`] event.
+    /// Applications should ingest the activation from that event. A creation-sourced invitation
+    /// emits [`DataChangeLineage::GroupIntroduced`], even without initial rows.
+    /// A migration-sourced invitation emits
     /// [`DataChangeLineage::GroupReplacement`] with unavailable predecessor
     /// metadata because a newly added member does not host the old group.
-    /// Metadata-only snapshots are not fetchable by the current runtime and
-    /// therefore cannot be accepted yet.
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>>;
+    /// A metadata-only snapshot causes terminal removal of the pending work and
+    /// inactive group material, reported as [`GroupDecisionFailure::UnsupportedInitialSnapshot`].
+    fn accept(self: Box<Self>) -> FutureResult<(), GroupDecisionError>;
 
     /// Refuse to join the invited group with the supplied reason and remove the
-    /// pending invitation from local storage.
-    fn reject(self: Box<Self>, reason: RejectionReason)
-    -> BoxFuture<'static, Result<(), ApiError>>;
+    /// pending invitation and any inactive group material. Success confirms the removals committed.
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), GroupDecisionError>;
 }
 
 /// Callback for applications to accept or reject one migration proposal.
 ///
-/// The callback is one-shot by construction: calling either method consumes the responder.
+/// Calling either method consumes the responder and submits the decision immediately.
+/// Await the returned observer to learn the outcome. Dropping it leaves the decision in flight.
+/// The application must only respond to pending work. If recovery calls for retrying a
+/// decision that failed before commit, obtain a fresh responder for that work.
 pub trait MigrationProposalResponder: Send {
     /// Accept the proposal into local migration activation state.
     ///
     /// Empty and inline initial snapshots activate the new group before this
-    /// call succeeds. Metadata-only snapshots are not fetchable by the current
-    /// runtime and therefore cannot be accepted yet. On success, the activated
-    /// snapshot's rows and read position have also been delivered through
-    /// [`ReplicationEventListener`] as a [`ReplicationEvent::DataChanged`]
-    /// event with [`DataChangeLineage::GroupReplacement`]; applications should
-    /// ingest the complete replacement through that event rather than
-    /// independently loading the same snapshot.
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>>;
+    /// call succeeds. On success, [`ReplicationEventListener`] has accepted the
+    /// [`ReplicationEvent::DataChanged`] event with [`DataChangeLineage::GroupReplacement`].
+    /// Applications should ingest the complete replacement from that event.
+    /// A metadata-only snapshot causes terminal removal of the pending work and
+    /// inactive group material, reported as [`GroupDecisionFailure::UnsupportedInitialSnapshot`].
+    fn accept(self: Box<Self>) -> FutureResult<(), GroupDecisionError>;
 
     /// Refuse the proposed migration with the supplied reason and remove the
-    /// pending proposal from local storage.
-    fn reject(self: Box<Self>, reason: RejectionReason)
-    -> BoxFuture<'static, Result<(), ApiError>>;
+    /// pending proposal and any inactive group material. Success confirms the removals committed.
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), GroupDecisionError>;
 }
 
 /// Optional rejection reasons reported back to the framework.
@@ -929,6 +1486,11 @@ pub enum RejectionReason {
 /// The producing runtime component awaits the returned future, so listener
 /// implementations should keep the hand-off bounded and avoid blocking work.
 /// Returning an error reports that the application did not accept the event.
+/// A return value of `Ok(())` confirms acceptance at the application boundary.
+/// If the listener queues work for later processing, the application must
+/// detect a subsequent failure and recover its materialised view before
+/// continuing ordinary work. A separate API request's rejection does not resolve a
+/// listener failure or remove the need to resynchronise the application view.
 pub trait ReplicationEventListener: Send + Sync {
     fn on_event(&self, event: ReplicationEvent) -> BoxFuture<'_, Result<(), ListenerError>>;
 }
@@ -939,6 +1501,7 @@ pub trait ReplicationEventListener: Send + Sync {
 /// `Arc<dyn ReplicationApi>` in application state. All clones share one
 /// internal runtime and lifecycle. A graceful application exit must await
 /// [`Self::shutdown`] before closing the caller-owned replication store.
+/// Methods returning a [`FutureResult`] initiate their requests at call time.
 pub trait ReplicationApi: Send + Sync {
     /// Return a separate read-only diagnostics API for this runtime.
     ///
@@ -947,40 +1510,78 @@ pub trait ReplicationApi: Send + Sync {
 
     /// Return the immutable local group-state snapshot current at this instant.
     ///
-    /// The returned snapshot remains internally consistent while its [`Arc`] is held, but may
-    /// become stale as soon as the runtime publishes a later group transition. This operation
-    /// performs no store access or peer catch-up.
+    /// The returned snapshot remains readable and internally consistent while its [`Arc`] is
+    /// held, including after shutdown. Acquire a fresh snapshot when current membership or
+    /// lifecycle matters. This is a local metadata view. A peer frontier, a particular request's
+    /// progress, and application listener health cannot be inferred from it.
     ///
     /// # Errors
     ///
     /// Returns [`ApiError::RuntimeUnavailable`] after shutdown and
     /// [`ApiError::RuntimeLifecyclePoisoned`] if runtime lifecycle access fails.
-    fn group_state(&self) -> Result<Arc<dyn ReplicationGroupSnapshot>, ApiError>;
+    fn group_state(&self) -> ApiResult<Arc<dyn ReplicationGroupSnapshot>, Infallible>;
 
     /// Shut this runtime down gracefully.
     ///
-    /// Shutdown stops the live replication components in dependency order and
-    /// then shuts down the underlying runtime system. After shutdown starts,
-    /// other API calls on any clone of this runtime handle report
-    /// [`ApiError::RuntimeUnavailable`]. Calling shutdown again after a
-    /// previous shutdown completed is a no-op. Once this future completes, the
-    /// application may close its replication store, provided it has also
-    /// finished or dropped outstanding providers which may retain store reads.
-    fn shutdown(&self) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// Calling this method immediately closes admission to new work on all clones of
+    /// this handle and starts cleanup. Calls that require the live runtime report
+    /// [`ApiError::RuntimeUnavailable`].
+    /// Cleanup stops the live replication components in dependency order and then
+    /// shuts down the underlying runtime system.
+    ///
+    /// The returned future observes the shared result. Cleanup runs even if
+    /// callers never poll their futures or drop them before completion.
+    ///
+    /// The application may close its replication store after either result, once it has
+    /// finished with or dropped any application-held providers that retain store reads.
+    /// `Ok(())` confirms that the runtime has finished using the store. If shutdown returns an
+    /// error, operations still unwinding in the runtime may fail when accessing the closed store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::OperationFailed`] if graceful shutdown fails.
+    fn shutdown(&self) -> FutureResult<(), ApiError>;
 
     /// Return the local member's shareable identity-free public key bundle.
     ///
     /// Applications can encode this bundle for transfer to another user or
     /// device. The returned key material is public; it does not include member
     /// identity, local trust evidence, private keys, or policy state.
-    fn local_public_key_bundle(&self) -> BoxFuture<'_, Result<PublicKeyBundle, ApiError>>;
-
-    /// Return stored member-key identities together with local trust summaries.
     ///
-    /// This report does not evaluate authority permissions, blocked-key policy,
+    /// # Errors
+    ///
+    /// Restore access to the runtime if dispatch fails or the reply is lost.
+    fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError<Infallible>>;
+
+    /// Return stored member-key identities with explicit local trust and fingerprint block status.
+    ///
+    /// This report does not evaluate authority permissions
     /// or whether a later group-creation request will be accepted.
-    fn known_member_keys(&self)
-    -> BoxFuture<'_, Result<security::KnownMemberKeysReport, ApiError>>;
+    ///
+    /// # Errors
+    ///
+    /// Returns a store read failure if the report cannot be obtained. Restore access to the
+    /// runtime if dispatch fails or the reply is lost.
+    fn known_member_keys(
+        &self,
+    ) -> FutureResult<security::KnownMemberKeysReport, security::KnownMemberKeysError>;
+
+    /// Return the locally stored public key bundle for an exact member and fingerprint.
+    ///
+    /// A binding from [`Self::known_member_keys`] can supply the member and fingerprint.
+    /// `Some` contains that binding's identity-free bundle, regardless of trust or block state.
+    /// `None` means the exact binding is absent. This lookup uses only the local store and
+    /// leaves trust and block state unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store read failure or invalid-data failure if the binding cannot be read or its
+    /// stored keys are inconsistent. Restore access to the runtime if dispatch fails or the reply
+    /// is lost.
+    fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> FutureResult<Option<PublicKeyBundle>, security::KnownPublicKeyBundleError>;
 
     /// Assess one decoded public key bundle against the running system's local security state.
     ///
@@ -990,20 +1591,39 @@ pub trait ReplicationApi: Send + Sync {
     /// without adding trust evidence. Applications use the returned report to
     /// present fingerprint, known identity bindings, local trust, blocked status,
     /// and authority decisions before recording user feedback.
+    ///
+    /// Read-only assessment can successfully report a blocked fingerprint or denied authority.
+    /// Successful candidate assessment confirms that the requested bindings were committed.
+    ///
+    /// # Errors
+    ///
+    /// A store access error carries its [commit status](super::CommitStatus). If a candidate
+    /// write's commit returns an error, consult the nested
+    /// [store classification](super::StoreError::classification) for any recovery needed before
+    /// reading. After a commit error or a lost reply, assess the same bundle and candidates in
+    /// read-only mode. Check which bindings are present before deciding whether to repeat the write.
     fn assess_public_key_bundle(
         &self,
         request: security::AssessPublicKeyBundleRequest,
-    ) -> BoxFuture<'_, Result<security::PublicKeyBundleReport, ApiError>>;
+    ) -> FutureResult<security::PublicKeyBundleReport, security::PublicKeyBundleAssessmentError>;
 
     /// Record user/application feedback for one decoded public key bundle.
     ///
     /// Trust feedback records local trust for an explicit member identity plus
     /// the bundle fingerprint. Block feedback records the fingerprint as
-    /// globally blocked.
+    /// globally blocked. Success confirms the requested feedback was committed.
+    ///
+    /// # Errors
+    ///
+    /// Trust of a globally blocked fingerprint is refused before commit. If commit returns an
+    /// error, consult the nested [store classification](super::StoreError::classification)
+    /// for any recovery needed before reading. After a commit error or a lost reply, assess the
+    /// same bundle in read-only mode before repeating the write. Check explicit local trust for the
+    /// exact member and fingerprint, or check the global block flag for block feedback.
     fn record_public_key_bundle_feedback(
         &self,
         request: security::RecordPublicKeyBundleFeedbackRequest,
-    ) -> BoxFuture<'_, Result<(), ApiError>>;
+    ) -> FutureResult<(), security::PublicKeyBundleFeedbackError>;
 
     /// Publish one local set of row mutations from a known group read token.
     ///
@@ -1015,59 +1635,101 @@ pub trait ReplicationApi: Send + Sync {
     /// replicated row tombstone rather than physically removing the row from the
     /// store.
     ///
-    /// On success, the runtime has applied the mutations transactionally to the
-    /// local store, persisted the corresponding replication update, notified the
-    /// local [`ReplicationEventListener`] with the locally applied row changes,
-    /// and submitted a best-effort live update broadcast to currently configured
-    /// peers. The returned [`PublishReceipt`] identifies the local update that
-    /// was recorded in the store.
+    /// Finite-state register transitions are checked against the write base
+    /// established by the request token. A backwards transition produces
+    /// [`PublishFieldRejection::BackwardFiniteStateTransition`]. A forward
+    /// transition can merge into a newer local state that already has a higher
+    /// index. A total-order target that loses in the write base's declared
+    /// direction produces [`PublishFieldRejection::LosingTotalOrderRegisterWrite`].
+    /// A target that advances the write base can lose when merged into newer
+    /// local state.
     ///
-    /// The method returns [`ApiError`] if validation, local apply, store
-    /// access, listener notification, or runtime availability fails. Failed calls
-    /// must not be treated as partially published by applications; callers should
-    /// keep their own pending changes until a receipt is returned.
+    /// On success, the runtime has committed the update and row state in one
+    /// local transaction, submitted best-effort live broadcast, and obtained
+    /// listener acceptance for any visible row changes. A committed update
+    /// with no visible row changes can return a receipt without a callback.
+    /// Applications may record receipt cleanup immediately. The receipt
+    /// establishes only local completion. Peer acknowledgement and exactly-once
+    /// replay are outside this guarantee.
+    ///
+    /// The built-in runtime dispatches before returning the future. Dropping
+    /// it or ceasing to wait for it can abandon the reply while publication
+    /// continues. Recover coherent runtime and application state before replay
+    /// if the reply is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`] reports the state of the whole atomic request and how
+    /// the caller can respond. Row and field details identify where an error
+    /// arose. [`ApiError::RuntimeUnavailable`] and [`ApiError::RuntimeLifecyclePoisoned`]
+    /// occur before dispatch, so the attempt applied no mutations. Rejection leaves all
+    /// mutations uncommitted, including when the batch produced no effective operations.
+    /// A commit error or lost reply can follow successful persistence. A failed listener
+    /// handoff after commit requires recovery before further ordinary work.
     fn publish_changes(
         &self,
         request: PublishChangesRequest,
-    ) -> BoxFuture<'_, Result<PublishReceipt, ApiError>>;
+    ) -> FutureResult<PublishReceipt, PublishError>;
 
-    /// Ask one group member for its current group version vector.
-    fn request_summary(&self, request: SummaryRequest) -> BoxFuture<'_, Result<Summary, ApiError>>;
+    /// Ask one group member to report its replication progress for a group.
+    ///
+    /// Both local and remote requests check local membership and stored group readability.
+    /// A local request returns the version vector from that store read. A remote request
+    /// returns the target member's vector from a matching reply. If the target has recorded
+    /// final versions for a group migration, it caps each entry at the corresponding final
+    /// version. Either observation can already be stale when the caller receives it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SummaryError`] for request validation, store or runtime failures, and remote
+    /// response timeout. A timeout establishes no peer frontier or evidence of delivery or
+    /// reachability. Keep any previous observation at its original freshness. The query can
+    /// be retried.
+    fn request_summary(&self, request: SummaryRequest) -> FutureResult<Summary, SummaryError>;
 
     /// Create one new fixed-membership replication group rooted at this member.
     ///
-    /// `req.members` defines the canonical member order for the new group and
-    /// must include the local member. On success, the runtime stores the
-    /// group record, installs it in the live runtime view, broadcasts bootstrap
-    /// messages to the configured remote members, and returns the newly allocated
-    /// [`GroupId`]. New groups are created empty; callers publish initial
-    /// dataset contents through ordinary [`Self::publish_changes`] updates.
-    /// Before returning successfully, the runtime delivers an empty
-    /// [`ReplicationEvent::DataChanged`] event containing the new group's read
-    /// position through [`ReplicationEventListener`]. Applications should apply
-    /// that event's bound position to their stored [`ApplicationReadToken`]
-    /// before publishing the first dataset changes for the group.
-    /// Locally supplied names are trimmed and rejected if the result is empty;
-    /// invitation messages are carried verbatim, may be empty, and are discarded after
-    /// activation.
+    /// The request must include the local member. The runtime normalises the member order
+    /// to place the creator first. It trims names and rejects an empty result.
+    /// Invitation messages are carried verbatim, may be empty, and are discarded after
+    /// activation. New groups start empty.
     ///
-    /// The method returns [`ApiError`] when membership validation fails, the
-    /// runtime is unavailable, or group storage fails.
-    fn create_group(&self, req: CreateGroupRequest) -> BoxFuture<'_, Result<GroupId, ApiError>>;
+    /// Calling this method submits creation. Await the optional observer to learn the outcome.
+    /// Dropping the observer leaves the submitted work in flight.
+    ///
+    /// Once the group is accessible locally, the runtime initiates invitations for every remote
+    /// member before calling [`ReplicationEventListener`], even if the listener rejects the event.
+    /// Success confirms that the listener accepted the empty [`ReplicationEvent::DataChanged`]
+    /// with [`DataChangeLineage::GroupIntroduced`] and the group's initial read position.
+    /// Invitation persistence, delivery and acceptance remain unconfirmed.
+    /// The listener must process the introduction as specified by
+    /// [`ReplicationEvent::DataChanged`], including applying its position to the application's
+    /// stored [`ApplicationReadToken`] before publishing the first changes.
+    ///
+    /// # Errors
+    ///
+    /// [`CreateGroupError`] describes the creation outcome and recovery advice.
+    /// [`ApiError::RuntimeUnavailable`] and [`ApiError::RuntimeLifecyclePoisoned`] occur before
+    /// dispatch. [`ApiError::ReplyLost`] leaves the outcome unknown without a group ID.
+    /// [`CreateGroupFailure::status`] reports what is known when creation returns an operation
+    /// failure. The application must reload and reconcile from the store after a lost reply or
+    /// uncertain commit before deciding whether to create again. If the listener failed, recover
+    /// the application view for the existing group. A new request creates a different group.
+    fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, CreateGroupError>;
 
-    /// Request a membership migration for an existing replication group.
+    /// Submit a membership replacement for an existing replication group.
     ///
     /// The runtime derives the migration state from `req.group_id`, creates and
-    /// locally activates a new group for the requested member set, and sends
-    /// recipient-protected setup messages. Applications do not supply the
-    /// initial snapshot.
+    /// locally activates a new group for the requested member set, and submits
+    /// recipient-protected setup messages. The runtime prepares the initial snapshot.
+    /// Dropping the optional result observer leaves the submitted work running.
     ///
     /// Continuing remote members receive old-group-scoped migration proposals;
     /// newly added members receive new-group-scoped invitations with migration
-    /// source context. Every accepting member receives one
-    /// [`DataChangeLineage::GroupReplacement`] event, including when both group
-    /// views are empty. Continuing members receive row correspondence and cut
-    /// evidence; newly added members receive unavailable predecessor metadata.
+    /// source context. The activation listener event reports
+    /// [`DataChangeLineage::GroupReplacement`], including when both group views are empty.
+    /// Row providers for continuing members include row correspondence and the predecessor's final
+    /// versions. Row providers for newly added members indicate that the predecessor is unavailable.
     /// [`GroupNameUpdate`] is resolved locally before those messages are built;
     /// replacement names are trimmed and rejected if empty. The optional
     /// message is never inherited, is carried verbatim while setup is pending, and is discarded
@@ -1081,16 +1743,25 @@ pub trait ReplicationApi: Send + Sync {
     /// remain available to the replication protocol for bounded catch-up, but
     /// no longer interact with the application.
     ///
+    /// Success returns the replacement ID after local activation, remote setup submission and
+    /// listener acceptance of the local replacement event. Submission confirms that messages
+    /// were handed to the delivery component. Persistence, delivery and recipient acceptance
+    /// remain unconfirmed. Startup can resume local activation and leaves any missing remote setup
+    /// submissions outstanding.
+    ///
     /// # Errors
     ///
-    /// Returns [`ApiError`] when the old group is unknown or invalid, the
-    /// requested members exclude the local member, migration preparation or
-    /// activation fails, listener notification fails, or the runtime is
-    /// unavailable.
+    /// [`ChangeGroupMembershipFailure::status`] reports what is known about local progress after
+    /// an operation failure. The application must resume or recover any staged replacement
+    /// without repeating the request. After an uncertain staging outcome or [`ApiError::ReplyLost`],
+    /// the application must reload and reconcile group and row state before deciding whether another
+    /// request is appropriate. A lost reply leaves the successor ID unknown.
+    /// [`ApiError::RuntimeUnavailable`] and [`ApiError::RuntimeLifecyclePoisoned`] occur before
+    /// dispatch.
     fn change_group_membership(
         &self,
         req: ChangeGroupMembershipRequest,
-    ) -> BoxFuture<'_, Result<MigrationId, ApiError>>;
+    ) -> FutureResult<MigrationId, ChangeGroupMembershipError>;
 }
 
 /// Current encrypted-store-secret setup for the active security-storage slice.

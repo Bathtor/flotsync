@@ -4,12 +4,13 @@ use crate::{
         CodecError,
         decode_date as decode_datamodel_date,
         decode_nullable_basic_value,
+        encode_date,
         encode_nullable_basic_value,
     },
     datamodel as proto,
 };
 use flotsync_data_types::{
-    chrono::{Datelike, NaiveDate},
+    deps::jiff::civil::Date,
     schema::{
         ArrayType,
         BasicDataType,
@@ -18,6 +19,7 @@ use flotsync_data_types::{
         FieldValueBuildError,
         NullableBasicDataType,
         NullablePrimitiveType,
+        OrderedValueError,
         PrimitiveType,
         ReplicatedDataType,
         Schema,
@@ -101,6 +103,9 @@ pub enum SchemaCodecError {
         null_index: usize,
         value_count: usize,
     },
+    /// The decoded finite-state list failed checked construction.
+    #[snafu(display("Invalid finite-state register state list: {source}"))]
+    InvalidFiniteStateStates { source: OrderedValueError },
     #[snafu(display(
         "Finite-state register null_index {null_index} does not fit into u32 for wire encoding."
     ))]
@@ -114,15 +119,22 @@ pub enum SchemaCodecError {
     },
     #[snafu(display("Date {year:04}-{month:02}-{day:02} is not a valid calendar date."))]
     InvalidDate { year: i32, month: u32, day: u32 },
+    /// The encoded year is outside the range of Flotsync dates.
+    #[snafu(display("Date year {year} is outside the supported range (-9999 to 9999)."))]
+    DateYearOutOfRange { year: i32 },
     #[snafu(display("Shared datamodel protobuf codec failed."))]
     Codec { source: CodecError },
     #[snafu(display("Invalid schema field default: {source}"))]
     InvalidFieldDefault { source: FieldValueBuildError },
+    /// The field has an unsupported replicated data type.
+    #[snafu(display("Invalid schema field type: {source}"))]
+    InvalidFieldDataType { source: SchemaBuildError },
 }
 impl SchemaCodecError {
     fn from_datamodel_date_error(error: CodecError) -> Self {
         match error {
             CodecError::InvalidDate { year, month, day } => Self::InvalidDate { year, month, day },
+            CodecError::DateYearOutOfRange { year } => Self::DateYearOutOfRange { year },
             source => Self::Codec { source },
         }
     }
@@ -137,6 +149,9 @@ impl From<SchemaBuildError> for SchemaCodecError {
             SchemaBuildError::InvalidDefaultValue { source } => {
                 Self::InvalidFieldDefault { source }
             }
+            source @ SchemaBuildError::FloatTotalOrderRegister { .. } => {
+                Self::InvalidFieldDataType { source }
+            }
         }
     }
 }
@@ -148,7 +163,7 @@ impl From<SchemaBuildError> for SchemaCodecError {
 /// See `SchemaCodecError` for failure conditions.
 pub fn encode_schema_definition(schema: &Schema) -> SchemaResult<proto::SchemaDefinition> {
     let mut encoded = proto::SchemaDefinition::default();
-    let mut fields = schema.columns.values().collect::<Vec<_>>();
+    let mut fields = schema.columns().values().collect::<Vec<_>>();
     fields.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     encoded.fields = fields
         .into_iter()
@@ -178,6 +193,9 @@ pub fn decode_schema_definition(mut schema: proto::SchemaDefinition) -> SchemaRe
 }
 
 fn encode_field_definition(field: &Field) -> SchemaResult<proto::FieldDefinition> {
+    field
+        .validate_data_type()
+        .context(InvalidFieldDataTypeSnafu)?;
     let default_value = field
         .default_value
         .as_ref()
@@ -534,29 +552,18 @@ fn decode_nullable_primitive_type(
 fn encode_nullable_primitive_value_array(
     states: &NullablePrimitiveValueArray,
 ) -> SchemaResult<proto::NullablePrimitiveValueArray> {
-    let mut encoded = proto::NullablePrimitiveValueArray::default();
-    match states {
-        NullablePrimitiveValueArray::NonNull(values) => {
-            encoded.values = MessageField::some(encode_primitive_array(values));
-        }
-        NullablePrimitiveValueArray::Nullable { values, null_index } => {
-            ensure!(
-                *null_index <= values.len(),
-                InvalidFiniteStateNullIndexSnafu {
-                    null_index: *null_index,
-                    value_count: values.len(),
-                }
-            );
-            let null_index = u32::try_from(*null_index).map_err(|_| {
-                SchemaCodecError::NullIndexTooLargeForWire {
-                    null_index: *null_index,
-                }
-            })?;
-            encoded.values = MessageField::some(encode_primitive_array(values));
-            encoded.null_index = Some(null_index);
-        }
-    }
-    Ok(encoded)
+    let null_index = states
+        .null_index()
+        .map(|null_index| {
+            u32::try_from(null_index)
+                .map_err(|_| SchemaCodecError::NullIndexTooLargeForWire { null_index })
+        })
+        .transpose()?;
+    Ok(proto::NullablePrimitiveValueArray {
+        values: MessageField::some(encode_primitive_array(states.values())),
+        null_index,
+        ..Default::default()
+    })
 }
 
 fn decode_nullable_primitive_value_array(
@@ -567,33 +574,23 @@ fn decode_nullable_primitive_value_array(
         .take_required("NullablePrimitiveValueArray", "values")
         .and_then(decode_primitive_array)?;
     let null_index = states.null_index.map(|value| value as usize);
-    if let Some(null_index) = null_index {
-        ensure!(
-            null_index <= values.len(),
-            InvalidFiniteStateNullIndexSnafu {
-                null_index,
-                value_count: values.len(),
-            }
-        );
-        return Ok(NullablePrimitiveValueArray::Nullable { values, null_index });
-    }
-    Ok(NullablePrimitiveValueArray::NonNull(values))
+    NullablePrimitiveValueArray::try_from_parts(values, null_index).map_err(|error| match error {
+        OrderedValueError::MissingPrimitiveType => SchemaCodecError::EmptyFiniteStateStates,
+        OrderedValueError::InvalidNullIndex {
+            null_index,
+            value_count,
+        } => SchemaCodecError::InvalidFiniteStateNullIndex {
+            null_index,
+            value_count,
+        },
+        source => SchemaCodecError::InvalidFiniteStateStates { source },
+    })
 }
 
 fn validate_finite_state_definition(
     value_type: NullablePrimitiveType,
     states: &NullablePrimitiveValueArray,
 ) -> SchemaResult<()> {
-    ensure!(states.value_count() > 0, EmptyFiniteStateStatesSnafu);
-    if let NullablePrimitiveValueArray::Nullable { values, null_index } = states {
-        ensure!(
-            *null_index <= values.len(),
-            InvalidFiniteStateNullIndexSnafu {
-                null_index: *null_index,
-                value_count: values.len(),
-            }
-        );
-    }
     let actual = states.value_type();
     ensure!(
         value_type == actual,
@@ -716,16 +713,7 @@ fn decode_primitive_array(
     }
 }
 
-fn encode_date(value: NaiveDate) -> proto::Date {
-    proto::Date {
-        year: value.year(),
-        month: value.month(),
-        day: value.day(),
-        ..proto::Date::default()
-    }
-}
-
-fn decode_date(value: &proto::Date) -> SchemaResult<NaiveDate> {
+fn decode_date(value: &proto::Date) -> SchemaResult<Date> {
     decode_datamodel_date(value).map_err(SchemaCodecError::from_datamodel_date_error)
 }
 

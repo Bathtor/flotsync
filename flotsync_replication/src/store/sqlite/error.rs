@@ -6,14 +6,15 @@
 
 use crate::api::{
     DatasetId,
+    ErrorClass,
+    ErrorClassification,
+    ErrorClassificationSource,
+    ErrorResolution,
+    ErrorScope,
     PageError,
     RowKey,
+    STORE_UNKNOWN,
     StoreError,
-    StoreErrorClass,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
-    StoreErrorResolution,
-    StoreErrorScope,
 };
 use flotsync_core::{GroupId, MemberIdentity, member::IdentifierParseError, versions::UpdateId};
 use snafu::Snafu;
@@ -53,14 +54,14 @@ impl SqliteOperation {
     }
 
     /// Return the conservative scope for a phase-specific failure without a more precise code.
-    const fn scope(self) -> StoreErrorScope {
+    const fn scope(self) -> ErrorScope {
         match self {
-            Self::Connect | Self::AcquireConnection => StoreErrorScope::Connection,
+            Self::Connect | Self::AcquireConnection => ErrorScope::Connection,
             Self::BeginTransaction | Self::CommitTransaction | Self::RollbackTransaction => {
-                StoreErrorScope::Transaction
+                ErrorScope::Transaction
             }
-            Self::ExecuteQuery => StoreErrorScope::Operation,
-            Self::InitialiseSchema => StoreErrorScope::Store,
+            Self::ExecuteQuery => ErrorScope::Operation,
+            Self::InitialiseSchema => ErrorScope::Store,
         }
     }
 }
@@ -244,6 +245,9 @@ pub(super) enum SqliteStoreError {
         object: &'static str,
         source: Box<dyn StdError + Send + Sync>,
     },
+    /// A caller supplied a submission time outside the supported storage range.
+    #[snafu(display("Reliable-delivery submission timestamp is out of range: {source}"))]
+    SubmissionTimestampOutOfRange { source: jiff::Error },
     /// Stored row-creation provenance populated only one of its two columns.
     #[snafu(display(
         "Stored row {row_key} creation provenance must contain both the member index and version, or neither."
@@ -363,22 +367,20 @@ pub(super) const SQLX_INITIALISE_SCHEMA_SNAFU: SqlxPhaseSnafu<SqliteOperation> =
 
 impl SqliteStoreError {
     /// Return the project-wide classification chosen at the SQLite source boundary.
-    pub(super) fn classification(&self) -> StoreErrorClassification {
+    pub(super) fn classification(&self) -> ErrorClassification {
         match self {
             Self::Sqlx { source } => classify_sqlx(SqliteOperation::ExecuteQuery, source),
             Self::SqlxPhase { operation, source } => classify_sqlx(*operation, source),
             Self::ParseSqliteUrl { .. } | Self::MissingLocalMemberIdentity => {
-                configuration(StoreErrorScope::Store)
+                configuration(ErrorScope::Store)
             }
             Self::CreateDatabaseFile { source, .. } => classify_create_file_error(source),
-            Self::Closed => StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Connection)
-                .with_class(StoreErrorClass::Unavailable)
-                .with_resolution(StoreErrorResolution::Recreate),
-            Self::AmbiguousLocalMemberIdentities { .. } => invalid_data(StoreErrorScope::Store),
-            Self::ConflictingLocalMemberIdentity { .. } => {
-                conflicting_state(StoreErrorScope::Store)
-            }
+            Self::Closed => STORE_UNKNOWN
+                .with_scope(ErrorScope::Connection)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Recreate),
+            Self::AmbiguousLocalMemberIdentities { .. } => invalid_data(ErrorScope::Store),
+            Self::ConflictingLocalMemberIdentity { .. } => conflicting_state(ErrorScope::Store),
             Self::InvalidGroupId { .. }
             | Self::InvalidRowKey { .. }
             | Self::InvalidStoreSecretKeyId { .. }
@@ -396,27 +398,28 @@ impl SqliteStoreError {
             | Self::InvalidStoredSortKey { .. }
             | Self::StoredUpdateGroupMismatch { .. }
             | Self::StoredUpdateIdMismatch { .. }
-            | Self::StoredDatasetSchemaKeyMismatch { .. } => invalid_data(StoreErrorScope::Record),
+            | Self::StoredDatasetSchemaKeyMismatch { .. } => invalid_data(ErrorScope::Record),
             Self::NilGroupId
             | Self::EmptyGroupMembers
             | Self::MemberCountOverflow { .. }
             | Self::InvalidLocalMemberIndex { .. }
             | Self::InvalidDefaultGroupSecurityMaterial { .. }
             | Self::ActiveVersionMemberCountMismatch { .. }
+            | Self::SubmissionTimestampOutOfRange { .. }
             | Self::LifecycleVersionMemberCountMismatch { .. }
-            | Self::InvalidDatasetRowPatchContext { .. } => contract(StoreErrorScope::Operation),
+            | Self::InvalidDatasetRowPatchContext { .. } => contract(ErrorScope::Operation),
             Self::ConflictingMemberSecurityMaterial { .. }
             | Self::ConflictingGroupMaterial { .. }
             | Self::ConflictingPendingGroupWork { .. }
             | Self::MissingStoredGroup { .. }
             | Self::InvalidDatasetRowStateTransition { .. }
-            | Self::MissingStoredUpdate { .. } => conflicting_state(StoreErrorScope::Record),
+            | Self::MissingStoredUpdate { .. } => conflicting_state(ErrorScope::Record),
         }
     }
 }
 
-impl StoreErrorClassificationSource for SqliteStoreError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for SqliteStoreError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         Some(self.classification())
     }
 }
@@ -489,9 +492,9 @@ const SQLITE_BUSY_SNAPSHOT: i32 = SQLITE_BUSY | (2 << 8);
 const SQLITE_ABORT_ROLLBACK: i32 = SQLITE_ABORT | (2 << 8);
 
 /// Classify one `SQLx` failure without flattening its concrete source.
-fn classify_sqlx(operation: SqliteOperation, source: &sqlx::Error) -> StoreErrorClassification {
+fn classify_sqlx(operation: SqliteOperation, source: &sqlx::Error) -> ErrorClassification {
     match source {
-        sqlx::Error::Configuration(_) => configuration(StoreErrorScope::Store),
+        sqlx::Error::Configuration(_) => configuration(ErrorScope::Store),
         sqlx::Error::InvalidArgument(_)
         | sqlx::Error::RowNotFound
         | sqlx::Error::TypeNotFound { .. }
@@ -504,21 +507,21 @@ fn classify_sqlx(operation: SqliteOperation, source: &sqlx::Error) -> StoreError
         sqlx::Error::Tls(_)
         | sqlx::Error::Protocol(_)
         | sqlx::Error::PoolClosed
-        | sqlx::Error::WorkerCrashed => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Connection)
-            .with_class(StoreErrorClass::Unavailable)
-            .with_resolution(StoreErrorResolution::Recreate),
+        | sqlx::Error::WorkerCrashed => STORE_UNKNOWN
+            .with_scope(ErrorScope::Connection)
+            .with_class(ErrorClass::Unavailable)
+            .with_resolution(ErrorResolution::Recreate),
         sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => {
-            invalid_data(StoreErrorScope::Record)
+            invalid_data(ErrorScope::Record)
         }
-        sqlx::Error::PoolTimedOut => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Connection)
-            .with_class(StoreErrorClass::ConcurrentAccess)
-            .with_resolution(StoreErrorResolution::Retry),
+        sqlx::Error::PoolTimedOut => STORE_UNKNOWN
+            .with_scope(ErrorScope::Connection)
+            .with_class(ErrorClass::ConcurrentAccess)
+            .with_resolution(ErrorResolution::Retry),
         sqlx::Error::InvalidSavePointStatement | sqlx::Error::BeginFailed => {
-            contract(StoreErrorScope::Transaction)
+            contract(ErrorScope::Transaction)
         }
-        _ => StoreErrorClassification::UNKNOWN,
+        _ => STORE_UNKNOWN,
     }
 }
 
@@ -526,132 +529,125 @@ fn classify_sqlx(operation: SqliteOperation, source: &sqlx::Error) -> StoreError
 fn classify_database_error(
     operation: SqliteOperation,
     source: &(dyn sqlx::error::DatabaseError + 'static),
-) -> StoreErrorClassification {
+) -> ErrorClassification {
     let Some(code) = source.code() else {
-        return StoreErrorClassification::UNKNOWN;
+        return STORE_UNKNOWN;
     };
     let Ok(code) = code.parse::<i32>() else {
-        return StoreErrorClassification::UNKNOWN;
+        return STORE_UNKNOWN;
     };
     match code {
         SQLITE_BUSY_SNAPSHOT => {
-            return StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Transaction)
-                .with_class(StoreErrorClass::ConcurrentAccess)
-                .with_resolution(StoreErrorResolution::Retry);
+            return STORE_UNKNOWN
+                .with_scope(ErrorScope::Transaction)
+                .with_class(ErrorClass::ConcurrentAccess)
+                .with_resolution(ErrorResolution::Retry);
         }
         SQLITE_ABORT_ROLLBACK => {
-            return StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Transaction)
-                .with_class(StoreErrorClass::Unavailable)
-                .with_resolution(StoreErrorResolution::Retry);
+            return STORE_UNKNOWN
+                .with_scope(ErrorScope::Transaction)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Retry);
         }
         _ => {}
     }
     match code & SQLITE_PRIMARY_RESULT_MASK {
-        SQLITE_BUSY | SQLITE_LOCKED => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Transaction)
-            .with_class(StoreErrorClass::ConcurrentAccess)
-            .with_resolution(StoreErrorResolution::Retry),
-        SQLITE_ABORT => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Transaction)
-            .with_class(StoreErrorClass::Unavailable),
-        SQLITE_INTERRUPT => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Connection)
-            .with_class(StoreErrorClass::Unavailable)
-            .with_resolution(StoreErrorResolution::WaitForResume),
-        SQLITE_PROTOCOL => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Connection)
-            .with_class(StoreErrorClass::Unavailable)
-            .with_resolution(StoreErrorResolution::Recreate),
-        SQLITE_IOERR => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Environment)
-            .with_class(StoreErrorClass::Unavailable),
-        SQLITE_CORRUPT | SQLITE_FORMAT | SQLITE_NOTADB => invalid_data(StoreErrorScope::Store),
-        SQLITE_FULL | SQLITE_NOMEM => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Environment)
-            .with_class(StoreErrorClass::ResourceExhaustion),
-        SQLITE_TOOBIG => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Operation)
-            .with_class(StoreErrorClass::ResourceExhaustion),
+        SQLITE_BUSY | SQLITE_LOCKED => STORE_UNKNOWN
+            .with_scope(ErrorScope::Transaction)
+            .with_class(ErrorClass::ConcurrentAccess)
+            .with_resolution(ErrorResolution::Retry),
+        SQLITE_ABORT => STORE_UNKNOWN
+            .with_scope(ErrorScope::Transaction)
+            .with_class(ErrorClass::Unavailable),
+        SQLITE_INTERRUPT => STORE_UNKNOWN
+            .with_scope(ErrorScope::Connection)
+            .with_class(ErrorClass::Unavailable)
+            .with_resolution(ErrorResolution::WaitForResume),
+        SQLITE_PROTOCOL => STORE_UNKNOWN
+            .with_scope(ErrorScope::Connection)
+            .with_class(ErrorClass::Unavailable)
+            .with_resolution(ErrorResolution::Recreate),
+        SQLITE_IOERR => STORE_UNKNOWN
+            .with_scope(ErrorScope::Environment)
+            .with_class(ErrorClass::Unavailable),
+        SQLITE_CORRUPT | SQLITE_FORMAT | SQLITE_NOTADB => invalid_data(ErrorScope::Store),
+        SQLITE_FULL | SQLITE_NOMEM => STORE_UNKNOWN
+            .with_scope(ErrorScope::Environment)
+            .with_class(ErrorClass::ResourceExhaustion),
+        SQLITE_TOOBIG => STORE_UNKNOWN
+            .with_scope(ErrorScope::Operation)
+            .with_class(ErrorClass::ResourceExhaustion),
         SQLITE_PERM | SQLITE_READONLY | SQLITE_CANTOPEN | SQLITE_NOLFS | SQLITE_AUTH => {
-            configuration(StoreErrorScope::Store)
+            configuration(ErrorScope::Store)
         }
-        SQLITE_CONSTRAINT => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Operation)
-            .with_class(StoreErrorClass::ConflictingState),
+        SQLITE_CONSTRAINT => STORE_UNKNOWN
+            .with_scope(ErrorScope::Operation)
+            .with_class(ErrorClass::ConflictingState),
         SQLITE_ERROR | SQLITE_INTERNAL | SQLITE_SCHEMA | SQLITE_MISMATCH | SQLITE_MISUSE
         | SQLITE_RANGE => contract(operation.scope()),
-        _ => StoreErrorClassification::UNKNOWN,
+        _ => STORE_UNKNOWN,
     }
 }
 
 /// Classify an operating-system I/O failure raised directly by `SQLx`.
-fn classify_io_error(
-    operation: SqliteOperation,
-    source: &std::io::Error,
-) -> StoreErrorClassification {
+fn classify_io_error(operation: SqliteOperation, source: &std::io::Error) -> ErrorClassification {
     match source.kind() {
-        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => {
-            StoreErrorClassification::UNKNOWN
-                .with_scope(operation.scope())
-                .with_class(StoreErrorClass::Unavailable)
-                .with_resolution(StoreErrorResolution::Retry)
-        }
-        ErrorKind::PermissionDenied => configuration(StoreErrorScope::Environment),
-        _ => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Environment)
-            .with_class(StoreErrorClass::Unavailable),
+        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => STORE_UNKNOWN
+            .with_scope(operation.scope())
+            .with_class(ErrorClass::Unavailable)
+            .with_resolution(ErrorResolution::Retry),
+        ErrorKind::PermissionDenied => configuration(ErrorScope::Environment),
+        _ => STORE_UNKNOWN
+            .with_scope(ErrorScope::Environment)
+            .with_class(ErrorClass::Unavailable),
     }
 }
 
 /// Classify failure to reserve a caller-requested database file.
-fn classify_create_file_error(source: &std::io::Error) -> StoreErrorClassification {
+fn classify_create_file_error(source: &std::io::Error) -> ErrorClassification {
     match source.kind() {
-        ErrorKind::AlreadyExists => conflicting_state(StoreErrorScope::Store),
-        ErrorKind::PermissionDenied => configuration(StoreErrorScope::Environment),
-        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => {
-            StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Environment)
-                .with_class(StoreErrorClass::Unavailable)
-                .with_resolution(StoreErrorResolution::Retry)
-        }
-        _ => StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Environment)
-            .with_class(StoreErrorClass::Unavailable),
+        ErrorKind::AlreadyExists => conflicting_state(ErrorScope::Store),
+        ErrorKind::PermissionDenied => configuration(ErrorScope::Environment),
+        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => STORE_UNKNOWN
+            .with_scope(ErrorScope::Environment)
+            .with_class(ErrorClass::Unavailable)
+            .with_resolution(ErrorResolution::Retry),
+        _ => STORE_UNKNOWN
+            .with_scope(ErrorScope::Environment)
+            .with_class(ErrorClass::Unavailable),
     }
 }
 
 /// Build a configuration classification at the supplied affected scope.
-const fn configuration(scope: StoreErrorScope) -> StoreErrorClassification {
-    StoreErrorClassification::UNKNOWN
+const fn configuration(scope: ErrorScope) -> ErrorClassification {
+    STORE_UNKNOWN
         .with_scope(scope)
-        .with_class(StoreErrorClass::Configuration)
-        .with_resolution(StoreErrorResolution::Reconfigure)
+        .with_class(ErrorClass::Configuration)
+        .with_resolution(ErrorResolution::Reconfigure)
 }
 
 /// Build an invalid-data classification at the supplied affected scope.
-const fn invalid_data(scope: StoreErrorScope) -> StoreErrorClassification {
-    StoreErrorClassification::UNKNOWN
+const fn invalid_data(scope: ErrorScope) -> ErrorClassification {
+    STORE_UNKNOWN
         .with_scope(scope)
-        .with_class(StoreErrorClass::InvalidData)
-        .with_resolution(StoreErrorResolution::Repair)
+        .with_class(ErrorClass::InvalidData)
+        .with_resolution(ErrorResolution::Repair)
 }
 
 /// Build a conflicting-state classification at the supplied affected scope.
-const fn conflicting_state(scope: StoreErrorScope) -> StoreErrorClassification {
-    StoreErrorClassification::UNKNOWN
+const fn conflicting_state(scope: ErrorScope) -> ErrorClassification {
+    STORE_UNKNOWN
         .with_scope(scope)
-        .with_class(StoreErrorClass::ConflictingState)
-        .with_resolution(StoreErrorResolution::ResolveConflict)
+        .with_class(ErrorClass::ConflictingState)
+        .with_resolution(ErrorResolution::Reconcile)
 }
 
 /// Build a persistence-contract classification at the supplied affected scope.
-const fn contract(scope: StoreErrorScope) -> StoreErrorClassification {
-    StoreErrorClassification::UNKNOWN
+const fn contract(scope: ErrorScope) -> ErrorClassification {
+    STORE_UNKNOWN
         .with_scope(scope)
-        .with_class(StoreErrorClass::Contract)
-        .with_resolution(StoreErrorResolution::FixBug)
+        .with_class(ErrorClass::Contract)
+        .with_resolution(ErrorResolution::FixBug)
 }
 
 #[cfg(test)]
@@ -706,10 +702,10 @@ mod tests {
 
     /// Assert all three typed dimensions for one classification.
     fn assert_classification(
-        classification: StoreErrorClassification,
-        scope: StoreErrorScope,
-        class: StoreErrorClass,
-        resolution: StoreErrorResolution,
+        classification: ErrorClassification,
+        scope: ErrorScope,
+        class: ErrorClass,
+        resolution: ErrorResolution,
     ) {
         assert_eq!(classification.scope, scope);
         assert_eq!(classification.class, class);
@@ -724,9 +720,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Transaction,
-            StoreErrorClass::ConcurrentAccess,
-            StoreErrorResolution::Retry,
+            ErrorScope::Transaction,
+            ErrorClass::ConcurrentAccess,
+            ErrorResolution::Retry,
         );
     }
 
@@ -738,9 +734,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Transaction,
-            StoreErrorClass::ConcurrentAccess,
-            StoreErrorResolution::Retry,
+            ErrorScope::Transaction,
+            ErrorClass::ConcurrentAccess,
+            ErrorResolution::Retry,
         );
     }
 
@@ -752,9 +748,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Transaction,
-            StoreErrorClass::ConcurrentAccess,
-            StoreErrorResolution::Retry,
+            ErrorScope::Transaction,
+            ErrorClass::ConcurrentAccess,
+            ErrorResolution::Retry,
         );
     }
 
@@ -766,9 +762,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Transaction,
-            StoreErrorClass::Unavailable,
-            StoreErrorResolution::Retry,
+            ErrorScope::Transaction,
+            ErrorClass::Unavailable,
+            ErrorResolution::Retry,
         );
     }
 
@@ -780,9 +776,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Transaction,
-            StoreErrorClass::Unavailable,
-            StoreErrorResolution::Unknown,
+            ErrorScope::Transaction,
+            ErrorClass::Unavailable,
+            ErrorResolution::Unknown,
         );
     }
 
@@ -794,9 +790,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Connection,
-            StoreErrorClass::Unavailable,
-            StoreErrorResolution::WaitForResume,
+            ErrorScope::Connection,
+            ErrorClass::Unavailable,
+            ErrorResolution::WaitForResume,
         );
     }
 
@@ -809,9 +805,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Connection,
-            StoreErrorClass::ConcurrentAccess,
-            StoreErrorResolution::Retry,
+            ErrorScope::Connection,
+            ErrorClass::ConcurrentAccess,
+            ErrorResolution::Retry,
         );
     }
 
@@ -822,9 +818,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Connection,
-            StoreErrorClass::Unavailable,
-            StoreErrorResolution::Recreate,
+            ErrorScope::Connection,
+            ErrorClass::Unavailable,
+            ErrorResolution::Recreate,
         );
     }
 
@@ -834,9 +830,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Record,
-            StoreErrorClass::InvalidData,
-            StoreErrorResolution::Repair,
+            ErrorScope::Record,
+            ErrorClass::InvalidData,
+            ErrorResolution::Repair,
         );
     }
 
@@ -848,9 +844,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Store,
-            StoreErrorClass::InvalidData,
-            StoreErrorResolution::Repair,
+            ErrorScope::Store,
+            ErrorClass::InvalidData,
+            ErrorResolution::Repair,
         );
     }
 
@@ -864,9 +860,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Store,
-            StoreErrorClass::Configuration,
-            StoreErrorResolution::Reconfigure,
+            ErrorScope::Store,
+            ErrorClass::Configuration,
+            ErrorResolution::Reconfigure,
         );
     }
 
@@ -878,9 +874,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Operation,
-            StoreErrorClass::ConflictingState,
-            StoreErrorResolution::Unknown,
+            ErrorScope::Operation,
+            ErrorClass::ConflictingState,
+            ErrorResolution::Unknown,
         );
     }
 
@@ -890,9 +886,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Operation,
-            StoreErrorClass::Contract,
-            StoreErrorResolution::FixBug,
+            ErrorScope::Operation,
+            ErrorClass::Contract,
+            ErrorResolution::FixBug,
         );
     }
 
@@ -904,9 +900,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Environment,
-            StoreErrorClass::ResourceExhaustion,
-            StoreErrorResolution::Unknown,
+            ErrorScope::Environment,
+            ErrorClass::ResourceExhaustion,
+            ErrorResolution::Unknown,
         );
     }
 
@@ -918,9 +914,9 @@ mod tests {
 
         assert_classification(
             classification,
-            StoreErrorScope::Operation,
-            StoreErrorClass::ResourceExhaustion,
-            StoreErrorResolution::Unknown,
+            ErrorScope::Operation,
+            ErrorClass::ResourceExhaustion,
+            ErrorResolution::Unknown,
         );
     }
 
@@ -934,9 +930,9 @@ mod tests {
 
         assert_classification(
             error.classification(),
-            StoreErrorScope::Transaction,
-            StoreErrorClass::ConcurrentAccess,
-            StoreErrorResolution::Retry,
+            ErrorScope::Transaction,
+            ErrorClass::ConcurrentAccess,
+            ErrorResolution::Retry,
         );
         let StoreError::StoreExternal { source, .. } = &error;
         let preserved = source
@@ -957,6 +953,6 @@ mod tests {
 
         let classification = classify_sqlx(SqliteOperation::ExecuteQuery, &error);
 
-        assert_eq!(classification, StoreErrorClassification::UNKNOWN);
+        assert_eq!(classification, STORE_UNKNOWN);
     }
 }

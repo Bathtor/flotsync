@@ -1,8 +1,11 @@
 //! Application and route-triggered summary request protocol management.
 
-use super::errors::{InboundDeliveryError, InboundFailureAction, SummaryError, inbound, summary};
+use super::{
+    errors::{InboundDeliveryError, InboundFailureAction, inbound},
+    reply_api,
+};
 use crate::{
-    api::{ApiError, Summary, SummaryRequest},
+    api::{Summary, SummaryError, SummaryFailure, SummaryRequest, summary_failure},
     codecs::messages::{
         RuntimeMessage,
         RuntimeMessageDecodeContext,
@@ -42,7 +45,29 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub(super) enum SummaryRequestManagerMessage {
     /// Ask one group member for its current group version vector.
-    RequestSummary(Ask<SummaryRequest, Result<Summary, ApiError>>),
+    RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
+}
+
+/// Validate the requested group and target against current local membership.
+pub(super) fn validate_summary_membership(
+    group_memberships: &dyn SharedGroupMemberships,
+    request: &SummaryRequest,
+) -> Result<(), SummaryFailure> {
+    let memberships = group_memberships.snapshot();
+    let members =
+        memberships
+            .members(&request.group_id)
+            .context(summary_failure::UnknownGroupSnafu {
+                group_id: request.group_id,
+            })?;
+    ensure!(
+        members.contains(&request.target),
+        summary_failure::TargetNotInGroupSnafu {
+            group_id: request.group_id,
+            target: request.target.clone(),
+        }
+    );
+    Ok(())
 }
 
 /// Route-triggered summary operations indexed by semantic target and operation UUID.
@@ -52,7 +77,7 @@ type InternalSummaryRequests = BiHashMap<InternalSummaryRequest, RandomState>;
 struct PendingSummaryRequest {
     group_id: GroupId,
     target: MemberIdentity,
-    promise: KPromise<Result<Summary, ApiError>>,
+    promise: KPromise<Result<Summary, SummaryError>>,
     timeout_timer: ScheduledTimer,
 }
 
@@ -188,37 +213,6 @@ impl SummaryRequestManagerComponent {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn knows_direct_route(&self, peer: &MemberIdentity) -> bool {
         self.available_direct_peers.contains(peer)
-    }
-
-    fn reply_api<T>(
-        &self,
-        promise: KPromise<Result<T, ApiError>>,
-        operation: &'static str,
-        reply: Result<T, ApiError>,
-    ) where
-        T: Send + 'static,
-    {
-        if promise.fulfil(reply).is_err() {
-            warn!(self.log(), "dropping {operation} reply");
-        }
-    }
-
-    fn validate_summary_request(&self, request: &SummaryRequest) -> Result<(), SummaryError> {
-        let memberships = self.group_memberships.snapshot();
-        let members =
-            memberships
-                .members(&request.group_id)
-                .context(summary::UnknownGroupSnafu {
-                    group_id: request.group_id,
-                })?;
-        ensure!(
-            members.contains(&request.target),
-            summary::TargetNotInGroupSnafu {
-                group_id: request.group_id,
-                target: request.target.clone(),
-            }
-        );
-        Ok(())
     }
 
     fn submit_reliable_runtime_message(
@@ -388,9 +382,7 @@ impl SummaryRequestManagerComponent {
                 self.pending_summaries.insert(correlation_id, pending);
             } else {
                 self.cancel_timer(pending.timeout_timer);
-                if pending.promise.fulfil(Ok(summary)).is_err() {
-                    warn!(self.log(), "dropping request_summary reply");
-                }
+                reply_api(self.log(), pending.promise, Ok(summary));
             }
         } else {
             self.fulfil_internal_summary(correlation_id, &summary)?;
@@ -458,16 +450,12 @@ impl SummaryRequestManagerComponent {
             .pending_summaries
             .remove(&correlation_id)
             .whatever_unrecoverable("checked pending summary must still exist")?;
-        if pending
-            .promise
-            .fulfil(Err(ApiError::SummaryTimedOut {
-                group_id: pending.group_id,
-                target: pending.target,
-            }))
-            .is_err()
-        {
-            warn!(self.log(), "dropping request_summary timeout reply");
+        let reply = Err(SummaryFailure::TimedOut {
+            group_id: pending.group_id,
+            target: pending.target,
         }
+        .into());
+        reply_api(self.log(), pending.promise, reply);
         Handled::OK
     }
 
@@ -551,12 +539,11 @@ impl SummaryRequestManagerComponent {
 
     fn handle_request_summary(
         &mut self,
-        ask: Ask<SummaryRequest, Result<Summary, ApiError>>,
+        ask: Ask<SummaryRequest, Result<Summary, SummaryError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
-        if let Err(error) = self.validate_summary_request(&request) {
-            let reply = Err(ApiError::from_store_classification_source(error));
-            self.reply_api(promise, "request_summary", reply);
+        if let Err(error) = validate_summary_membership(self.group_memberships.as_ref(), &request) {
+            reply_api(self.log(), promise, Err(error.into()));
             return Handled::OK;
         }
 
@@ -773,7 +760,7 @@ mod tests {
             }
         }
 
-        fn complete_internal_summary(
+        fn deliver_summary(
             &self,
             group_id: GroupId,
             responder: MemberIdentity,
@@ -791,7 +778,7 @@ mod tests {
                             ),
                         },
                     )
-                    .expect("internal summary completion should preserve manager invariants");
+                    .expect("summary completion should preserve manager invariants");
             });
         }
 
@@ -856,6 +843,51 @@ mod tests {
             } = self;
             shutdown_system_bounded(system, WAIT_TIMEOUT, false);
         }
+    }
+
+    #[test]
+    fn application_summary_accepts_only_a_matching_reply() {
+        let alice = member("alice");
+        let bob = member("bob");
+        let group_id = GroupId(Uuid::from_u128(1));
+        let other_group = GroupId(Uuid::from_u128(2));
+        let memberships = TestGroupMemberships::from_groups([(
+            group_id,
+            group_members([alice.clone(), bob.clone()]),
+        )])
+        .shared();
+        let harness = SummaryRequestManagerHarness::with_request_timeout(
+            alice.clone(),
+            memberships,
+            WAIT_TIMEOUT,
+        );
+        let request = SummaryRequest {
+            group_id,
+            target: bob.clone(),
+        };
+        let reply = harness.manager.actor_ref().ask_with(|promise| {
+            SummaryRequestManagerMessage::RequestSummary(Ask::new(promise, request))
+        });
+        let submitted = harness.receive_summary_request();
+        harness.deliver_summary(group_id, bob.clone(), Uuid::new_v4());
+        harness.deliver_summary(other_group, bob.clone(), submitted.correlation_id);
+        harness.deliver_summary(group_id, alice, submitted.correlation_id);
+        harness.manager.on_definition(|component| {
+            assert!(
+                component
+                    .pending_summaries
+                    .contains_key(&submitted.correlation_id)
+            );
+        });
+
+        harness.deliver_summary(group_id, bob.clone(), submitted.correlation_id);
+        let summary = reply
+            .wait_timeout(WAIT_TIMEOUT)
+            .expect("the matching reply should arrive")
+            .expect("the query should succeed");
+        assert_eq!(summary.group_id, group_id);
+        assert_eq!(summary.responder, bob);
+        harness.shutdown();
     }
 
     #[test]
@@ -980,9 +1012,9 @@ mod tests {
         let first = harness.receive_summary_request();
         assert_eq!(first.message_id, MessageId(first.correlation_id));
         harness.expect_internal_summary_indexed(group_id, bob.clone(), first.correlation_id);
-        harness.complete_internal_summary(group_id, member("carol"), first.correlation_id);
+        harness.deliver_summary(group_id, member("carol"), first.correlation_id);
         harness.expect_internal_summary_indexed(group_id, bob.clone(), first.correlation_id);
-        harness.complete_internal_summary(group_id, bob.clone(), first.correlation_id);
+        harness.deliver_summary(group_id, bob.clone(), first.correlation_id);
 
         harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
             peer: bob.clone(),

@@ -30,12 +30,12 @@ use super::{
     },
 };
 use crate::api::{
+    ErrorClass,
+    ErrorClassification,
+    ErrorClassificationSource,
+    ErrorResolution,
+    ErrorScope,
     PageCursor,
-    StoreErrorClass,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
-    StoreErrorResolution,
-    StoreErrorScope,
     VecPageBatch,
 };
 use bytes::Bytes;
@@ -287,7 +287,7 @@ impl ReliableDeliveryComponent {
         recipient: &MemberIdentity,
         error: DeliverySecurityError,
     ) -> HandlerResult {
-        let store_classification = error.store_error_classification();
+        let store_classification = error.error_classification();
         let retryable = match store_classification {
             Some(classification) => store_failure_can_retry_later(classification),
             None => error.is_retryable(),
@@ -1298,16 +1298,16 @@ type TransportRouteDiscoveryPort = RouteDiscoveryPort<TransportRouteKey>;
 type TransportDiscoveryRouteUpdate = super::contracts::DiscoveryRouteUpdate<TransportRouteKey>;
 
 /// Return whether reliable delivery may repeat already-retained idempotent store work later.
-const fn store_failure_can_retry_later(classification: StoreErrorClassification) -> bool {
+const fn store_failure_can_retry_later(classification: ErrorClassification) -> bool {
     matches!(
         classification.resolution,
-        StoreErrorResolution::Retry | StoreErrorResolution::WaitForResume
+        ErrorResolution::Retry | ErrorResolution::WaitForResume
     )
 }
 
 /// Choose how reliable delivery handles one failed selected-row load.
 const fn selected_load_failure_policy(
-    classification: StoreErrorClassification,
+    classification: ErrorClassification,
 ) -> SelectedLoadFailurePolicy {
     if store_failure_can_retry_later(classification) {
         SelectedLoadFailurePolicy::RetryLater
@@ -1318,9 +1318,9 @@ const fn selected_load_failure_policy(
             classification.resolution
         ),
         (
-            StoreErrorScope::Record,
-            StoreErrorClass::InvalidData,
-            StoreErrorResolution::Repair
+            ErrorScope::Record,
+            ErrorClass::InvalidData,
+            ErrorResolution::Repair
         )
     ) {
         SelectedLoadFailurePolicy::RemoveInvalidRecord

@@ -2,7 +2,32 @@
 
 - Use "durable" only for explicit persistence/crash-survival guarantees. Do not use it as a general synonym for local, stored, applied, persisted, observed, or current state.
 - Do not plan "migrations" of any kind at this point. We are still building up the project. There are no existing deployments or database state or any such thing we need to handle.
-- Do not use the term "arm <timers>". Use "set" or "schedule" or something normal.
+- Avoid “directory” for in-memory collections and query results. Name the items they contain.
+- Avoid “receipt” in names, comments and documentation. Name what the response confirms or
+  returns, such as a group change confirmation, a write acknowledgement or a committed position.
+- Avoid “settle” and its inflections when describing saves. Say which edits must be saved and
+  which acknowledgements must arrive before work can continue.
+- Avoid “retained” and its inflections in names, comments and documentation. Describe the actual
+  ownership, lifetime or data being kept instead.
+- Do not use “evidence” as a vague name for backend data. Name the actual value or operation: the
+  `saved` value, fetched task, backend response, saved base, or write acknowledgement, as applicable.
+- Avoid metaphorical “arm”/“disarm” and their inflections. Describe the action directly, such as
+  enabling failure reporting, completing a guard, or scheduling a timer.
+- Avoid “through” for a boundary. Use “until”, “up to”, or “up to and including” to state
+  whether the boundary itself is included.
+
+## Documentation
+
+- Write item, field and variant documentation in complete sentences with a verb.
+- Write item documentation for a reader with little project context. Start with what the item is or does, then add only the particulars needed to understand or use it correctly.
+- Use precise terms and explain relevant constraints or guarantees.
+- For state fields, explain what the value records and when it changes.
+- For optional fields, explain when the value is absent.
+- State caller obligations explicitly with “must”, “is required to”, or “is expected to”.
+- Explain why the current design is the way it is. Include design history only when it helps future decisions, such as explaining why a tempting alternative failed.
+- Keep documentation concise.
+
+- During review, check that documentation makes sense independently of the development conversation. Verify claims against the implementation and relevant usage.
 
 ## Local Agent Notes
 
@@ -36,14 +61,20 @@
 - Always comment intentionally empty control-flow branches to explain why doing nothing is correct.
 - Prefer `for` and `while`/`while let` over `loop` where possible; seeing the termination condition up front is usually clearer, even when the condition contains a fallible expression such as `while let Some(item) = next_item()?`.
 - When splitting a single-file Rust module into a folder module, move the original module contents to `mod.rs` in the new folder.
+- Keep a type's inherent `impl` blocks in the same file as its definition. Use free functions
+  for operations that belong in a separate module.
 - Avoid nesting `?` into expressions. It's easier to read if they only occur at the end of a line. Refactor the expression into a field where needed.
+- For `Result<(), E>`, match on `Ok(())` and `Err(error)` when both outcomes have explicit
+  handling. Use `if let Err(error)` when success simply falls through, and use `?` or a combinator
+  for direct propagation or transformation.
+- Use `option_when!(condition, value)` to construct an `Option` from a boolean condition.
+  Do not use `bool::then_some`.
 - Document non-public Rust helpers, fields, variants, and local types whenever their role, invariants, lifecycle, or preconditions are non-trivial or non-obvious. Prefer documenting what the item is supposed to do before adding code that explains how it does it.
 - Begin doc comments by describing the attached item's purpose or meaning. Document fields and variants by what they represent. Put relevant invariants, lifecycle details and context afterwards; use ordinary source comments for implementation-only rationale.
 - Document every non-obvious return outcome. For `Option`, state exactly what `Some` and `None` mean; for booleans, state what `true` and `false` mean; for multi-way result types, document every variant. Prefer a named enum when absence or a boolean encodes domain policy, fallback, or failure rather than ordinary optional data or a predicate.
 - Document all modules, even if not public. But especially thoroughly if public.
 - Add loop labels when control flow spans non-trivial nested loops or retries.
 - Only use the early-return-pattern if it reduces branches that are over 5 lines long or 3 nesting levels deep. This includes `let ... else` branches whose `else` returns, continues, or breaks.
-- Prefer `async move {}.boxed()` over `Box::pin(async move {})` and similar for other future creating functions (e.g. `future::ready(_).boxed()` instead of `Box::pin(future::ready(_))`).
 - After imports, place all non-test module declarations before the visibility-based item groups, regardless of module visibility. Keep test modules in the final tests group; cfg-gated test-support helper modules belong with the other module declarations.
 - Prefer the following top-level grouping within Rust files unless there is a strong local reason not to:
     1. public items (`pub`)
@@ -58,13 +89,67 @@
     3. functions
     4. structs/enums, each followed immediately by all associated `impl` blocks
 - Imports should remain at the very top of the file/module/function.
+- Keep Rust `use` declarations contiguous so rustfmt can sort and group them together.
+
+### Match expressions
+
+When a `match` supplies a function or method argument, a constructor argument, or a struct field
+value, bind its result to a named local first. A `match` may appear directly as a binding's
+right-hand side, a return value, a tail expression, or a match arm's body. Prefer at most two
+levels of nested `match` expressions. Treat deeper nesting as a prompt to check readability.
+
+For example, bind the status before passing it to a function or constructor:
+
+```rust
+// Avoid this form.
+send(Outcome::Report(match message {
+    Message::Ready => Status::Ready,
+    Message::Failed => Status::Failed,
+}));
+
+// Name the result first.
+let status = match message {
+    Message::Ready => Status::Ready,
+    Message::Failed => Status::Failed,
+};
+send(Outcome::Report(status));
+```
+
+An outer arm can directly contain another match when the inner decision belongs to that arm:
+
+```rust
+match lifecycle {
+    Lifecycle::Open => match saved_state {
+        Some(state) => state.write_availability(),
+        None => WriteAvailability::Preparing,
+    },
+    Lifecycle::Closed => WriteAvailability::ReadOnly,
+}
+```
+
+### Public dependencies
+
+- Re-export dependencies exposed by a crate's public API as whole crates under `<crate>::deps::<dependency>`, using their Rust crate names and preserving feature and target gates. For dependencies exposed through another crate, follow the re-export path provided by the crate that owns the API.
+- When reviewing new or changed public APIs, check signatures, public fields, type aliases, trait implementations and typed errors for missing dependency re-exports. Report a missing path as a review finding unless an agreed exclusion covers that exposure.
+- Record each agreed exclusion in a source comment beside the exposing crate's `deps` declaration. Name the dependency, the specific public API and the reason for omitting it. Revisit the exclusion if its scope or rationale changes.
+
+### Async and futures
+
+- Prefer boxing futures with `.boxed()`, as in `async move {}.boxed()` and `future::ready(_).boxed()`.
+- Use an eager future when calling the method submits the request. Before returning, dispatch the operation, join one already in progress, or determine an immediate outcome. For example, runtime shutdown closes admission during the call, and an actor request is sent during the call.
+- Use an ordinary Rust future when the caller starts the operation by polling it or when continued polling drives a required step. Runtime loading and store operations are examples.
+- Keep eager observers optional. Polling may receive or translate the outcome. Dropping the observer, even before its first poll, must leave the submitted work able to finish. Leave eager observers and methods returning them free of `#[must_use]`.
 
 ### Snafu
 
 - Use Snafu-derived error types (`#[derive(Snafu)]`) for Rust error enums.
+- Keep `ensure!` conditions free of side effects. Perform mutations in separate statements and
+  check their results in `ensure!`.
 - Represent expected fallback or unavailable evidence with a documented named outcome. Do not collapse malformed or internally inconsistent state into `None` or an ordinary fallback; return a contextual Snafu error instead.
 - Prefer `context(...)` / `with_context(...)` over manual `map_err(...)` when the target error still wraps the original source. Use `with_context(...)` when building the context captures clones, allocations, or other non-trivial work.
-- If the only reason to introduce a new error variant is to differentiate the use-site of an existing variant, prefer adding `location: Location` to the existing variant instead.
+- Prefer a generated Snafu selector when it can express the conversion directly. When several call sites need the same conversion and building the target error requires inspecting the source, prefer a small, named context struct implementing `snafu::IntoError` over a helper function passed to `map_err`. Put caller-supplied information in the context fields and derive source-dependent information in `into_error`. For a one-off conversion, use `.with_context(...)` when the generated selector is sufficient.
+- Use `snafu::Location` to identify the Rust call site of a failure. Use `#[snafu(implicit)]` on location fields in derived errors and capture the caller's location in hand-written selectors and logging helpers.
+- Reserve error variants, stage and operation fields, and diagnostic messages for information that carries meaning beyond the call site.
 - Use `#[snafu(module(...))]` plus module-qualified selector names when otherwise identical selector names would collide. Do not introduce custom selector aliases like `FooBarBazSnafu` just to disambiguate use sites.
 - Keep Snafu variant names generic inside one error enum. Do not bake call-site names like `PublishStoreAccess` into the variant when the enum type or selector module already provides that context.
 - Reserve manual `map_err(...)` for real error translation cases that `context(...)` cannot express cleanly.
@@ -82,7 +167,6 @@
 ### Flotsync
 
 - Any test that binds TCP or UDP sockets must declare its full socket requirement up front via `flotsync_io::test_support::reserve_sockets(...)` or a harness built on top of that broker. Do not bind ad hoc sockets or rely on unmanaged ephemeral ports in parallel tests.
-- Prefer the `option_when` macro over `<cond>.then_some(...)`.
 - For protobuf conversion code, prefer the established `flotsync_messages::proto` traits (`EncodeProto`, `DecodeProto`, contextual decode traits, borrowed view decode traits, and borrowed source adapters) over ad hoc `to_proto`/`from_proto` helpers; call out necessary deviations explicitly for approval.
 
 <!-- BEGIN GITRACK MANAGED INSTRUCTIONS -->

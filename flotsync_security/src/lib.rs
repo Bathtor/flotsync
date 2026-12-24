@@ -1,5 +1,14 @@
 //! Cryptographic building blocks for authenticated encrypted replication frames.
 
+/// Whole-crate re-exports for dependencies exposed by the security API.
+///
+/// With `local-secret-manager` enabled, use `deps::keyring_core::Error` to match
+/// the typed source errors in [`crate::LocalStoreSecretError`].
+pub mod deps {
+    #[cfg(feature = "local-secret-manager")]
+    pub use keyring_core;
+}
+
 pub use error::{ContextMemberRole, Result, SecurityError};
 pub use fingerprint::{KEY_FINGERPRINT_LENGTH, KeyFingerprint, KeyFingerprintParseError};
 #[cfg(any(test, feature = "test-support"))]

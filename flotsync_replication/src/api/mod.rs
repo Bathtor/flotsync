@@ -33,15 +33,18 @@ use std::{
     sync::Arc,
 };
 
+pub mod error_classification;
 mod errors;
 mod ids;
 mod paging;
 pub mod providers;
+mod publication;
 mod row_paging;
 pub mod security;
 pub mod store_error;
 mod update_paging;
 
+pub use error_classification::*;
 pub use errors::*;
 pub use flotsync_data_types::{
     Decode,
@@ -60,6 +63,7 @@ pub use flotsync_data_types::{
 pub use flotsync_security::{LocalStoreSecretProfile, StoreSecretKeyId};
 pub use ids::*;
 pub use paging::*;
+pub use publication::*;
 pub use row_paging::*;
 pub use update_paging::*;
 

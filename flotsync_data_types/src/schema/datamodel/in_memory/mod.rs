@@ -21,7 +21,7 @@ use crate::{
     snapshot::{SnapshotHeader, SnapshotNode, SnapshotNodeRef, SnapshotReadError, SnapshotSink},
     text::{LinearString, linear_diff as linear_string_diff},
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use std::{collections::HashMap, fmt, hash::Hash, marker::PhantomData};
 
@@ -392,7 +392,7 @@ where
                 .ok_or_else(|| InMemoryStateDataError::UnknownField {
                     field_name: field_name.to_owned(),
                 })?;
-        let row = self.row_mut(row_index)?;
+        let row = Self::row_mut(&mut self.rows, row_index)?;
         Ok(&mut row.fields[field_index])
     }
 
@@ -663,11 +663,10 @@ where
     }
 
     fn row_mut(
-        &mut self,
+        rows: &mut [InMemoryStateRow<OperationId>],
         row_index: usize,
     ) -> Result<&mut InMemoryStateRow<OperationId>, InMemoryStateDataError> {
-        self.rows
-            .get_mut(row_index)
+        rows.get_mut(row_index)
             .ok_or(InMemoryStateDataError::UnknownRow { row_index })
     }
 
@@ -675,6 +674,11 @@ where
     ///
     /// The method consumes `self` and only returns an updated instance if the full operation
     /// applies successfully.
+    ///
+    /// A finite-state register retains the higher of its current and incoming schema indices.
+    /// A valid lower or equal target succeeds without changing that field.
+    /// A total-order register keeps the maximum for ascending order or the minimum
+    /// for descending order. A losing or equal target leaves that register unchanged.
     ///
     /// # Errors
     ///
@@ -718,24 +722,20 @@ where
                     }
                 })?;
 
-                let mut indexed_fields = Vec::with_capacity(fields.len());
-                for field in fields {
-                    let field_name = field.field_name.into_owned();
-                    let field_index = self.field_index(field_name.as_str()).ok_or_else(|| {
-                        crate::OperationError::SchemaValue {
-                            source: SchemaValueError::UnknownField {
-                                field_name: field_name.clone(),
-                            },
-                        }
-                    })?;
-                    indexed_fields.push((field_index, field.value));
-                }
-
-                let row = self
-                    .row_mut(row_index)
+                let ordered_schema = self.schema.ordered_schema();
+                let row = Self::row_mut(&mut self.rows, row_index)
                     .context(crate::InMemoryStateDataSnafu)?;
-                for (field_index, operation_value) in indexed_fields {
-                    apply_operation_value(&mut row.fields[field_index], operation_value)?;
+                for field in fields {
+                    let (field_index, schema_field) = ordered_schema
+                        .field_index(&field.field_name)
+                        .and_then(|index| {
+                            ordered_schema.field_at(index).map(|field| (index, field))
+                        })
+                        .with_context(|| super::UnknownFieldSnafu {
+                            field_name: field.field_name.to_string(),
+                        })
+                        .context(crate::SchemaValueSnafu)?;
+                    apply_operation_value(schema_field, &mut row.fields[field_index], field.value)?;
                 }
             }
             RowOperation::Delete { row_id } => {

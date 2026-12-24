@@ -1,5 +1,7 @@
+//! Reconstruction of row state at a historical publication read position.
+
 use super::{
-    errors::{ExactUpdateMismatch, PublishChangesError, ReplayError, publish, replay},
+    errors::{ExactUpdateMismatch, PublishContext, PublishStoreContext, ReplayError, replay},
     in_memory::{
         AppliedLocalOperation,
         LocalDataset,
@@ -16,6 +18,8 @@ use crate::api::{
     DatasetRowStateSlice,
     GroupDatasetSchemaRef,
     GroupSchema,
+    PublicationFailure,
+    PublishGroupFailure,
     ReplicationStoreTransaction,
     ReplicationUpdateFilter,
     ReplicationUpdateRecord,
@@ -51,7 +55,7 @@ impl PublishDatasetState {
         row_id: &RowId,
         row: RowValuesPatch,
         update_id: UpdateId,
-    ) -> Result<Option<AppliedLocalOperation>, PublishChangesError> {
+    ) -> Result<Option<AppliedLocalOperation>, PublicationFailure> {
         let latest_dataset = self
             .latest_datasets
             .get_mut(&row_id.dataset_id)
@@ -70,7 +74,7 @@ impl PublishDatasetState {
         &mut self,
         row_id: &RowId,
         update_id: UpdateId,
-    ) -> Result<AppliedLocalOperation, PublishChangesError> {
+    ) -> Result<AppliedLocalOperation, PublicationFailure> {
         let latest_dataset = self
             .latest_datasets
             .get_mut(&row_id.dataset_id)
@@ -142,11 +146,11 @@ pub(super) async fn load_publish_dataset_state(
     member_count: NonZeroUsize,
     dataset_rows: HashMap<DatasetId, HashSet<RowKey>>,
     read_versions: &VersionVector,
-) -> Result<PublishDatasetState, PublishChangesError> {
+) -> Result<PublishDatasetState, PublicationFailure> {
     let latest_slices =
         load_touched_dataset_slices(transaction, group_schema, group_id, &dataset_rows)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
     let dataset_ids_that_require_replay = latest_slices
         .iter()
         .filter_map(|(dataset_id, slice)| {
@@ -187,6 +191,14 @@ pub(super) async fn load_publish_dataset_state(
     })
 }
 
+/// Report unusable history while keeping internal replay details in the logs.
+#[track_caller]
+fn publish_replay_failure(group_id: GroupId, source: &ReplayError) -> PublicationFailure {
+    let location = snafu::location!();
+    log::error!("Publication replay for group {group_id} failed at {location}: {source:?}");
+    PublishContext::group_failure(group_id, PublishGroupFailure::Replay).build()
+}
+
 /// Reconstruct selected dataset rows at one historical read token.
 ///
 /// Read compact causal positions, then load and apply one selected payload at a time.
@@ -197,26 +209,26 @@ async fn replay_datasets_at_versions(
     group_schema: &GroupSchema,
     target_versions: &VersionVector,
     row_scope: &HashMap<DatasetId, HashSet<RowKey>>,
-) -> Result<HashMap<DatasetId, LocalDataset>, PublishChangesError> {
+) -> Result<HashMap<DatasetId, LocalDataset>, PublicationFailure> {
     let dependencies =
         load_update_dependencies(transaction, group_id, ReplicationUpdateFilter::Applied)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
     let ordered_updates = plan_replay_order(group_id, member_count, dependencies, target_versions)
-        .context(publish::ReplaySnafu)?;
+        .map_err(|source| publish_replay_failure(group_id, &source))?;
     let mut datasets = HashMap::new();
     for scheduled in ordered_updates {
         let update_id = scheduled.update_id;
         let update = transaction
             .load_replication_update(&group_id, update_id)
             .await
-            .context(publish::StoreAccessSnafu)?;
+            .context(PublishStoreContext::new(group_id))?;
         let update = update
             .context(replay::MissingUpdateSnafu {
                 group_id,
                 update_id,
             })
-            .context(publish::ReplaySnafu)?;
+            .map_err(|source| publish_replay_failure(group_id, &source))?;
         if update.group_id != group_id
             || update.update_id != update_id
             || update.read_versions != scheduled.read_versions
@@ -232,10 +244,10 @@ async fn replay_datasets_at_versions(
                 )),
             }
             .fail::<()>()
-            .context(publish::ReplaySnafu)?;
+            .map_err(|source| publish_replay_failure(group_id, &source))?;
         }
         replay_one_update(group_id, group_schema, row_scope, &mut datasets, &update)
-            .context(publish::ReplaySnafu)?;
+            .map_err(|source| publish_replay_failure(group_id, &source))?;
     }
     Ok(datasets)
 }
@@ -284,6 +296,8 @@ fn plan_replay_order(
         })
         .collect::<Vec<_>>();
     updates.sort_by(UpdateDependency::compare_for_replay);
+    // Inline activation snapshots also start at the initial frontier. They
+    // introduce baseline rows without consuming any numbered updates.
     let mut simulated_versions = VersionVector::initial(member_count);
     let mut ordered_updates = Vec::with_capacity(updates.len());
     while let Some(update_index) = find_ready_update_index(&updates, &simulated_versions) {
@@ -291,7 +305,10 @@ fn plan_replay_order(
         simulated_versions.increment_at(update.update_id.node_index as usize);
         ordered_updates.push(update);
     }
-    ensure!(updates.is_empty(), replay::IncompleteSnafu { group_id });
+    ensure!(
+        updates.is_empty() && simulated_versions == *target_versions,
+        replay::IncompleteSnafu { group_id }
+    );
     Ok(ordered_updates)
 }
 

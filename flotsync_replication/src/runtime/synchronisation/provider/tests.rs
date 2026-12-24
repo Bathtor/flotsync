@@ -13,11 +13,17 @@ use super::{
         validate_current_row_slice,
         validate_update_metadata,
     },
+    terminal_startup_failure,
 };
 use crate::{
     api::{
         DatasetId,
         DatasetUpdateRecord,
+        ErrorClass,
+        ErrorClassificationSource as _,
+        ErrorOperation,
+        ErrorResolution,
+        ErrorScope,
         GroupMemberKeys,
         GroupReadToken,
         MemberKeyId,
@@ -26,6 +32,9 @@ use crate::{
         ReplicationStateRowBatch,
         ReplicationStore,
         RowKey,
+        RowProviderError,
+        STORE_UNKNOWN,
+        StoreError,
         current_slice_placeholder_group_security_material,
     },
     test_support::{
@@ -46,6 +55,21 @@ use flotsync_data_types::schema::Schema;
 use flotsync_messages::{codecs::datamodel::OperationCodecError, datamodel::SchemaOperation};
 use std::{collections::HashSet, num::NonZeroUsize, sync::Arc};
 use uuid::Uuid;
+
+#[test]
+fn terminal_startup_failure_preserves_store_repair_prerequisite() {
+    let classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Record)
+        .with_class(ErrorClass::InvalidData)
+        .with_resolution(ErrorResolution::Repair);
+    let source = StoreError::new(classification, std::io::Error::other("invalid record"));
+    let error = RowProviderError::from_store_error(source);
+    let error = terminal_startup_failure(error, ErrorOperation::ReadRows);
+    assert_eq!(
+        error.error_classification(),
+        Some(classification.with_operation(ErrorOperation::ReadRows))
+    );
+}
 
 /// Build one incremental candidate with a single current producer update.
 fn incremental_candidate() -> IncrementalCandidate {

@@ -16,7 +16,7 @@ use flotsync_replication::{
     RowKey,
     SnapshotRef,
     security::{KnownMemberKeyReport, KnownMemberReport, MemberKeyTrustReport},
-    test_support::{data_change_read_position, replication_group_snapshot},
+    test_support::{data_change_read_position, group_read_token, replication_group_snapshot},
 };
 use indoc::indoc;
 use std::{io::Cursor, sync::Mutex};
@@ -177,6 +177,7 @@ fn known_member_reference_sorts_members_and_fingerprints_at_the_ui_boundary() {
                 member_id: bob.clone(),
                 keys: vec![KnownMemberKeyReport {
                     fingerprint: low_fingerprint,
+                    globally_blocked: false,
                     trust: MemberKeyTrustReport {
                         has_local_explicit_trust: false,
                     },
@@ -187,12 +188,14 @@ fn known_member_reference_sorts_members_and_fingerprints_at_the_ui_boundary() {
                 keys: vec![
                     KnownMemberKeyReport {
                         fingerprint: high_fingerprint,
+                        globally_blocked: false,
                         trust: MemberKeyTrustReport {
                             has_local_explicit_trust: false,
                         },
                     },
                     KnownMemberKeyReport {
                         fingerprint: low_fingerprint,
+                        globally_blocked: false,
                         trust: MemberKeyTrustReport {
                             has_local_explicit_trust: false,
                         },
@@ -313,6 +316,32 @@ fn listener_queues_group_invitations_without_deciding_them() {
 }
 
 #[test]
+fn recording_invitation_acceptance_proceeds_without_a_reply_observer() {
+    let (listener, receivers) = ChecklistListener::pair();
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let token = group_read_token(GroupId::new_random(), 0);
+    let responder: Box<dyn GroupInvitationResponder> = Box::new(RecordingInvitationResponder {
+        decisions: decisions.clone(),
+        accepted_event: Some(AcceptedListenerEvent {
+            read_position: data_change_read_position(DataChangeLineage::GroupIntroduced, token),
+            listener,
+            changes: Vec::new(),
+        }),
+    });
+
+    responder.accept();
+
+    receivers
+        .events
+        .try_recv()
+        .expect("activation event should be queued");
+    assert_eq!(
+        *decisions.lock().expect("decision lock should be available"),
+        vec![RecordedInvitationDecision::Accepted]
+    );
+}
+
+#[test]
 fn creation_handler_uses_injected_prompts_refreshes_groups_and_keeps_default_clear() {
     let member = MemberIdentity::from_array(["alice"]);
     let fixture = load_test_runtime_with_groups(&member, std::iter::empty());
@@ -395,7 +424,7 @@ fn invitation_accept_handler_applies_listener_rows_and_keeps_the_default() {
                     decisions: decisions.clone(),
                     accepted_event: Some(AcceptedListenerEvent {
                         read_position: data_change_read_position(
-                            DataChangeLineage::Update,
+                            DataChangeLineage::GroupIntroduced,
                             read_token,
                         ),
                         listener: fixture.listener.clone(),

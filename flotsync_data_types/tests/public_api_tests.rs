@@ -1,24 +1,33 @@
 use flotsync_data_types::{
     DataOperation,
+    NULL,
     OperationError,
     OperationOutcome,
+    RowValueRead,
     RowValues,
     Schema,
     TableOperations,
+    deps::jiff::civil::Date,
     initial_values,
     schema::{
+        ArrayType,
+        BasicDataType,
         Direction,
         Field,
+        NullableBasicDataType,
         PrimitiveType,
         datamodel::{
+            BasicValue,
+            DataModelValueError,
             InMemoryStateData,
+            NullableBasicValue,
             OperationValue,
             RowOperation,
             RowRecord,
             SchemaSource,
             SchemaValueError,
         },
-        values::PrimitiveValueArray,
+        values::{NullablePrimitiveValue, PrimitiveValue, PrimitiveValueArray},
     },
     update_values,
 };
@@ -45,6 +54,111 @@ fn expect_applied<T>(outcome: OperationOutcome<T>) -> T {
     match outcome {
         OperationOutcome::Applied(operation) => operation,
         OperationOutcome::NoChanges => panic!("expected an applied operation"),
+    }
+}
+
+#[test]
+fn latest_value_wins_updates_preserve_payload_types() {
+    let array_type = |element_type| BasicDataType::Array(Box::new(ArrayType { element_type }));
+    let cases = [
+        (
+            BasicDataType::Primitive(PrimitiveType::Timestamp),
+            PrimitiveValue::Timestamp(1).into(),
+            PrimitiveValue::Timestamp(2).into(),
+        ),
+        (
+            BasicDataType::Primitive(PrimitiveType::Binary),
+            PrimitiveValue::Binary(vec![1]).into(),
+            PrimitiveValue::Binary(vec![2]).into(),
+        ),
+        (
+            array_type(PrimitiveType::Timestamp),
+            NullableBasicValue::Value(BasicValue::Array(PrimitiveValueArray::Timestamp(vec![1]))),
+            NullableBasicValue::Value(BasicValue::Array(PrimitiveValueArray::Timestamp(vec![2]))),
+        ),
+        (
+            BasicDataType::Primitive(PrimitiveType::Int),
+            PrimitiveValue::Int(1).into(),
+            PrimitiveValue::Int(2).into(),
+        ),
+        (
+            array_type(PrimitiveType::Byte),
+            vec![1u8].into(),
+            vec![2u8].into(),
+        ),
+        (
+            array_type(PrimitiveType::Int),
+            vec![1i64].into(),
+            vec![2i64].into(),
+        ),
+    ];
+
+    for (basic_type, initial, target) in cases {
+        assert_latest_value_wins_update(
+            NullableBasicDataType::NonNull(basic_type.clone()),
+            &initial,
+            &target,
+        );
+        assert_latest_value_wins_update(
+            NullableBasicDataType::Nullable(basic_type),
+            &NullableBasicValue::Null,
+            &target,
+        );
+    }
+}
+
+/// Checks the generated update, both replicas' projections and a repeated target.
+fn assert_latest_value_wins_update(
+    data_type: NullableBasicDataType,
+    initial: &NullableBasicValue,
+    target: &NullableBasicValue,
+) {
+    let assert_projection = |data: &InMemoryStateData<RowId, OperationId>,
+                             expected: &NullableBasicValue| {
+        let row = data.get_row(&1).unwrap();
+        assert_eq!(row.get_value("value").unwrap().as_ref(), expected.as_ref());
+    };
+
+    let schema = Arc::new(Schema::from_fields([Field::latest_value_wins(
+        "value", data_type,
+    )]));
+    let field = &schema["value"];
+    let mut local = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    let insert = local
+        .insert_row(0, 1, initial_values! { field => initial.clone() })
+        .unwrap()
+        .into_owned();
+    let replica = InMemoryStateData::<RowId, OperationId>::new(schema.clone())
+        .apply_schema_operation(insert)
+        .unwrap();
+    for data in [&local, &replica] {
+        assert_projection(data, initial);
+    }
+
+    let update = expect_applied(
+        local
+            .modify_row(1, 1, update_values! { field => target.clone() })
+            .unwrap(),
+    )
+    .into_owned();
+    let RowOperation::Update { row_id, fields } = &update.operation else {
+        panic!("expected row update");
+    };
+    assert_eq!(*row_id, 1);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].field_name, "value");
+    assert_matches!(
+        &fields[0].value,
+        OperationValue::LatestValueWins(operation) if &operation.value == target
+    );
+
+    let mut replica = replica.apply_schema_operation(update).unwrap();
+    for data in [&mut local, &mut replica] {
+        assert_projection(data, target);
+        let repeat = data
+            .modify_row(2, 1, update_values! { field => target.clone() })
+            .unwrap();
+        assert_matches!(repeat, OperationOutcome::NoChanges);
     }
 }
 
@@ -158,7 +272,7 @@ fn table_operations_insert_modify_and_delete_rows() {
                     schema["title"] => "hello world",
                     schema["numbers"] => vec![3i64, 5],
                     schema["counter"] => 9u64,
-                    schema["priority"] => 2u64,
+                    schema["priority"] => 9u64,
                 },
             )
             .unwrap();
@@ -184,7 +298,7 @@ fn table_operations_insert_modify_and_delete_rows() {
         assert_eq!(title_value.as_ref(), "hello world");
         assert_eq!(number_values.as_ref(), &[3, 5]);
         assert_eq!(*counter_value, 9);
-        assert_eq!(*priority_value, 2);
+        assert_eq!(*priority_value, 9);
     }
 
     let delete = data.delete_row(13, 1).unwrap();
@@ -202,6 +316,299 @@ fn table_operations_insert_modify_and_delete_rows() {
         },
     );
     assert_matches!(deleted_update, Err(OperationError::ModifyDeletedRow { .. }));
+}
+
+#[test]
+fn date_registers_and_lists_accept_and_return_civil_dates() {
+    let schema = Schema::from_fields([
+        Field::total_order_register("due", PrimitiveType::Date, Direction::Ascending),
+        Field::linear_list("dates", PrimitiveType::Date),
+    ]);
+    let due = &schema["due"];
+    let dates = &schema["dates"];
+    let leap_day = Date::new(2024, 2, 29).unwrap();
+    let history = vec![Date::MIN, leap_day, Date::MAX];
+    let mut base = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    base.insert_row(
+        0,
+        1,
+        initial_values! { due => Date::MIN, dates => history.clone() },
+    )
+    .unwrap();
+    let update = expect_applied(
+        base.clone()
+            .modify_row(1, 1, update_values! { due => leap_day })
+            .unwrap(),
+    )
+    .into_owned();
+    expect_applied(
+        base.modify_row(2, 1, update_values! { due => Date::MAX })
+            .unwrap(),
+    );
+    let latest = base.apply_schema_operation(update).unwrap();
+    let row = latest.get_row(&1).unwrap();
+
+    assert_eq!(*due.get_value::<_, Date>(&row).unwrap(), Date::MAX);
+    assert_eq!(
+        dates.get_value::<_, [Date]>(&row).unwrap().as_ref(),
+        history
+    );
+    assert_eq!(
+        PrimitiveValue::Date(Date::new(-1, 12, 31).unwrap()).to_string(),
+        "-000001-12-31"
+    );
+}
+
+#[test]
+fn total_order_register_merges_competing_writes_in_either_delivery_order() {
+    for (direction, initial, losing, winning) in [
+        (Direction::Ascending, 1u64, 2u64, 9u64),
+        (Direction::Descending, 10, 9, 2),
+    ] {
+        let schema = Arc::new(Schema::from_fields([
+            Field::total_order_register("priority", PrimitiveType::UInt, direction.clone()),
+            Field::linear_string("title"),
+        ]));
+        let priority = &schema["priority"];
+        let title = &schema["title"];
+        let mut base = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+        base.insert_row(
+            0,
+            1,
+            initial_values! { priority => initial, title => "original" },
+        )
+        .expect("initial row should insert");
+
+        let mut losing_writer = base.clone();
+        let losing_operation = expect_applied(
+            losing_writer
+                .modify_row(
+                    1,
+                    1,
+                    update_values! { priority => losing, title => "edited" },
+                )
+                .expect("both field changes should apply against the base"),
+        )
+        .into_owned();
+        let mut winning_writer = base.clone();
+        let winning_operation = expect_applied(
+            winning_writer
+                .modify_row(2, 1, update_values! { priority => winning })
+                .expect("the winning target should advance the register"),
+        )
+        .into_owned();
+
+        for (first, second) in [
+            (&losing_operation, &winning_operation),
+            (&winning_operation, &losing_operation),
+        ] {
+            let replica = base
+                .clone()
+                .apply_schema_operation(first.clone())
+                .expect("first update should apply")
+                .apply_schema_operation(second.clone())
+                .expect("second update should apply, including sibling changes");
+            let row = replica.get_row(&1).expect("replica should have the row");
+            assert_eq!(*priority.get_value::<_, u64>(&row).unwrap(), winning);
+            assert_eq!(title.get_value::<_, str>(&row).unwrap().as_ref(), "edited");
+        }
+
+        let before = winning_writer.clone();
+        let error = winning_writer
+            .modify_row(
+                3,
+                1,
+                update_values! { priority => losing, title => "rejected" },
+            )
+            .expect_err("a losing local target must reject the entire row update");
+        assert_matches!(
+            &error,
+            OperationError::LosingTotalOrderRegisterWrite {
+                field_name, direction: error_direction, current_value, target_value,
+            } if field_name == "priority" && *error_direction == direction
+                && **current_value == PrimitiveValue::UInt(winning)
+                && **target_value == PrimitiveValue::UInt(losing)
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Field 'priority' cannot change from {winning} to {losing} in {direction} order."
+            )
+        );
+        assert_eq!(winning_writer, before);
+        assert_matches!(
+            winning_writer
+                .modify_row(4, 1, update_values! { priority => winning })
+                .expect("an equal target should succeed"),
+            OperationOutcome::NoChanges
+        );
+    }
+}
+
+#[test]
+fn finite_state_register_does_not_move_backwards_on_local_update() {
+    let field = Field::finite_state_register("completed", [false, true])
+        .expect("boolean states should define a valid register");
+    let schema = Arc::new(Schema::from_fields([field, Field::linear_string("title")]));
+    let mut data = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    let field = &schema["completed"];
+    let title = &schema["title"];
+
+    data.insert_row(
+        0,
+        1,
+        initial_values! { field => false, title => "original" },
+    )
+    .expect("initial state should insert");
+    let forward = data
+        .modify_row(1, 1, update_values! { field => true })
+        .expect("forward transition should succeed");
+    assert_matches!(forward, OperationOutcome::Applied(_));
+
+    let before = data.clone();
+    let reverse = data.modify_row(2, 1, update_values! { field => false, title => "rejected" });
+    assert_matches!(
+        reverse,
+        Err(OperationError::BackwardFiniteStateTransition {
+            field_name,
+            current_index: 1,
+            target_index: 0,
+            current_value,
+            target_value,
+        }) if field_name == "completed"
+            && *current_value == NullablePrimitiveValue::Value(PrimitiveValue::Boolean(true))
+            && *target_value == NullablePrimitiveValue::Value(PrimitiveValue::Boolean(false))
+    );
+    assert_eq!(
+        data, before,
+        "the rejected update must leave all fields unchanged"
+    );
+
+    let repeat = data
+        .modify_row(3, 1, update_values! { field => true })
+        .expect("writing the current state should succeed");
+    assert_matches!(repeat, OperationOutcome::NoChanges);
+}
+
+#[test]
+fn finite_state_register_rejects_an_undeclared_local_target() {
+    let field = Field::finite_state_register("status", ["open", "closed"])
+        .expect("string states should define a valid register");
+    let schema = Arc::new(Schema::from_fields([field]));
+    let mut data = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    let status = &schema["status"];
+    data.insert_row(0, 1, initial_values! { status => "open" })
+        .expect("declared initial state should insert");
+
+    let unknown = data.modify_row(1, 1, update_values! { status => "missing" });
+    assert_matches!(
+        unknown,
+        Err(OperationError::SchemaValue {
+            source: SchemaValueError::InvalidOperationFieldValue {
+                field_name,
+                source: DataModelValueError::FiniteStateValueNotInSchema,
+            },
+        }) if field_name == "status"
+    );
+    let row = data.get_row(&1).expect("row should still exist");
+    assert_eq!(
+        status
+            .get_value::<_, str>(&row)
+            .expect("state should be readable")
+            .as_ref(),
+        "open"
+    );
+}
+
+#[test]
+fn finite_state_register_merges_nullable_targets_by_schema_order() {
+    let status = Field::finite_state_register("status", ["zulu".into(), NULL, "alpha".into()])
+        .expect("status should define unique states");
+    let schema = Arc::new(Schema::from_fields([status, Field::linear_string("title")]));
+    let status = &schema["status"];
+    let title = &schema["title"];
+    let mut base = InMemoryStateData::<RowId, OperationId>::new(schema.clone());
+    base.insert_row(
+        0,
+        1,
+        initial_values! { status => "zulu", title => "original" },
+    )
+    .expect("initial row should insert");
+
+    let mut lower_writer = base.clone();
+    let lower = expect_applied(
+        lower_writer
+            .modify_row(1, 1, update_values! { status => None::<&str> })
+            .expect("NULL follows zulu in schema order"),
+    )
+    .into_owned();
+    let mut higher_writer = base.clone();
+    let higher = expect_applied(
+        higher_writer
+            .modify_row(2, 1, update_values! { status => "alpha" })
+            .expect("alpha should follow zulu in schema order"),
+    )
+    .into_owned();
+    let lower_replica = base
+        .clone()
+        .apply_schema_operation(lower.clone())
+        .expect("NULL should advance the initial state");
+    let lower_row = lower_replica.get_row(&1).expect("replica row should exist");
+    assert_eq!(
+        status
+            .get_nullable_value::<_, str>(&lower_row)
+            .expect("replica status should be readable"),
+        None,
+        "the replica should store NULL after applying the lower operation"
+    );
+    assert_eq!(lower_replica, lower_writer);
+
+    for (first, second) in [(&lower, &higher), (&higher, &lower)] {
+        let replica = base
+            .clone()
+            .apply_schema_operation(first.clone())
+            .expect("first concurrent operation should apply")
+            .apply_schema_operation(second.clone())
+            .expect("second concurrent operation should apply");
+        assert_eq!(replica, higher_writer);
+
+        let repeated_lower = replica
+            .apply_schema_operation(lower.clone())
+            .expect("repeating a lower operation should succeed");
+        assert_eq!(repeated_lower, higher_writer);
+        let repeated_higher = repeated_lower
+            .apply_schema_operation(higher.clone())
+            .expect("repeating the winning operation should succeed");
+        assert_eq!(repeated_higher, higher_writer);
+    }
+
+    let mixed = expect_applied(
+        base.modify_row(
+            3,
+            1,
+            update_values! { status => None::<&str>, title => "also changed" },
+        )
+        .expect("mixed operation should be valid against the base"),
+    )
+    .into_owned();
+    let merged = higher_writer
+        .apply_schema_operation(mixed)
+        .expect("a lower target should not prevent its sibling field from applying");
+    let row = merged.get_row(&1).expect("merged row should exist");
+    assert_eq!(
+        status
+            .get_value::<_, str>(&row)
+            .expect("status should be readable")
+            .as_ref(),
+        "alpha"
+    );
+    assert_eq!(
+        title
+            .get_value::<_, str>(&row)
+            .expect("title should be readable")
+            .as_ref(),
+        "also changed"
+    );
 }
 
 #[test]
@@ -337,7 +744,7 @@ fn insert_row_uses_schema_defaults_for_omitted_fields() {
     let RowOperation::Insert { snapshot, .. } = operation.operation else {
         panic!("insert operation must carry a row snapshot");
     };
-    assert_eq!(snapshot.into_owned_fields().len(), schema.columns.len());
+    assert_eq!(snapshot.into_owned_fields().len(), schema.columns().len());
 }
 
 #[test]

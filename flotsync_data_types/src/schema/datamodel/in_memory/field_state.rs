@@ -164,7 +164,7 @@ pub enum LinearLatestValueWinsState<OperationId> {
     Float(LinearLatestValueWins<IdWithIndex<OperationId>, OrderedFloat<f64>>),
     Boolean(LinearLatestValueWins<IdWithIndex<OperationId>, bool>),
     Binary(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<u8>>),
-    Date(LinearLatestValueWins<IdWithIndex<OperationId>, NaiveDate>),
+    Date(LinearLatestValueWins<IdWithIndex<OperationId>, Date>),
     Timestamp(LinearLatestValueWins<IdWithIndex<OperationId>, UnixTimestamp>),
     StringArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<String>>),
     UIntArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<u64>>),
@@ -173,7 +173,7 @@ pub enum LinearLatestValueWinsState<OperationId> {
     FloatArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<OrderedFloat<f64>>>),
     BooleanArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<bool>>),
     BinaryArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<Vec<u8>>>),
-    DateArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<NaiveDate>>),
+    DateArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<Date>>),
     TimestampArray(LinearLatestValueWins<IdWithIndex<OperationId>, Vec<UnixTimestamp>>),
     NullableString(LinearLatestValueWins<IdWithIndex<OperationId>, Option<String>>),
     NullableUInt(LinearLatestValueWins<IdWithIndex<OperationId>, Option<u64>>),
@@ -182,7 +182,7 @@ pub enum LinearLatestValueWinsState<OperationId> {
     NullableFloat(LinearLatestValueWins<IdWithIndex<OperationId>, Option<OrderedFloat<f64>>>),
     NullableBoolean(LinearLatestValueWins<IdWithIndex<OperationId>, Option<bool>>),
     NullableBinary(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<u8>>>),
-    NullableDate(LinearLatestValueWins<IdWithIndex<OperationId>, Option<NaiveDate>>),
+    NullableDate(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Date>>),
     NullableTimestamp(LinearLatestValueWins<IdWithIndex<OperationId>, Option<UnixTimestamp>>),
     NullableStringArray(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<String>>>),
     NullableUIntArray(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<u64>>>),
@@ -193,7 +193,7 @@ pub enum LinearLatestValueWinsState<OperationId> {
     ),
     NullableBooleanArray(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<bool>>>),
     NullableBinaryArray(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<Vec<u8>>>>),
-    NullableDateArray(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<NaiveDate>>>),
+    NullableDateArray(LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<Date>>>),
     NullableTimestampArray(
         LinearLatestValueWins<IdWithIndex<OperationId>, Option<Vec<UnixTimestamp>>>,
     ),
@@ -614,12 +614,11 @@ impl<OperationId> LinearLatestValueWinsState<OperationId> {
                 value.encode_snapshot(&mut adapter)
             }
             Self::Date(value) => {
-                let mut adapter =
-                    LatestValueWinsSnapshotSinkAdapter::new(sink, |value: &NaiveDate| {
-                        NullableBasicValueRef::Value(BasicValueRef::Primitive(
-                            PrimitiveValueRef::Date(*value),
-                        ))
-                    });
+                let mut adapter = LatestValueWinsSnapshotSinkAdapter::new(sink, |value: &Date| {
+                    NullableBasicValueRef::Value(BasicValueRef::Primitive(PrimitiveValueRef::Date(
+                        *value,
+                    )))
+                });
                 value.encode_snapshot(&mut adapter)
             }
             Self::Timestamp(value) => {
@@ -698,7 +697,7 @@ impl<OperationId> LinearLatestValueWinsState<OperationId> {
             }
             Self::DateArray(value) => {
                 let mut adapter =
-                    LatestValueWinsSnapshotSinkAdapter::new(sink, |value: &Vec<NaiveDate>| {
+                    LatestValueWinsSnapshotSinkAdapter::new(sink, |value: &Vec<Date>| {
                         NullableBasicValueRef::Value(BasicValueRef::Array(
                             PrimitiveValueArrayRef::Date(value.as_slice()),
                         ))
@@ -799,15 +798,15 @@ impl<OperationId> LinearLatestValueWinsState<OperationId> {
                 value.encode_snapshot(&mut adapter)
             }
             Self::NullableDate(value) => {
-                let mut adapter =
-                    LatestValueWinsSnapshotSinkAdapter::new(sink, |value: &Option<NaiveDate>| {
-                        match value {
-                            Some(value) => NullableBasicValueRef::Value(BasicValueRef::Primitive(
-                                PrimitiveValueRef::Date(*value),
-                            )),
-                            None => NullableBasicValueRef::Null,
-                        }
-                    });
+                let mut adapter = LatestValueWinsSnapshotSinkAdapter::new(
+                    sink,
+                    |value: &Option<Date>| match value {
+                        Some(value) => NullableBasicValueRef::Value(BasicValueRef::Primitive(
+                            PrimitiveValueRef::Date(*value),
+                        )),
+                        None => NullableBasicValueRef::Null,
+                    },
+                );
                 value.encode_snapshot(&mut adapter)
             }
             Self::NullableTimestamp(value) => {
@@ -907,15 +906,15 @@ impl<OperationId> LinearLatestValueWinsState<OperationId> {
                 value.encode_snapshot(&mut adapter)
             }
             Self::NullableDateArray(value) => {
-                let mut adapter = LatestValueWinsSnapshotSinkAdapter::new(
-                    sink,
-                    |value: &Option<Vec<NaiveDate>>| match value {
-                        Some(value) => NullableBasicValueRef::Value(BasicValueRef::Array(
-                            PrimitiveValueArrayRef::Date(value.as_slice()),
-                        )),
-                        None => NullableBasicValueRef::Null,
-                    },
-                );
+                let mut adapter =
+                    LatestValueWinsSnapshotSinkAdapter::new(sink, |value: &Option<Vec<Date>>| {
+                        match value {
+                            Some(value) => NullableBasicValueRef::Value(BasicValueRef::Array(
+                                PrimitiveValueArrayRef::Date(value.as_slice()),
+                            )),
+                            None => NullableBasicValueRef::Null,
+                        }
+                    });
                 value.encode_snapshot(&mut adapter)
             }
             Self::NullableTimestampArray(value) => {
@@ -944,7 +943,7 @@ pub enum LinearListState<OperationId> {
     Float(LinearList<OperationId, OrderedFloat<f64>>),
     Boolean(LinearList<OperationId, bool>),
     Binary(LinearList<OperationId, Vec<u8>>),
-    Date(LinearList<OperationId, NaiveDate>),
+    Date(LinearList<OperationId, Date>),
     Timestamp(LinearList<OperationId, UnixTimestamp>),
 }
 impl<OperationId> LinearListState<OperationId> {
@@ -1039,10 +1038,9 @@ impl<OperationId> LinearListState<OperationId> {
                 value.encode_snapshot(&mut adapter)
             }
             Self::Date(value) => {
-                let mut adapter =
-                    LinearListSnapshotSinkAdapter::new(sink, |value: &[NaiveDate]| {
-                        PrimitiveValueArrayRef::Date(value)
-                    });
+                let mut adapter = LinearListSnapshotSinkAdapter::new(sink, |value: &[Date]| {
+                    PrimitiveValueArrayRef::Date(value)
+                });
                 value.encode_snapshot(&mut adapter)
             }
             Self::Timestamp(value) => {

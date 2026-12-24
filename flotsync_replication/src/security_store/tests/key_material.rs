@@ -34,10 +34,14 @@ fn security_store_denies_observed_member_public_keys_without_trust_evidence() {
 
     assert!(matches!(
         error,
-        SecurityStoreError::NoPermittedMemberPublicKeys {
-            denial_reasons,
-            ..
-        } if denial_reasons.contains(&PermissionDenialReason::MissingTrustEvidence)
+        SecurityStoreError::PermittedKeySelection {
+            source: PermittedKeySelectionFailure::NoPermittedKey {
+                member_id,
+                authority_scope: AuthorityScope::ReplicationRuntime,
+                denial_reasons,
+            }
+        } if member_id == record.key_id.member_id
+            && denial_reasons.contains(&PermissionDenialReason::MissingTrustEvidence)
     ));
 }
 
@@ -130,9 +134,8 @@ fn security_store_denies_globally_blocked_fingerprint() {
 
     assert!(matches!(
         error,
-        SecurityStoreError::NoPermittedMemberPublicKeys {
-            denial_reasons,
-            ..
+        SecurityStoreError::PermittedKeySelection {
+            source: PermittedKeySelectionFailure::NoPermittedKey { denial_reasons, .. }
         } if denial_reasons.contains(&PermissionDenialReason::FingerprintBlocked)
     ));
 }
@@ -226,10 +229,12 @@ fn security_store_rejects_ambiguous_permitted_member_keys() {
 
     assert!(matches!(
         error,
-        SecurityStoreError::AmbiguousPermittedMemberPublicKeys {
-            member_id: error_member,
-            permitted_count: 2,
-            ..
+        SecurityStoreError::PermittedKeySelection {
+            source: PermittedKeySelectionFailure::AmbiguousPermittedKeys {
+                member_id: error_member,
+                authority_scope: AuthorityScope::ReplicationRuntime,
+                permitted_count: 2,
+            }
         } if error_member == member_id
     ));
 }

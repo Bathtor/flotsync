@@ -525,7 +525,7 @@ define_nullable_basic_converters!(
 define_nullable_basic_converters!(
     decode_required_date,
     decode_optional_date,
-    NaiveDate,
+    Date,
     BasicValue::Primitive(PrimitiveValue::Date(value)) => value
 );
 define_nullable_basic_converters!(
@@ -579,7 +579,7 @@ define_nullable_basic_converters!(
 define_nullable_basic_converters!(
     decode_required_date_array,
     decode_optional_date_array,
-    Vec<NaiveDate>,
+    Vec<Date>,
     BasicValue::Array(PrimitiveValueArray::Date(value)) => value
 );
 define_nullable_basic_converters!(
@@ -664,7 +664,7 @@ pub(super) fn decode_list_binary(
 }
 pub(super) fn decode_list_date(
     value: PrimitiveValueArray,
-) -> Result<Vec<NaiveDate>, DataModelValueError> {
+) -> Result<Vec<Date>, DataModelValueError> {
     match value {
         PrimitiveValueArray::Date(value) => Ok(value),
         actual => Err(DataModelValueError::PrimitiveTypeMismatch {

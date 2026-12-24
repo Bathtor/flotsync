@@ -6,7 +6,7 @@ use super::host::DeliveryRuntimeHostTestSupportExt;
 use super::host::{DeliveryRuntimeHostTestExt, RuntimeHostTestSupport};
 use super::{
     ReplicationRuntimeMessage,
-    host::{DeliveryRuntimeHost, DeliveryRuntimeHostPrepareArgs},
+    host::{DeliveryRuntimeHost, DeliveryRuntimeHostPrepareArgs, RuntimeHostError},
     store_security_validation::{
         load_security_error_from_local_member,
         load_security_error_from_runtime,
@@ -25,17 +25,28 @@ use super::{
 use crate::{
     api::{
         ApiError,
+        ApiOperationFailure,
         ApiResult,
         ApplicationReadToken,
         ApplicationSchemas,
+        ChangeGroupMembershipError,
         ChangeGroupMembershipRequest,
+        CreateGroupError,
         CreateGroupRequest,
+        ErrorClass,
+        ErrorClassification,
+        ErrorOperation,
+        ErrorResolution,
+        ErrorScope,
         FlotsyncDiagnostics,
         GroupReadToken,
         LoadError,
+        MemberKeyId,
         MigrationId,
         PublishChangesRequest,
+        PublishError,
         PublishReceipt,
+        RECONCILE_PUBLICATION_REQUEST,
         ReplicationApi,
         ReplicationConfig,
         ReplicationEventListener,
@@ -45,19 +56,27 @@ use crate::{
         RouteEstablishmentDiagnostics,
         SnapshotRowProvider,
         Summary,
+        SummaryError,
         SummaryRequest,
-        api_error,
+        api_operation_failure,
         load_error,
         security::{
             AssessPublicKeyBundleRequest,
+            KnownMemberKeysFailure,
             KnownMemberKeysReport,
+            KnownPublicKeyBundleFailure,
+            PublicKeyBundleAssessmentFailure,
+            PublicKeyBundleAssessmentStorage,
+            PublicKeyBundleFeedbackFailure,
             PublicKeyBundleReport,
+            RECONCILE_KEY_REQUEST,
             RecordPublicKeyBundleFeedbackRequest,
         },
     },
     delivery::security::DeliverySecurity,
     security_store::SecurityStore,
 };
+use async_std::task;
 #[cfg(any(test, feature = "test-support"))]
 use flotsync_core::MemberIdentity;
 #[cfg(any(test, feature = "test-support"))]
@@ -65,12 +84,18 @@ use flotsync_core::membership::{GroupMembers, GroupMemberships};
 use flotsync_core::{ApplicationId, GroupId};
 use flotsync_routes::route_establishment::RouteEstablishmentMessage;
 use flotsync_security::PublicKeyBundle;
-use flotsync_utils::BoxFuture;
-use futures_util::{FutureExt, future};
+use flotsync_utils::{BoxFuture, EagerFuture, FutureResult};
+use futures_util::{FutureExt, future::Shared};
 use kompact::{KompactLogger, prelude::*};
 use smallvec::SmallVec;
 use snafu::prelude::*;
-use std::sync::{Arc, RwLock, Weak};
+use std::{
+    convert::Infallible,
+    error::Error as StdError,
+    future::Future,
+    mem,
+    sync::{Arc, RwLock, RwLockReadGuard, Weak},
+};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::errors::GroupInstallError;
@@ -83,9 +108,11 @@ use crate::codecs::messages::{GroupSetupMessage, UpdateBatchMessage, UpdateMessa
 #[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
-type ApiFuture<'a, T> = BoxFuture<'a, ApiResult<T>>;
+type FutureApiResult<T, E = ApiOperationFailure> = FutureResult<T, ApiError<E>>;
 /// Unit-valued result used when adapting independent cleanup failures.
 type UnitResult<E> = Result<(), E>;
+/// Completion of the sole shutdown attempt, retained for current and future waiters.
+type ShutdownCompletion = Shared<BoxFuture<'static, UnitResult<Arc<RuntimeHostError>>>>;
 
 #[cfg(any(test, feature = "test-support"))]
 const TEST_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -437,8 +464,10 @@ impl<R> std::fmt::Debug for ReplicationRuntimeLoad<R> {
 /// Partly started runtime and coherent application reconciliation prepared from local storage.
 ///
 /// Apply each group reconciliation and record its resulting position before
-/// requesting the next group. Applications may persist positions independently
-/// per group, or persist [`Self::final_read_token`] atomically after applying
+/// requesting the next group. Record a group position only after applying
+/// the complete group entry and exhausting its row provider, including for
+/// an empty stream. Applications may persist positions independently per
+/// group, or persist [`Self::final_read_token`] atomically after applying
 /// the complete reconciliation.
 /// Call [`Self::complete`] only after every group is exhausted; completion then
 /// begins live replication operations.
@@ -472,9 +501,17 @@ impl ApplicationSynchronisation {
     /// naturally; dropping an incomplete provider also causes subsequent calls
     /// to return `Ok(None)`, but leaves this synchronisation incomplete.
     ///
-    /// An operation-scoped retryable store failure leaves the current group
-    /// unclaimed, so the caller may repeat this method inside the same retained
-    /// store transaction.
+    /// Cancelling this future during incremental preparation leaves the group
+    /// queued for the next call.
+    ///
+    /// An error classified as [`ErrorScope::Operation`](crate::ErrorScope::Operation)
+    /// with [`ErrorResolution::Retry`](crate::ErrorResolution::Retry) leaves the
+    /// current group unclaimed and the read transaction usable. Repeat this
+    /// method on the same synchronisation to attempt the same group. For other
+    /// failures, address any prerequisite indicated by the classification, shut
+    /// down this staged runtime, then load again. A fresh load can reuse fully
+    /// applied checkpoints. Roll back or reconcile partial writes before relying
+    /// on the saved position.
     ///
     /// # Errors
     ///
@@ -525,11 +562,11 @@ impl ApplicationSynchronisation {
     /// # Errors
     ///
     /// Returns [`LoadError::SynchronisationIncomplete`] if not every group
-    /// entry was consumed through natural provider exhaustion. Such a partial
-    /// application state has no defined position from which incremental events
-    /// can safely continue, so failed completion shuts down the staged runtime
-    /// and requires a fresh load. Runtime startup or cleanup failures are
-    /// returned through other [`LoadError`] variants.
+    /// entry was consumed through natural provider exhaustion, even if
+    /// [`Self::next_group`] already returned `Ok(None)`. Failed completion shuts
+    /// down the staged runtime and requires a fresh load. Recover any partially
+    /// applied group before reusing its saved position. Runtime startup or
+    /// cleanup failures are returned through other [`LoadError`] variants.
     pub async fn complete(self) -> Result<Arc<dyn ReplicationApi>, LoadError> {
         let runtime = self.complete_typed().await?;
         Ok(runtime)
@@ -748,6 +785,10 @@ impl GroupSnapshotSynchronisation<'_> {
     }
 
     /// Return this group's bounded snapshot-row provider.
+    ///
+    /// After natural exhaustion, further reads return `Ok(None)`. Cancelling
+    /// a read in progress can invalidate its store cursor. The snapshot
+    /// remains incomplete until the provider reaches natural exhaustion.
     pub fn rows(&mut self) -> &mut SnapshotRowProvider<'_> {
         &mut self.rows
     }
@@ -778,7 +819,7 @@ impl GroupChangesSynchronisation<'_> {
     ///
     /// The provider must be called through natural exhaustion even when it
     /// contains no rows, because an empty collection can still advance the
-    /// application position.
+    /// application position. Further reads after exhaustion return `Ok(None)`.
     pub fn rows(
         &mut self,
     ) -> &mut (dyn crate::api::BatchProvider<Batch = crate::api::RowChangeBatch> + '_) {
@@ -1005,10 +1046,9 @@ async fn load_replication_runtime_typed_with_security(
     };
     let host_result = cfg_select! {
         test => match runtime_host_test_support {
-            Some(test_support) => DeliveryRuntimeHost::prepare_with_test_support(
-                host_args,
-                test_support,
-            ).await,
+            Some(test_support) => {
+                DeliveryRuntimeHost::prepare_with_test_support(host_args, test_support).await
+            }
             None => DeliveryRuntimeHost::prepare(host_args).await,
         },
         _ => DeliveryRuntimeHost::prepare(host_args).await,
@@ -1059,11 +1099,11 @@ fn replication_runtime_from_host(
     Arc::new_cyclic(move |self_weak| ReplicationRuntime {
         _application_id: application_id,
         self_weak: self_weak.clone(),
-        lifecycle: RwLock::new(Some(RuntimeLifecycle {
+        lifecycle: RwLock::new(RuntimeLifecycle::Running(Box::new(RunningRuntime {
             runtime_ref,
             route_establishment_ref,
             host,
-        })),
+        }))),
         logger,
         _config: config,
     })
@@ -1077,15 +1117,35 @@ pub struct ReplicationRuntime {
     _application_id: ApplicationId,
     /// Non-owning self-view used to expose another trait object for this exact allocation.
     self_weak: Weak<Self>,
-    /// Live runtime ownership, taken exactly once during graceful shutdown.
-    lifecycle: RwLock<Option<RuntimeLifecycle>>,
+    /// Live runtime ownership or the shared result of shutting it down.
+    lifecycle: RwLock<RuntimeLifecycle>,
     /// Logger clone kept outside the lifecycle lock for hot-path diagnostics.
     logger: KompactLogger,
     _config: ReplicationConfig,
 }
 
+/// State shared by every public handle to the runtime.
+enum RuntimeLifecycle {
+    /// The runtime accepts requests and owns its host.
+    Running(Box<RunningRuntime>),
+    /// The runtime is shutting down or has finished its sole shutdown attempt.
+    Shutdown(ShutdownCompletion),
+}
+
+impl RuntimeLifecycle {
+    /// Return the live resources or report unavailability once shutdown starts.
+    fn running<E: StdError + 'static>(&self) -> ApiResult<&RunningRuntime, E> {
+        match self {
+            Self::Running(runtime) => Ok(runtime),
+            Self::Shutdown(_) => Err(ApiError::RuntimeUnavailable {
+                classification: None,
+            }),
+        }
+    }
+}
+
 /// Live runtime resources that are created and shut down as one unit.
-struct RuntimeLifecycle {
+struct RunningRuntime {
     /// Strong actor ref used by public API calls while the runtime is live.
     runtime_ref: ActorRefStrong<ReplicationRuntimeMessage>,
     /// Strong actor reference used by read-only peer-route diagnostic queries.
@@ -1113,72 +1173,193 @@ impl ReplicationRuntime {
         }
     }
 
-    fn runtime_ref(
+    /// Read the lifecycle or log the failing call site before reporting poisoning.
+    #[track_caller]
+    fn read_lifecycle<E: StdError + 'static>(
         &self,
-        operation: &'static str,
-    ) -> ApiResult<Option<ActorRefStrong<ReplicationRuntimeMessage>>> {
-        let Ok(lifecycle) = self.lifecycle.read() else {
-            return Err(ApiError::RuntimeLifecyclePoisoned { operation });
-        };
-        Ok(lifecycle
-            .as_ref()
-            .map(|lifecycle| lifecycle.runtime_ref.clone()))
+    ) -> ApiResult<RwLockReadGuard<'_, RuntimeLifecycle>, E> {
+        let location = snafu::location!();
+        self.lifecycle.read().map_err(|_| {
+            error!(
+                self.logger,
+                "Replication runtime lifecycle lock was poisoned at {location}"
+            );
+            ApiError::RuntimeLifecyclePoisoned {
+                classification: None,
+            }
+        })
     }
 
-    fn ask<T>(
+    /// Return the live runtime actor or report why lifecycle access failed.
+    #[track_caller]
+    fn runtime_ref<E: StdError + 'static>(
         &self,
-        build: impl FnOnce(KPromise<ApiResult<T>>) -> ReplicationRuntimeMessage + Send + 'static,
-    ) -> ApiFuture<'static, T>
+    ) -> ApiResult<ActorRefStrong<ReplicationRuntimeMessage>, E> {
+        let lifecycle = self.read_lifecycle()?;
+        let running = lifecycle.running()?;
+        Ok(running.runtime_ref.clone())
+    }
+
+    /// Dispatch eagerly and keep handle failure distinct from loss of a dispatched reply.
+    fn ask<T, E, B>(
+        &self,
+        build: B,
+    ) -> EagerFuture<impl Future<Output = ApiResult<T, E>> + Send + 'static + use<T, E, B>>
     where
         T: Send + 'static,
+        E: StdError + Send + 'static,
+        B: FnOnce(KPromise<ApiResult<T, E>>) -> ReplicationRuntimeMessage + Send + 'static,
     {
-        let runtime_ref = match self.runtime_ref("sending runtime request") {
-            Ok(Some(runtime_ref)) => runtime_ref,
-            Ok(None) => return future::ready(Err(ApiError::RuntimeUnavailable)).boxed(),
-            Err(error) => return future::ready(Err(error)).boxed(),
-        };
-        let future = runtime_ref.ask_with(build);
+        let runtime_ref = self.runtime_ref();
+        let dispatched = runtime_ref.map(|runtime_ref| runtime_ref.ask_with(build));
         let logger = self.logger.clone();
-        async move {
-            match future.await {
+        EagerFuture::from_started(async move {
+            let reply = dispatched?;
+            match reply.await {
                 Ok(reply) => reply,
                 Err(error) => {
                     warn!(logger, "replication runtime ask failed: {error}");
-                    Err(ApiError::RuntimeUnavailable)
+                    Err(ApiError::ReplyLost {
+                        classification: ErrorClassification::UNKNOWN,
+                    })
                 }
             }
-        }
-        .boxed()
+        })
     }
 
     /// Return the live route-establishment actor used by diagnostic queries.
     fn route_establishment_ref(
         &self,
-        operation: &'static str,
-    ) -> ApiResult<Option<ActorRefStrong<RouteEstablishmentMessage>>> {
-        let Ok(lifecycle) = self.lifecycle.read() else {
-            return Err(ApiError::RuntimeLifecyclePoisoned { operation });
+    ) -> ApiResult<ActorRefStrong<RouteEstablishmentMessage>, Infallible> {
+        let lifecycle = self.read_lifecycle()?;
+        let running = lifecycle.running()?;
+        Ok(running.route_establishment_ref.clone())
+    }
+
+    /// Transfer the live host to a detached shutdown worker or join the existing attempt.
+    fn start_or_join_shutdown(&self) -> ShutdownCompletion {
+        let mut lifecycle = self.lifecycle.write().unwrap_or_else(|poisoned| {
+            warn!(self.logger, "replication runtime lifecycle lock was poisoned during shutdown; continuing cleanup");
+            let lifecycle = poisoned.into_inner();
+            self.lifecycle.clear_poison();
+            lifecycle
+        });
+        if let RuntimeLifecycle::Shutdown(completion) = &*lifecycle {
+            return completion.clone();
+        }
+
+        let (promise, reply) = promise::<UnitResult<Arc<RuntimeHostError>>>();
+        let completion = reply
+            .map(|reply| match reply {
+                Ok(result) => result,
+                Err(_) => Err(Arc::new(RuntimeHostError::ShutdownWorkerLost)),
+            })
+            .boxed()
+            .shared();
+        let previous = mem::replace(
+            &mut *lifecycle,
+            RuntimeLifecycle::Shutdown(completion.clone()),
+        );
+        let RuntimeLifecycle::Running(runtime) = previous else {
+            unreachable!("existing shutdown attempts are joined before replacing the lifecycle");
         };
-        Ok(lifecycle
-            .as_ref()
-            .map(|lifecycle| lifecycle.route_establishment_ref.clone()))
+        let RunningRuntime { mut host, .. } = *runtime;
+        // Dropping the join handle detaches the task. Kompact needs the blocking pool
+        // to finish scheduler shutdown, so drive the future on the async executor.
+        drop(task::spawn(async move {
+            let result = host.shutdown().await.map_err(Arc::new);
+            drop(host);
+            // The reply may be discarded once every handle and waiter has been dropped.
+            let _ = promise.fulfil(result);
+        }));
+        completion
     }
 }
 
-impl Drop for ReplicationRuntime {
-    fn drop(&mut self) {
-        let lifecycle = match self.lifecycle.get_mut() {
-            Ok(lifecycle) => lifecycle.take(),
-            Err(poisoned) => {
-                warn!(
-                    self.logger,
-                    "replication runtime lifecycle lock was poisoned during drop; continuing best-effort cleanup"
-                );
-                poisoned.into_inner().take()
-            }
-        };
-        drop(lifecycle);
+/// Recommends replacing an unavailable runtime before attempting further work.
+const RESTORE_RUNTIME: ErrorClassification = ErrorClassification::UNKNOWN
+    .with_scope(ErrorScope::Runtime)
+    .with_class(ErrorClass::Unavailable)
+    .with_resolution(ErrorResolution::Recreate);
+
+/// Classify dispatch failures and preserve errors delivered by the operation.
+fn classify_dispatch_error<E: StdError + 'static>(
+    mut error: ApiError<E>,
+    before_dispatch: ErrorClassification,
+    reply_lost: ErrorClassification,
+) -> ApiError<E> {
+    match &mut error {
+        ApiError::RuntimeUnavailable { classification }
+        | ApiError::RuntimeLifecyclePoisoned { classification } => {
+            *classification = Some(before_dispatch);
+        }
+        ApiError::ReplyLost { classification } => *classification = reply_lost,
+        ApiError::OperationFailed { .. } | ApiError::UnsupportedOperation { .. } => {
+            // The runtime delivered an operation outcome with its own recovery advice.
+        }
     }
+    error
+}
+
+/// Require reconciliation if the runtime lost the result of a submitted publication.
+fn classify_publication_dispatch_error(error: PublishError) -> PublishError {
+    classify_dispatch_error(
+        error,
+        RESTORE_RUNTIME.with_operation(ErrorOperation::Publish),
+        RECONCILE_PUBLICATION_REQUEST.with_class(ErrorClass::Unavailable),
+    )
+}
+
+/// Restore runtime access before reissuing a summary request whose reply was lost.
+fn classify_summary_dispatch_error(error: SummaryError) -> SummaryError {
+    let restore_runtime = RESTORE_RUNTIME.with_operation(ErrorOperation::RequestSummary);
+    classify_dispatch_error(error, restore_runtime, restore_runtime)
+}
+
+/// Require reconciliation if the runtime lost the result of a submitted creation.
+fn classify_group_creation_dispatch_error(error: CreateGroupError) -> CreateGroupError {
+    classify_group_write_dispatch_error(error, ErrorOperation::CreateGroup)
+}
+
+/// Require reconciliation if the runtime lost the result of a submitted replacement.
+fn classify_membership_dispatch_error(
+    error: ChangeGroupMembershipError,
+) -> ChangeGroupMembershipError {
+    classify_group_write_dispatch_error(error, ErrorOperation::ChangeGroupMembership)
+}
+
+/// Classify a group write that can commit before the runtime reply is lost.
+fn classify_group_write_dispatch_error<E: StdError + 'static>(
+    error: ApiError<E>,
+    operation: ErrorOperation,
+) -> ApiError<E> {
+    let restore_runtime = RESTORE_RUNTIME.with_operation(operation);
+    let reply_lost = restore_runtime
+        .with_scope(ErrorScope::Request)
+        .with_resolution(ErrorResolution::Reconcile);
+    classify_dispatch_error(error, restore_runtime, reply_lost)
+}
+
+/// Classify key-management dispatch outcomes according to whether the request can change state.
+fn classify_key_dispatch_error<E: StdError + 'static>(
+    error: ApiError<E>,
+    mode: KeyRequestMode,
+) -> ApiError<E> {
+    let restore_runtime = RESTORE_RUNTIME.with_operation(ErrorOperation::ManagePublicKeys);
+    let reply_lost = match mode {
+        KeyRequestMode::Read => restore_runtime,
+        KeyRequestMode::Write => RECONCILE_KEY_REQUEST.with_class(ErrorClass::Unavailable),
+    };
+    classify_dispatch_error(error, restore_runtime, reply_lost)
+}
+
+/// Records whether a key request can change persisted key state.
+#[derive(Clone, Copy)]
+enum KeyRequestMode {
+    /// The request only observes key state.
+    Read,
+    /// The request may commit changes to key state.
+    Write,
 }
 
 impl ReplicationApi for ReplicationRuntime {
@@ -1188,102 +1369,120 @@ impl ReplicationApi for ReplicationRuntime {
             .expect("a live replication runtime reference must have a strong Arc owner")
     }
 
-    fn group_state(&self) -> Result<Arc<dyn ReplicationGroupSnapshot>, ApiError> {
-        let lifecycle = self
-            .lifecycle
-            .read()
-            .map_err(|_| ApiError::RuntimeLifecyclePoisoned {
-                operation: "loading group state",
-            })?;
-        let lifecycle = lifecycle.as_ref().ok_or(ApiError::RuntimeUnavailable)?;
-        Ok(lifecycle.host.group_state_snapshot())
+    fn group_state(&self) -> ApiResult<Arc<dyn ReplicationGroupSnapshot>, Infallible> {
+        let lifecycle = self.read_lifecycle()?;
+        let running = lifecycle.running()?;
+        Ok(running.host.group_state_snapshot())
     }
 
-    fn shutdown(&self) -> ApiFuture<'_, ()> {
-        async move {
-            let lifecycle = {
-                let Ok(mut lifecycle) = self.lifecycle.write() else {
-                    return Err(ApiError::RuntimeLifecyclePoisoned {
-                        operation: "shutting runtime down",
-                    });
-                };
-                lifecycle.take()
-            };
-            let Some(RuntimeLifecycle { mut host, .. }) = lifecycle else {
-                return Ok(());
-            };
-            host.shutdown()
+    fn shutdown(&self) -> FutureApiResult<()> {
+        let completion = self.start_or_join_shutdown();
+        FutureResult::from_completion(async move {
+            completion
                 .await
                 .boxed()
-                .context(api_error::ApiExternalSnafu)
-        }
-        .boxed()
+                .context(api_operation_failure::ApiExternalSnafu)
+                .map_err(ApiError::from)
+        })
     }
 
-    fn local_public_key_bundle(&self) -> ApiFuture<'_, PublicKeyBundle> {
+    fn local_public_key_bundle(&self) -> FutureApiResult<PublicKeyBundle, Infallible> {
         self.ask(|promise| ReplicationRuntimeMessage::LocalPublicKeyBundle(Ask::new(promise, ())))
+            .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
+            .boxed()
     }
 
     fn assess_public_key_bundle(
         &self,
         request: AssessPublicKeyBundleRequest,
-    ) -> ApiFuture<'_, PublicKeyBundleReport> {
+    ) -> FutureApiResult<PublicKeyBundleReport, PublicKeyBundleAssessmentFailure> {
+        let mode = match request.material_storage {
+            PublicKeyBundleAssessmentStorage::ReadOnly => KeyRequestMode::Read,
+            PublicKeyBundleAssessmentStorage::StoreCandidateBindings => KeyRequestMode::Write,
+        };
         self.ask(move |promise| {
             ReplicationRuntimeMessage::AssessPublicKeyBundle(Ask::new(promise, request))
         })
+        .map_err(move |error| classify_key_dispatch_error(error, mode))
+        .boxed()
     }
 
     fn record_public_key_bundle_feedback(
         &self,
         request: RecordPublicKeyBundleFeedbackRequest,
-    ) -> ApiFuture<'_, ()> {
+    ) -> FutureApiResult<(), PublicKeyBundleFeedbackFailure> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::RecordPublicKeyBundleFeedback(Ask::new(promise, request))
         })
+        .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Write))
+        .boxed()
     }
 
-    fn known_member_keys(&self) -> ApiFuture<'_, KnownMemberKeysReport> {
+    fn known_member_keys(&self) -> FutureApiResult<KnownMemberKeysReport, KnownMemberKeysFailure> {
         self.ask(|promise| ReplicationRuntimeMessage::KnownMemberKeys(Ask::new(promise, ())))
+            .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
+            .boxed()
     }
 
-    fn publish_changes(&self, request: PublishChangesRequest) -> ApiFuture<'_, PublishReceipt> {
+    fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> FutureApiResult<Option<PublicKeyBundle>, KnownPublicKeyBundleFailure> {
+        self.ask(move |promise| {
+            ReplicationRuntimeMessage::KnownPublicKeyBundle(Ask::new(promise, key_id))
+        })
+        .map_err(|error| classify_key_dispatch_error(error, KeyRequestMode::Read))
+        .boxed()
+    }
+
+    fn publish_changes(
+        &self,
+        request: PublishChangesRequest,
+    ) -> FutureResult<PublishReceipt, PublishError> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::PublishChanges(Ask::new(promise, request))
         })
+        .map_err(classify_publication_dispatch_error)
+        .boxed()
     }
 
-    fn request_summary(&self, request: SummaryRequest) -> ApiFuture<'_, Summary> {
+    fn request_summary(&self, request: SummaryRequest) -> FutureResult<Summary, SummaryError> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::RequestSummary(Ask::new(promise, request))
         })
+        .map_err(classify_summary_dispatch_error)
+        .boxed()
     }
 
-    fn create_group(&self, req: CreateGroupRequest) -> ApiFuture<'_, GroupId> {
+    fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, CreateGroupError> {
         self.ask(move |promise| ReplicationRuntimeMessage::CreateGroup(Ask::new(promise, req)))
+            .map_err(classify_group_creation_dispatch_error)
+            .boxed()
     }
 
     fn change_group_membership(
         &self,
         req: ChangeGroupMembershipRequest,
-    ) -> ApiFuture<'_, MigrationId> {
+    ) -> FutureResult<MigrationId, ChangeGroupMembershipError> {
         self.ask(move |promise| {
             ReplicationRuntimeMessage::ChangeGroupMembership(Ask::new(promise, req))
         })
+        .map_err(classify_membership_dispatch_error)
+        .boxed()
     }
 }
 
 impl FlotsyncDiagnostics for ReplicationRuntime {
-    fn peer_routes(&self) -> ApiFuture<'_, RouteEstablishmentDiagnostics> {
-        let route_establishment_ref =
-            match self.route_establishment_ref("requesting peer-route diagnostics") {
-                Ok(Some(route_establishment_ref)) => route_establishment_ref,
-                Ok(None) => return future::ready(Err(ApiError::RuntimeUnavailable)).boxed(),
-                Err(error) => return future::ready(Err(error)).boxed(),
-            };
+    fn peer_routes(&self) -> FutureApiResult<RouteEstablishmentDiagnostics, Infallible> {
+        let route_establishment_ref = self.route_establishment_ref();
+        let route_establishment_ref = match route_establishment_ref {
+            Ok(route_establishment_ref) => route_establishment_ref,
+            Err(error) => return FutureResult::ready_err(error),
+        };
         let future = route_establishment_ref
             .ask_with(|promise| RouteEstablishmentMessage::Diagnostics(Ask::new(promise, ())));
         let logger = self.logger.clone();
-        async move {
+        FutureResult::from_completion(async move {
             match future.await {
                 Ok(snapshot) => Ok(snapshot),
                 Err(error) => {
@@ -1291,11 +1490,12 @@ impl FlotsyncDiagnostics for ReplicationRuntime {
                         logger,
                         "route-establishment diagnostics ask failed: {error}"
                     );
-                    Err(ApiError::RuntimeUnavailable)
+                    Err(ApiError::RuntimeUnavailable {
+                        classification: None,
+                    })
                 }
             }
-        }
-        .boxed()
+        })
     }
 }
 
@@ -1319,7 +1519,7 @@ impl ReplicationRuntime {
             .read()
             .expect("replication runtime lifecycle lock should not be poisoned");
         let lifecycle = lifecycle
-            .as_ref()
+            .running::<Infallible>()
             .expect("replication runtime host should be live during test access");
         read(&lifecycle.host)
     }
@@ -1365,6 +1565,19 @@ impl ReplicationRuntime {
         self.with_host_for_test(|host| host.wait_for_direct_peer_route(peer));
     }
 
+    /// Wait until an unrecoverable handler error marks the runtime component as faulty or destroyed.
+    #[cfg(test)]
+    pub(super) fn wait_for_fault_for_test(&self) {
+        self.with_host_for_test(|host| {
+            let component = host.runtime_component();
+            flotsync_io::test_support::eventually(
+                TEST_REPLY_TIMEOUT,
+                || component.is_faulty() || component.is_destroyed(),
+                "runtime component should fault",
+            );
+        });
+    }
+
     /// Capture one inbound message at an explicitly observed runtime boundary.
     #[cfg(test)]
     pub(super) fn capture_group_broadcast_inbound_for_test(
@@ -1379,8 +1592,7 @@ impl ReplicationRuntime {
         members: GroupMembers,
     ) -> Result<(), GroupInstallError> {
         let runtime_ref = self
-            .runtime_ref("installing test group")
-            .expect("replication runtime lifecycle should be readable during test install")
+            .runtime_ref::<Infallible>()
             .expect("replication runtime should be live during test install");
         let future = runtime_ref.ask_with(|promise| {
             ReplicationRuntimeMessage::test_install_group(promise, group_id, members)
@@ -1398,8 +1610,7 @@ impl ReplicationRuntime {
     #[cfg(test)]
     pub(crate) fn group_read_token_for_test(&self, group_id: GroupId) -> GroupReadToken {
         let runtime_ref = self
-            .runtime_ref("loading test group read token")
-            .expect("replication runtime lifecycle should be readable during test token loading")
+            .runtime_ref::<Infallible>()
             .expect("replication runtime should be live during test token loading");
         let future = runtime_ref.ask_with(|promise| {
             ReplicationRuntimeMessage::test_read_group_token(promise, group_id)
@@ -1417,8 +1628,7 @@ impl ReplicationRuntime {
         message: UpdateMessage,
     ) -> Result<(), InboundDeliveryError> {
         let runtime_ref = self
-            .runtime_ref("injecting test update")
-            .expect("replication runtime lifecycle should be readable during test update injection")
+            .runtime_ref::<Infallible>()
             .expect("replication runtime should be live during test update injection");
         let future = runtime_ref.ask_with(|promise| {
             ReplicationRuntimeMessage::test_apply_update(promise, sender, message)
@@ -1440,8 +1650,7 @@ impl ReplicationRuntime {
         message: UpdateBatchMessage,
     ) -> Result<(), InboundDeliveryError> {
         let runtime_ref = self
-            .runtime_ref("injecting test batch")
-            .expect("replication runtime lifecycle should be readable during test batch injection")
+            .runtime_ref::<Infallible>()
             .expect("replication runtime should be live during test batch injection");
         let future = runtime_ref.ask_with(|promise| {
             ReplicationRuntimeMessage::test_apply_update_batch(promise, sender, message)
@@ -1465,9 +1674,8 @@ impl ReplicationRuntime {
         group_setup: Arc<GroupSetupMessage>,
     ) -> Result<(), InboundDeliveryError> {
         let runtime_ref = self
-            .runtime_ref("injecting test pending-group delivery")
-            .expect("replication runtime lifecycle should be readable during test injection")
-            .expect("replication runtime should be live during test injection");
+            .runtime_ref::<Infallible>()
+            .expect("replication runtime should be live during pending-group test injection");
         let future = runtime_ref.ask_with(|promise| {
             ReplicationRuntimeMessage::test_apply_pending_group(
                 promise,
@@ -1484,5 +1692,235 @@ impl ReplicationRuntime {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Runtime request failure translation and shared shutdown results.
+
+    use super::*;
+    use crate::{api::ErrorClassificationSource, runtime::host::RuntimeControlError};
+    use kompact::test_support::captured_kompact_logger;
+
+    #[test]
+    fn key_request_reply_loss_distinguishes_reads_from_writes() {
+        let restore = RESTORE_RUNTIME.with_operation(ErrorOperation::ManagePublicKeys);
+        for (mode, expected_reply) in [
+            (KeyRequestMode::Read, restore),
+            (
+                KeyRequestMode::Write,
+                restore
+                    .with_scope(ErrorScope::Request)
+                    .with_resolution(ErrorResolution::Reconcile),
+            ),
+        ] {
+            let undispatched = classify_key_dispatch_error::<Infallible>(
+                ApiError::RuntimeUnavailable {
+                    classification: None,
+                },
+                mode,
+            );
+            assert_eq!(undispatched.error_classification(), Some(restore));
+            let lost = classify_key_dispatch_error::<Infallible>(
+                ApiError::ReplyLost {
+                    classification: ErrorClassification::UNKNOWN,
+                },
+                mode,
+            );
+            assert!(matches!(lost, ApiError::ReplyLost { .. }));
+            assert_eq!(lost.error_classification(), Some(expected_reply));
+        }
+    }
+
+    /// Construct a handle whose lifecycle has already handed off shutdown to a worker.
+    fn runtime_with_shutdown_completion(completion: ShutdownCompletion) -> Arc<ReplicationRuntime> {
+        Arc::new_cyclic(|self_weak| ReplicationRuntime {
+            _application_id: ApplicationId::from_array(["shutdown-test"]),
+            self_weak: self_weak.clone(),
+            lifecycle: RwLock::new(RuntimeLifecycle::Shutdown(completion)),
+            logger: captured_kompact_logger(),
+            _config: ReplicationConfig::default(),
+        })
+    }
+
+    #[test]
+    fn create_group_after_shutdown_reports_pre_dispatch_failure() {
+        let completion = std::future::ready(Ok(())).boxed().shared();
+        let runtime = runtime_with_shutdown_completion(completion);
+
+        let error = wait_for_test_reply(runtime.create_group(CreateGroupRequest::default()))
+            .expect_err("creation should fail before dispatch");
+        assert!(matches!(error, ApiError::RuntimeUnavailable { .. }));
+        assert_eq!(
+            error.error_classification(),
+            Some(RESTORE_RUNTIME.with_operation(ErrorOperation::CreateGroup))
+        );
+    }
+
+    #[test]
+    fn membership_replacement_after_shutdown_reports_pre_dispatch_failure() {
+        let completion = std::future::ready(Ok(())).boxed().shared();
+        let runtime = runtime_with_shutdown_completion(completion);
+        let error = wait_for_test_reply(
+            runtime.change_group_membership(ChangeGroupMembershipRequest::default()),
+        )
+        .expect_err("replacement should fail before dispatch");
+        assert!(matches!(error, ApiError::RuntimeUnavailable { .. }));
+        assert_eq!(
+            error.error_classification(),
+            Some(RESTORE_RUNTIME.with_operation(ErrorOperation::ChangeGroupMembership))
+        );
+    }
+
+    #[test]
+    fn lost_replies_preserve_operation_recovery_advice() {
+        let classification = ErrorClassification::UNKNOWN;
+        let publication =
+            classify_publication_dispatch_error(ApiError::ReplyLost { classification });
+        assert!(matches!(&publication, ApiError::ReplyLost { .. }));
+        assert_eq!(
+            publication.to_string(),
+            "Publication outcome is unknown: The dispatched request did not return a reply. It may have committed."
+        );
+        assert_eq!(
+            publication.error_classification(),
+            Some(
+                ErrorClassification::UNKNOWN
+                    .with_operation(ErrorOperation::Publish)
+                    .with_scope(ErrorScope::Request)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Reconcile)
+            )
+        );
+
+        let summary = classify_summary_dispatch_error(ApiError::ReplyLost { classification });
+        assert!(matches!(&summary, ApiError::ReplyLost { .. }));
+        assert_eq!(
+            summary.to_string(),
+            "The dispatched summary request did not return a runtime reply."
+        );
+        assert_eq!(
+            summary.error_classification(),
+            Some(
+                ErrorClassification::UNKNOWN
+                    .with_operation(ErrorOperation::RequestSummary)
+                    .with_scope(ErrorScope::Runtime)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Recreate)
+            )
+        );
+
+        let creation =
+            classify_group_creation_dispatch_error(ApiError::ReplyLost { classification });
+        assert!(matches!(&creation, ApiError::ReplyLost { .. }));
+        assert_eq!(
+            creation.error_classification(),
+            Some(
+                ErrorClassification::UNKNOWN
+                    .with_operation(ErrorOperation::CreateGroup)
+                    .with_scope(ErrorScope::Request)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Reconcile)
+            )
+        );
+
+        let replacement =
+            classify_membership_dispatch_error(ApiError::ReplyLost { classification });
+        assert!(matches!(&replacement, ApiError::ReplyLost { .. }));
+        assert_eq!(
+            replacement.error_classification(),
+            Some(
+                ErrorClassification::UNKNOWN
+                    .with_operation(ErrorOperation::ChangeGroupMembership)
+                    .with_scope(ErrorScope::Request)
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Reconcile)
+            )
+        );
+    }
+
+    #[test]
+    fn poisoned_lifecycle_reports_a_public_error_without_the_call_site() {
+        let completion = std::future::ready(Ok(())).boxed().shared();
+        let runtime = runtime_with_shutdown_completion(completion);
+        std::thread::scope(|scope| {
+            let poisoned = scope.spawn(|| {
+                let _lifecycle = runtime.lifecycle.write().expect("lifecycle starts usable");
+                panic!("inject lifecycle poisoning");
+            });
+            assert!(poisoned.join().is_err());
+        });
+
+        let Err(error) = runtime.group_state() else {
+            panic!("poisoned lifecycle should prevent group state access");
+        };
+        assert!(matches!(
+            error,
+            ApiError::RuntimeLifecyclePoisoned {
+                classification: None
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Replication runtime lifecycle state was poisoned."
+        );
+    }
+
+    #[test]
+    fn shutdown_waits_for_and_replays_the_same_result() {
+        block_on(async {
+            let failure = Arc::new(RuntimeHostError::ShutdownSystem {
+                source: RuntimeControlError::Failed {
+                    message: "injected shutdown failure".into(),
+                },
+            });
+            for result in [Ok(()), Err(failure)] {
+                let (promise, reply) = promise();
+                let completion = reply
+                    .map(|reply| reply.expect("test result"))
+                    .boxed()
+                    .shared();
+                let runtime = runtime_with_shutdown_completion(completion);
+                let clone = runtime.clone();
+                let mut first = runtime.shutdown();
+                let mut second = clone.shutdown();
+                assert!(futures_util::poll!(&mut first).is_pending());
+                assert!(futures_util::poll!(&mut second).is_pending());
+                assert!(matches!(
+                    clone.group_state(),
+                    Err(ApiError::RuntimeUnavailable {
+                        classification: None
+                    })
+                ));
+                drop(first);
+                promise
+                    .fulfil(result.clone())
+                    .expect("send shutdown result");
+
+                let joined = second
+                    .now_or_never()
+                    .expect("waiting caller should receive the completed result");
+                let replayed = runtime
+                    .shutdown()
+                    .now_or_never()
+                    .expect("later caller should receive the retained result");
+                for observed in [joined, replayed] {
+                    match (&result, observed) {
+                        (Ok(()), Ok(())) => (), // The injected shutdown succeeded.
+                        (
+                            Err(expected),
+                            Err(ApiError::OperationFailed {
+                                source: ApiOperationFailure::ApiExternal { source },
+                            }),
+                        ) => {
+                            let observed = source.downcast_ref().expect("shared host error");
+                            assert!(Arc::ptr_eq(expected, observed));
+                        }
+                        (_, observed) => panic!("unexpected shutdown result: {observed:?}"),
+                    }
+                }
+            }
+        });
     }
 }

@@ -1,0 +1,89 @@
+id = "01a2081b-4130-7c12-94bb-578460568707"
+ref = "flotsync-i0c"
+title = "Enforce TotalOrderRegister direction during merge"
+body = """
+Discovered as R-003 while reviewing flotsync-305. TotalOrderRegister applies each incoming TotalOrderRegisterSet by assigning its value, so the state depends on delivery order. The schema contract says Direction::Ascending keeps the highest value and Direction::Descending keeps the lowest.
+
+Reproduction
+
+Start two replicas with the same ascending register at 1. Generate concurrent operations that set 2 and 9 from that common base. Applying 2 then 9 stores 9, while applying 9 then 2 stores 2. Both replicas should store 9. The existing table_operations_insert_modify_and_delete_rows integration test also expects a local ascending register to drop from 7 to 2.
+
+Relevant code
+
+- flotsync_data_types/src/schema/mod.rs documents the direction contract.
+- flotsync_data_types/src/schema/datamodel/in_memory/operations.rs generates sets for every differing local target and unconditionally assigns incoming targets.
+- flotsync_data_types/tests/public_api_tests.rs contains the existing ascending register assertion.
+
+Acceptance
+
+- Apply the schema-defined maximum or minimum consistently for incoming and rebased operations.
+- Define and document the local API outcome for losing and equal targets.
+- Test both delivery orders for competing valid operations in each direction, and verify that a losing target preserves the winning value while sibling changes still apply.
+- Update the existing public API test to match the documented direction and local-write contract.
+
+## Agreed plan
+
+1. Compare values within their primitive type using the schema direction. Share the comparison between local operation generation and the existing incoming and rebased operation applier.
+2. Reject a losing local write atomically with a typed error carrying the field, direction, and both readable values. Equal writes contribute no operation. A rebased operation is generated against its read base, then merged into current state.
+3. Keep the maximum for ascending registers and minimum for descending registers. An incoming equal or losing target succeeds without modifying the register, so sibling changes can still apply.
+4. Verify both directions, opposite delivery orders, local rejection and equality, sibling field changes, and a stale-base rebase. Update the old public API expectation and document the local and replicated behaviour.
+
+Estimated size is 130–230 LOC.
+
+## Agreed review amendments
+
+5. Reject Float in TotalOrderRegister definitions in checked local schema construction and protobuf schema transport. Keep Float support in other field kinds. Cover local and protobuf rejection and update exhaustive fixtures to include only valid register types.
+6. Document the primitive comparison result, including operand order and mismatched types.
+
+Fixed-point decimal support is tracked separately in flotsync-07n.
+
+7. Select a primitive comparator from the declared schema type and requested comparison semantics. A total-order register requires equality to preserve the observable primitive representation. Use the same factory for schema validation and register operations. Return a typed operand mismatch with left or right and expected and actual types. Verify each supported type, Float rejection, and both mismatch positions, including Int versus Timestamp.
+8. Apply schema direction in the shared register operation helper and call its result relationship in the helper and both call sites. Link the Float rationale on the register definition from the schema error, field constructor and field validator.
+9. Keep schema columns private and expose read-only access, checked field insertion and replacement, and field metadata editing. Validate field types and defaults before modifying the map so an invalid Float register cannot reach in-memory state or replication encoding. Convert callers and fixtures to the checked boundary. Verify rejected insertion and replacement leave the schema intact and that valid schemas still roundtrip.
+10. Keep the comparator factory beside PrimitiveType and record the same-file rule for inherent impls in AGENTS.md. Destructure the single comparison semantics variant irrefutably before matching on the primitive type. Use stateless implementations returned as shared static comparator trait objects, sharing native operand extraction diagnostics and ordering logic. Rerun comparator, schema, convergence and rebase regressions."""
+status = "closed"
+status_reason = "completed"
+type = "bug"
+priority = 0
+assignee = "codex"
+created_at = "2026-11-23T11:12:13.616477Z"
+updated_at = "2026-11-23T14:22:58.535266Z"
+closed_at = "2026-11-23T14:22:58.535266Z"
+
+[[links]]
+target = "01a124b2-2e0f-7ea1-bef5-5e44847f79c1"
+label = "discovered from"
+
+[[links]]
+target = "01a2086b-5bff-7663-94fa-26f99da36bea"
+label = "fixed-point decimal follow-up"
+
+[[comments]]
+id = "01a2086b-5c5a-7680-8e4a-c6c6e5ba673c"
+author = "lkroll"
+body = "Agreed review changes: R-010 excludes Float from total-order register definitions and tracks fixed-point decimal support separately. R-011 clarifies the comparison helper contract."
+created_at = "2026-11-23T12:39:43.450235Z"
+
+[[comments]]
+id = "01a2088b-9f9c-71a2-8d74-3251975f5d59"
+author = "lkroll"
+body = "Agreed second review changes: R-012 to R-018 clarify comparison naming and link the Float restriction docs. R-019 selects the comparator from the declared primitive type and comparison semantics."
+created_at = "2026-11-23T13:14:57.820083Z"
+
+[[comments]]
+id = "01a208a4-0d5f-76d0-8293-a2c8757a740b"
+author = "lkroll"
+body = "Agreed R-020: enforce field validation before insertion or replacement in Schema. Preserve read access and field metadata editing."
+created_at = "2026-11-23T13:41:38.783354Z"
+
+[[comments]]
+id = "01a208c1-2470-70d1-bc8e-793a07461251"
+author = "lkroll"
+body = "Agreed R-021 to R-023: co-locate the PrimitiveType factory, make semantics expansion a compile-time check and select stateless comparator implementations."
+created_at = "2026-11-23T14:13:25.232975Z"
+
+[[comments]]
+id = "01a208c9-e3e7-7671-9665-1d13f0067e60"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-23T14:22:58.535266Z"

@@ -53,10 +53,47 @@ Investigation starting points at the confirmed revision:
 - flotsync_data_types/src/schema/datamodel/in_memory/operations.rs: build of TotalOrderFiniteStateRegisterSet checks only equality, and apply_operation_value directly assigns the incoming value.
 
 Acceptance: reproduce on the current flotsync checkout first; add regression tests for local backwards transitions, application of incoming lower-state operations, duplicate operations, and delivery-order-independent highest-index resolution. Include non-boolean and nullable ordered states so enforcement follows schema indices rather than natural primitive ordering. Fix the owning data-model implementation if the bug remains, and document exact rejection/no-op semantics. The supplied sequential repro proves backwards-transition acceptance; concurrent conflict behaviour requires additional tests.
-"""
-status = "open"
+
+## Agreed plan
+
+P04. Resolve finite-state values to their declared schema indices by reusing membership validation. Honour the declared NULL position. Reject repeated state values at construction, including on protobuf decode. Keep a checked, privately backed state list and preserve the wire layout. An undeclared target is a schema-value error, and an undeclared stored value is an invariant error with field context.
+
+P05. Return a typed OperationError::BackwardFiniteStateTransition for a lower local target, with the field name and typed current and requested states and indices. Render both states readably in the error message. A higher target emits a set operation. An equal target contributes no operation, yielding NoChanges when nothing else changes. Stage each touched field state with its operation in one record, then install the staged states after validation so rejected multi-field calls leave the row unchanged.
+
+P06. Resolve named current and target indices with an explicit finite-state and error branch. Pass the field schema to the shared applier and retain the highest declared index when applying incoming or rebased operations. A valid lower or equal target is a successful field no-op and does not block sibling fields or advancement of the replication position. When publishing with a stale token, generate the local operation relative to the caller's read base and merge it into the latest state.
+
+P07. Document local rejection and incoming merge semantics. Preserve the typed OperationError and row context in the existing publication error chain. The broader top-level publication error classification remains tracked in flotsync-vu3.
+
+P08. Assert the typed error and readable states, reject duplicate definitions through Rust and protobuf construction, and cover equal-state no-op, invalid target rejection and atomic multi-field rejection. Exercise two valid operations from a common base in both orders, duplicate delivery, schema-defined NULL and non-boolean order, and sibling updates alongside losing targets. Read the replica field after applying NULL and assert that it decodes to None before applying the higher state. At the runtime boundary, verify rejected publication leaves persisted state and position unchanged and that a stale-base forward write merges successfully without lowering the latest state.
+
+Estimated implementation size is 235–430 LOC."""
+status = "closed"
+status_reason = "completed"
 type = "bug"
 priority = 1
 labels = ["bug"]
+assignee = "codex"
 created_at = "2026-10-10T07:23:39.407339Z"
-updated_at = "2026-10-10T07:36:38.078611Z"
+updated_at = "2026-11-23T12:17:59.487545Z"
+closed_at = "2026-11-23T12:17:59.487545Z"
+
+[[links]]
+target = "01a2081b-4130-7c12-94bb-578460568707"
+label = "follow-up"
+
+[[comments]]
+id = "01a207dc-793b-7fb0-a9c2-0e196f0d0cd3"
+author = "lkroll"
+body = """
+Reproduced on the current Flotsync checkout with finite_state_register_does_not_move_backwards_on_local_update in flotsync_data_types/tests/public_api_tests.rs. The public API emits an Applied operation for true to false and the stored value becomes false. The other 140 unit and integration tests in flotsync_data_types passed.
+
+The local operation builder checks equality only. The shared field applier unconditionally assigns the incoming value. Replicated apply validates membership in the state list, then calls the same applier. This makes competing legal targets delivery-order-dependent by inspection.
+
+Proposed fix for alignment: resolve both values to schema indices, including the declared NULL position. On replicated apply, retain the highest state and accept lower or repeated targets as successful field no-ops, preserving other fields and replication progress. For local writes, prefer a typed backwards-transition error with row-level atomicity and equal-target NoChanges. A smaller alternative is to skip lower targets locally and return NoChanges for an otherwise empty row update, which currently becomes NoEffectiveChanges for an empty publication. Either approach should document its outcomes and test out-of-domain values, duplicate delivery, opposite delivery orders and nullable states in explicit schema order."""
+created_at = "2026-11-23T10:03:39.195373Z"
+
+[[comments]]
+id = "01a20857-76bf-7eb2-b948-218e60fcb3f5"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-23T12:17:59.487545Z"

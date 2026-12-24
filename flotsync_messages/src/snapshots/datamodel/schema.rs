@@ -60,7 +60,8 @@ impl<'schema> ProtoSchemaSnapshotEncoder<'schema> {
         field_name: &str,
     ) -> Result<(&'schema str, &'schema ReplicatedDataType), SnapshotAdapterError> {
         self.ensure_begun()?;
-        let Some((schema_field_name, schema_field)) = self.schema.columns.get_key_value(field_name)
+        let Some((schema_field_name, schema_field)) =
+            self.schema.columns().get_key_value(field_name)
         else {
             return UnknownSchemaFieldSnafu {
                 field_name: field_name.to_owned(),

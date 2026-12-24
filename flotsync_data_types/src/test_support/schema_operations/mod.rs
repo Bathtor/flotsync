@@ -29,7 +29,8 @@ use crate::{
         },
     },
 };
-use chrono::NaiveDate;
+use flotsync_utils::option_when;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use snafu::prelude::*;
 use std::{borrow::Cow, collections::HashMap};
@@ -41,16 +42,16 @@ pub use operations::{exhaustive_schema_operation, exhaustive_schema_operations};
 pub use schema::exhaustive_schema;
 
 /// The number of fields in [`exhaustive_schema`].
-pub const EXHAUSTIVE_SCHEMA_FIELD_COUNT: usize = 84;
+pub const EXHAUSTIVE_SCHEMA_FIELD_COUNT: usize = 82;
 
 /// The number of single-field operations returned by [`exhaustive_schema_operations`].
-pub const EXHAUSTIVE_SCHEMA_OPERATION_COUNT: usize = 88;
+pub const EXHAUSTIVE_SCHEMA_OPERATION_COUNT: usize = 86;
 
 /// The minimum number of IDs required by [`exhaustive_schema_operation`].
 pub const EXHAUSTIVE_SCHEMA_OPERATION_MIN_ID_COUNT: usize = 139;
 
 /// The minimum number of IDs required by [`exhaustive_schema_operations`].
-pub const EXHAUSTIVE_SCHEMA_OPERATIONS_MIN_ID_COUNT: usize = 231;
+pub const EXHAUSTIVE_SCHEMA_OPERATIONS_MIN_ID_COUNT: usize = 229;
 
 /// Errors constructing exhaustive example operations.
 #[derive(Debug, Snafu)]
@@ -308,14 +309,8 @@ fn finite_state_values(
         ]),
     };
 
-    if nullable {
-        NullablePrimitiveValueArray::Nullable {
-            values,
-            null_index: 1,
-        }
-    } else {
-        NullablePrimitiveValueArray::NonNull(values)
-    }
+    NullablePrimitiveValueArray::try_from_parts(values, option_when!(nullable, 1))
+        .expect("fixture must define unique states")
 }
 
 fn finite_state_value(primitive_type: PrimitiveType) -> PrimitiveValue {
@@ -401,8 +396,15 @@ fn primitive_types() -> [PrimitiveType; 9] {
     ]
 }
 
-fn example_date(year: i32, month: u32, day: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(year, month, day).expect("example dates are valid")
+/// Iterate over the primitive types supported by a total-order register.
+fn total_order_register_types() -> impl Iterator<Item = PrimitiveType> {
+    primitive_types()
+        .into_iter()
+        .filter(|&value_type| value_type != PrimitiveType::Float)
+}
+
+fn example_date(year: i16, month: i8, day: i8) -> Date {
+    Date::new(year, month, day).expect("example dates are valid")
 }
 
 struct IdSource<Ids> {

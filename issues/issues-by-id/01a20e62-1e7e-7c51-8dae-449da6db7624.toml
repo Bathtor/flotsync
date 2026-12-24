@@ -1,0 +1,59 @@
+id = "01a20e62-1e7e-7c51-8dae-449da6db7624"
+ref = "flotsync-v5i"
+title = "Unify application failure classification"
+body = """
+## P0 follow-up to flotsync-vu3
+
+Use one ErrorClassification for StoreError and PublishError with affected scope, failure class, resolution and attempted operation as its four dimensions. Expose classification through a shared ErrorClassificationSource trait with an optional result for mixed error types. Preserve actionable identifiers, the publication phase and concrete sources on typed errors. Use the shared Record scope for store records and application rows. Group InvalidRequest and NoEffectiveChanges under Contract.
+
+## Recovery at the operation boundary
+
+Compute recovery for the attempted operation. Carry store advice forward where valid. A retryable failure before commit can advise Retry, while a commit error or lost reply advises Reconcile with Request scope. The typed commit error retains the underlying classified StoreError. A failed post-commit listener handoff advises Reconcile with ApplicationView scope and uses an unknown class when the cause cannot be classified. Use Reconcile for existing state conflicts, Recreate for an unavailable runtime handle, CorrectRequest for invalid input and ReviewRequest when the request produced no effective changes. For unknown or unhandled resolutions, preserve pending work, report the failure and skip automatic retry.
+
+## Construction and diagnostic codes
+
+Build classifications from STORE_UNKNOWN and PUBLISH_UNKNOWN with const field overrides. StoreError records Store at construction and returns and displays the stored classification directly. Classify paging contract failures with Store at the source, preserving the full classification on conversion. Document the current fixed-width Display layout, its four segments and how future dimensions append. MaintainRS records the text class alongside an application-owned JSON issue envelope. Defer Serde round-trips until a consumer needs them.
+
+## Validation
+
+Use the canonical registry to check uniqueness, width, encoding and code composition. Exercise classification across paging and error wrappers, the same store failure before and during commit, lost replies and post-commit listener rejection. Show a generic caller using the shared API. Run replication tests, doctests and pedantic Clippy.
+
+Estimate 330–535 changed lines for this review round, including documentation, mappings, consumer updates and tests."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 0
+assignee = "Codex"
+created_at = "2026-11-24T16:27:21.086662Z"
+updated_at = "2026-11-26T09:21:24.059175Z"
+closed_at = "2026-11-26T09:21:24.059175Z"
+
+[[comments]]
+id = "01a2118e-99a2-7fd2-a20d-aa98922b2aaf"
+author = "lkroll"
+body = "Implemented shared ErrorClassification and ErrorClassificationSource for StoreError and PublishError. The attempted-operation segment appends to the intact legacy store prefix. The existing store-specific type names alias the shared types. Publication supplies the contextual resolution and preserves store evidence. Registry properties, the public consumer example and runtime recovery tests passed. The replication suite excluded the previously diagnosed UDP socket-reservation test. Pedantic Clippy completed."
+created_at = "2026-11-25T07:14:47.842637Z"
+
+[[comments]]
+id = "01a21197-6607-7d20-8d68-ce8d64fd077f"
+author = "lkroll"
+body = "Addressed R-001 and R-002. Paging contract errors now identify Store before conversion, and listener rejection after commit uses an unknown class with resynchronisation guidance. Both targeted regression tests passed and pedantic Clippy completed."
+created_at = "2026-11-25T07:24:24.455786Z"
+
+[[comments]]
+id = "01a216fa-4088-7cf0-8ed2-7c2948ac8779"
+author = "lkroll"
+body = "Agreed the second review round. Generalise class, scope and recovery vocabulary, use static classification presets, and replace the parallel store classification API with the optional shared classification trait."
+created_at = "2026-11-26T08:30:29.000585Z"
+
+[[comments]]
+id = "01a21701-71cb-7392-82b5-84e603a7c3fc"
+author = "lkroll"
+body = "Implemented all 15 review comments. The shared classification trait replaces the store-specific aliases and trait. Publication recovery now uses Reconcile with the affected scope. The full replication suite passed with 435 unit tests and six integration and doctest checks. Rustdoc and pedantic Clippy completed."
+created_at = "2026-11-26T08:38:20.363454Z"
+
+[[comments]]
+id = "01a21728-de5b-7db0-9965-dcc1c6e49b2a"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-26T09:21:24.059175Z"

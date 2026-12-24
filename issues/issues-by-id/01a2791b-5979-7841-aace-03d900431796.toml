@@ -1,0 +1,18 @@
+id = "01a2791b-5979-7841-aace-03d900431796"
+ref = "flotsync-hqx"
+title = "Document and test cumulative group migration policies"
+body = "Every migration proposal changes the group key epoch. Clarify GroupMigrationPolicy and epoch_change in Rustdoc to match docs/inline_migration_policy_flow.md. The runtime starts with epoch_change and takes the most restrictive decision across that and each applicable top-level membership policy. Keep runtime behaviour, defaults and invitation handling unchanged. Test unchanged membership, additions, removals and mixed changes with AskListener and AutoReject epoch policies. Verify either membership policy can be decisive for mixed changes. Discovered during maintain-rs-m5t.11.11."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+created_at = "2026-12-15T09:49:25.241156Z"
+updated_at = "2026-12-22T16:01:34.035165Z"
+closed_at = "2026-12-22T16:01:34.035165Z"
+
+[[comments]]
+id = "01a29e7c-9353-79e0-aa14-2ee782d679af"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-22T16:01:34.035165Z"

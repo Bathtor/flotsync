@@ -2,12 +2,13 @@
 
 use super::StoreTransactionId;
 use crate::api::{
+    ErrorClass,
+    ErrorClassification,
+    ErrorClassificationSource,
+    ErrorResolution,
+    ErrorScope,
+    STORE_UNKNOWN,
     StoreError,
-    StoreErrorClass,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
-    StoreErrorResolution,
-    StoreErrorScope,
 };
 use flotsync_utils::BoxError;
 use snafu::Snafu;
@@ -65,8 +66,8 @@ impl PageError {
     }
 }
 
-impl StoreErrorClassificationSource for PageError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for PageError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
             Self::Store { source } => Some(source.classification()),
             Self::BatchPush { .. } => None,
@@ -78,10 +79,10 @@ impl StoreErrorClassificationSource for PageError {
             | Self::EmptyPageContinuation
             | Self::PageLimitExceeded
             | Self::MissingContinuation => Some(
-                StoreErrorClassification::UNKNOWN
-                    .with_scope(StoreErrorScope::Operation)
-                    .with_class(StoreErrorClass::Contract)
-                    .with_resolution(StoreErrorResolution::FixBug),
+                STORE_UNKNOWN
+                    .with_scope(ErrorScope::Operation)
+                    .with_class(ErrorClass::Contract)
+                    .with_resolution(ErrorResolution::FixBug),
             ),
         }
     }

@@ -4,7 +4,10 @@ use super::{
     changes::{APPLICATION_READ_TOKEN_PROTOBUF_FORMAT_V1, GROUP_READ_TOKEN_PROTOBUF_FORMAT_V1},
     *,
 };
-use crate::test_support::docs_group_schema;
+use crate::{
+    MAX_VERSION_VALUE,
+    test_support::{docs_group_schema, group_read_token},
+};
 use base64::engine::general_purpose::STANDARD;
 use flotsync_core::versions::{OverrideVersion, PureVersionVector};
 use flotsync_data_types::Field;
@@ -332,6 +335,53 @@ fn group_invitation_rejects_mismatched_migration_group_id() {
 }
 
 #[test]
+fn pending_group_authors_use_the_first_proposed_member() {
+    let author = MemberIdentity::from_array(["app", "alice"]);
+    let recipient = MemberIdentity::from_array(["app", "bob"]);
+    let members = vec![author.clone(), recipient];
+    let migration_id = MigrationId {
+        old_group_id: GroupId(Uuid::from_u128(91_020)),
+        new_group_id: GroupId(Uuid::from_u128(91_021)),
+    };
+    let invitations = [
+        GroupInvitation::new_creation(
+            migration_id.new_group_id,
+            members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        ),
+        GroupInvitation::new_migration(
+            migration_id,
+            members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        ),
+    ];
+    for mut invitation in invitations {
+        assert_eq!(invitation.author(), Some(&author));
+        invitation.proposed_members.clear();
+        assert_eq!(invitation.author(), None);
+    }
+
+    let mut proposal = MigrationProposal {
+        migration_id,
+        final_versions: VersionVector::initial(NonZeroUsize::new(2).unwrap()),
+        proposed_members: members,
+        group_schema: GroupSchema::default(),
+        initial_snapshot: InitialSnapshot::Empty,
+        group_name: None,
+        message: None,
+    };
+    assert_eq!(proposal.author(), Some(&author));
+    proposal.proposed_members.clear();
+    assert_eq!(proposal.author(), None);
+}
+
+#[test]
 fn pending_group_debug_includes_metadata_values() {
     let old_group_id = GroupId(uuid::Uuid::from_u128(91_010));
     let new_group_id = GroupId(uuid::Uuid::from_u128(91_011));
@@ -424,6 +474,16 @@ fn member_public_keys_alternate_debug_prints_base64url() {
     encryption_public_key: "BAUG",
 }"#,
     );
+}
+
+#[test]
+fn group_read_token_fixture_preserves_the_exact_applied_version() {
+    let group_id = read_token_group_id(1);
+
+    for version in [0, 128, MAX_VERSION_VALUE] {
+        let token = group_read_token(group_id, version);
+        assert_eq!(token.version().version_at(0), version);
+    }
 }
 
 #[test]
@@ -593,6 +653,24 @@ fn application_read_token_merges_group_progress_and_applies_replacement() {
 
     assert_eq!(token.group_count(), 1);
     assert!(token.group_read_token(&added_group).is_none());
+}
+
+#[test]
+fn application_read_token_adds_an_introduced_group_without_changing_other_positions() {
+    let existing = group_read_token(read_token_group_id(16), 4);
+    let introduced = group_read_token(read_token_group_id(17), 0);
+    let mut token = ApplicationReadToken::from(existing.clone());
+    let position =
+        DataChangeReadPosition::new(DataChangeLineage::GroupIntroduced, introduced.clone());
+
+    token.apply_data_change(&position);
+
+    assert_eq!(token.group_count(), 2);
+    assert_eq!(token.group_read_token(&existing.group_id()), Some(existing));
+    assert_eq!(
+        token.group_read_token(&introduced.group_id()),
+        Some(introduced)
+    );
 }
 
 #[test]

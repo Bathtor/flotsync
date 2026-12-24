@@ -2,17 +2,38 @@ id = "01a134f1-a29d-7d12-951c-12196603c21b"
 ref = "flotsync-pdk"
 title = "Expose opaque replication token fixtures for application tests"
 body = """
-External consumers such as maintain-rs currently hand-build protobuf bytes to obtain deterministic GroupReadToken fixtures. Its SQL-store tests need group-specific tokens at an initial and later applied version, writable recovered-group fixtures built locally from those tokens, and PublishReceipt fixtures for receipt cleanup tests. A public library-owned test-support API should remove consumer dependence on opaque token encoding and internal version-vector construction.
+## Goal
 
-Add lightweight public helpers under flotsync_replication::test_support, available to dependent crates through the test-support feature. Support an arbitrary GroupId and a deterministic version position, including zero and versions requiring multi-byte varints. Provide the receipt fixture support needed to pair a successful publish result with its group and position. Keep application-specific ReplicationGroupState fixtures in the consuming application. Consumers should not need a replication runtime, backing store, socket allocation or cryptographic provisioning simply to create tokens and receipts.
+Give MaintainRS and other dependent crates lightweight fixtures for opaque replication tokens, successful publish receipts and listener positions. MaintainRS currently hand-builds a protobuf token in src-tauri/src/store/sql_store/test_support.rs for its recovered-group and receipt cleanup tests (maintain-rs-m5t.4.5). Its listener handoff and incoming-event tests start a runtime solely to obtain ordinary positions and one or more GroupReplacement positions (maintain-rs-m5t.6.2 and maintain-rs-m5t.9).
 
-Use internal typed constructors and production codecs inside flotsync; do not expose private protobuf layout as the consumer contract. Document fixture membership/node assumptions and validate token round-tripping, group identity, initial/later positions and receipt construction. Include a dependent-crate example or integration test proving the helpers are accessible outside cfg(test).
+## Agreed plan
 
-Requested during review of maintain-rs-m5t.4.5. Current workaround: /Users/lkroll/Programming/maintain-rs/src-tauri/src/store/sql_store/test_support.rs token(group, version). Replace the consumer workaround once these helpers are available; no implementation is requested in this issue-filing operation.
+P01. Add group_read_token(group_id: GroupId, version: u64) and publish_receipt(group_id: GroupId, version: u64) under flotsync_replication::test_support. Build deterministic single-member fixtures for node index 0 with existing typed constructors. Accept 0 up to and including MAX_VERSION_VALUE for tokens and 1 up to and including MAX_VERSION_VALUE for receipts. Document invalid versions as fixture setup panics. Derive the receipt token and update ID from the same group position. Leave the token encoding opaque and use production codecs for round-trip validation.
 
-Additional consumer requirement from maintain-rs-m5t.6.2 review (25 October 2026): expose lightweight DataChangeReadPosition fixtures for ordinary updates and GroupReplacement events. Allow explicit group identity, deterministic initial/later positions, and old/new group lineage through a MigrationId. The resulting positions must be usable with ApplicationReadToken::apply_data_change and preserve the normal opaque public contract. Include a dependent-crate example covering update/replacement ordering without runtime startup, databases, sockets or secret provisioning. Current consumer workaround is /Users/lkroll/Programming/maintain-rs/src-tauri/src/replication/local_identity/tests/runtime_tests/listener_event_tests.rs positions(), which creates an empty group and a successor through the public runtime solely to obtain these values. Replace it with the upstream fixture when available."""
-status = "open"
+P02. Reuse data_change_read_position with the new token helper. Document using Update for an ordinary change and GroupReplacement with a MigrationId and token for the successor group. Keep the existing successor identity check. Fixture construction requires no runtime, backing store, sockets or secret provisioning.
+
+P03. Add an integration test in the existing flotsync_replication_examples crate, which consumes replication with the test-support feature. Use public replication imports to check group identity, token round-tripping at zero and a multi-byte version, receipt consistency, and ApplicationReadToken::apply_data_change for an ordered update and replacement sequence. Add a crate-local check that the fixture preserves the exact node-0 version at zero, a multi-byte value and the maximum supported version (R-002).
+
+P04. Once the upstream fixtures are verified, create or update a MaintainRS gitrack issue for adoption. Record the API and availability of the updated Flotsync revision. The downstream ticket owns replacing the SQL bytes and runtime-backed listener fixtures, including the chained replacement case in incoming_tests.rs. Keep the application-specific recovered-group fixture in MaintainRS. This work changes only the downstream tracker.
+
+Estimated upstream implementation size is 100–150 LOC."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 1
+assignee = "codex"
 created_at = "2026-10-13T11:06:53.469458Z"
-updated_at = "2026-10-25T12:26:04.947508Z"
+updated_at = "2026-11-23T09:15:57.75881Z"
+closed_at = "2026-11-23T09:15:57.75881Z"
+
+[[comments]]
+id = "01a20790-f60b-7702-9ac1-7b11b8fe92f6"
+author = "lkroll"
+body = "The test-support constructors are implemented on codex/maintain-rs-integration-round-1 and verified from flotsync_replication_examples. MaintainRS adoption is tracked in maintain-rs-fi4 once the corresponding Flotsync revision is available to consume. The MaintainRS change in this task is the tracker entry."
+created_at = "2026-11-23T08:41:10.411462Z"
+
+[[comments]]
+id = "01a207b0-cfbe-7741-b01b-88f0bcb58887"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-23T09:15:57.75881Z"

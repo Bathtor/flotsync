@@ -27,7 +27,7 @@ use super::{
         UnixTimestamp,
     },
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use ordered_float::OrderedFloat;
 use self_cell::self_cell;
 use snafu::prelude::*;
@@ -198,7 +198,8 @@ pub enum PrimitiveValueArrayRef<'a> {
     Float(&'a [OrderedFloat<f64>]),
     Boolean(&'a [bool]),
     Binary(&'a [Vec<u8>]),
-    Date(&'a [NaiveDate]),
+    /// A borrowed slice of [calendar dates](PrimitiveType::Date).
+    Date(&'a [Date]),
     Timestamp(&'a [UnixTimestamp]),
 }
 impl PrimitiveValueArrayRef<'_> {

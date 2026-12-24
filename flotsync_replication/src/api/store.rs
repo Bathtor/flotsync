@@ -1,6 +1,7 @@
 //! Replication store records and transaction contracts.
 
 use super::*;
+use crate::api::STORE_UNKNOWN;
 use flotsync_data_types::OrderedSchema;
 use futures_util::FutureExt;
 use snafu::{Snafu, ensure};
@@ -917,6 +918,11 @@ pub trait ReplicationStoreTransaction: ReplicationStoreReadTransaction {
     ) -> BoxFuture<'_, Result<bool, StoreError>>;
 
     /// Commit all writes performed in this transaction.
+    ///
+    /// Success means the whole transaction committed. On error, the caller
+    /// must allow for the possibility that the whole transaction committed
+    /// before the backend reported the failure. The store classification
+    /// describes the failure and cannot establish the transaction outcome.
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>>;
 
     /// Explicitly roll back all writes performed in this transaction.
@@ -990,13 +996,13 @@ pub(crate) struct DatasetTransitionReferenceMismatchError {
     current_dataset_id: DatasetId,
 }
 
-impl StoreErrorClassificationSource for DatasetTransitionReferenceMismatchError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for DatasetTransitionReferenceMismatchError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         Some(
-            StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Operation)
-                .with_class(StoreErrorClass::Contract)
-                .with_resolution(StoreErrorResolution::FixBug),
+            STORE_UNKNOWN
+                .with_scope(ErrorScope::Operation)
+                .with_class(ErrorClass::Contract)
+                .with_resolution(ErrorResolution::FixBug),
         )
     }
 }

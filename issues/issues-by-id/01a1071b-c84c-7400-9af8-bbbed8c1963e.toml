@@ -87,17 +87,15 @@ Validation after correction: original captured-output catch-up test passed 30 co
 
 The existing .14 plan now reflects the corrected summary scheduling boundary and retains the regression during FSM integration. Store-owning flows must continue making progress when other flows wait for their resources; disjoint field sets alone are insufficient. This informs the already planned driver work and does not defer the current investigation. Keep .04 open for acceptance; no staging or commit.
 """
-status = "closed"
-status_reason = "completed"
+status = "open"
 type = "task"
-priority = 1
+priority = 2
 assignee = "codex"
 blocked_by = ["01a1071b-c774-77e1-8d52-ae8c39af0f09"]
 blocks = ["01a1071b-c922-74b2-b5bf-f9b0eb4ba0c1"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:30:23.692389Z"
-updated_at = "2026-10-05T14:21:05.166059Z"
-closed_at = "2026-10-05T14:21:05.166059Z"
+updated_at = "2026-11-23T14:23:40.846257Z"
 
 [[links]]
 target = "01a1071c-63fc-7301-abda-8e9449035063"

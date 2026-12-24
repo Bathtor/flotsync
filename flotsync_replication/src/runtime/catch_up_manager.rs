@@ -1,5 +1,10 @@
 use crate::{
     api::{
+        ErrorClass,
+        ErrorClassification,
+        ErrorClassificationSource,
+        ErrorResolution,
+        ErrorScope,
         PageCursor,
         ReplicationStore,
         ReplicationUpdateFilter,
@@ -7,11 +12,6 @@ use crate::{
         ReplicationUpdateView,
         ReplicationUpdatesQuery,
         StoreError,
-        StoreErrorClass,
-        StoreErrorClassification,
-        StoreErrorClassificationSource,
-        StoreErrorResolution,
-        StoreErrorScope,
         VecPageBatch,
     },
     codecs::messages::{
@@ -117,7 +117,7 @@ pub(super) struct ObservedAvailable {
 }
 
 /// Return whether one catch-up read failure proves that the store is globally unusable.
-const fn catch_up_store_failure_is_fatal(classification: StoreErrorClassification) -> bool {
+const fn catch_up_store_failure_is_fatal(classification: ErrorClassification) -> bool {
     matches!(
         (
             classification.scope,
@@ -125,17 +125,17 @@ const fn catch_up_store_failure_is_fatal(classification: StoreErrorClassificatio
             classification.resolution
         ),
         (
-            StoreErrorScope::Store,
-            StoreErrorClass::InvalidData,
-            StoreErrorResolution::Repair
+            ErrorScope::Store,
+            ErrorClass::InvalidData,
+            ErrorResolution::Repair
         ) | (
-            StoreErrorScope::Store | StoreErrorScope::Environment,
-            StoreErrorClass::Configuration,
-            StoreErrorResolution::Reconfigure
+            ErrorScope::Store | ErrorScope::Environment,
+            ErrorClass::Configuration,
+            ErrorResolution::Reconfigure
         ) | (
-            StoreErrorScope::Store,
-            StoreErrorClass::Contract,
-            StoreErrorResolution::FixBug
+            ErrorScope::Store,
+            ErrorClass::Contract,
+            ErrorResolution::FixBug
         )
     )
 }
@@ -151,10 +151,10 @@ enum CatchUpError {
     },
 }
 
-impl StoreErrorClassificationSource for CatchUpError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for CatchUpError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
         }
     }
 }
@@ -752,7 +752,7 @@ impl CatchUpManagerComponent {
             }
             Err(error) => {
                 let fatal = error
-                    .store_error_classification()
+                    .error_classification()
                     .is_some_and(catch_up_store_failure_is_fatal);
                 if fatal {
                     return Err(error).whatever_unrecoverable(format!(
@@ -935,6 +935,7 @@ mod tests {
             ReplicationGroupLifecycle,
             ReplicationGroupRecord,
             ReplicationUpdateRecord,
+            STORE_UNKNOWN,
             current_slice_placeholder_group_security_material,
         },
         store::test_support::ControlledStore,
@@ -1023,18 +1024,18 @@ mod tests {
 
     /// Build one complete classification for catch-up policy tests.
     fn store_classification(
-        scope: StoreErrorScope,
-        class: StoreErrorClass,
-        resolution: StoreErrorResolution,
-    ) -> StoreErrorClassification {
-        StoreErrorClassification::UNKNOWN
+        scope: ErrorScope,
+        class: ErrorClass,
+        resolution: ErrorResolution,
+    ) -> ErrorClassification {
+        STORE_UNKNOWN
             .with_scope(scope)
             .with_class(class)
             .with_resolution(resolution)
     }
 
     /// Run one direct per-request catch-up store read through the component policy boundary.
-    fn fulfil_with_store_failure(classification: StoreErrorClassification) -> HandlerResult {
+    fn fulfil_with_store_failure(classification: ErrorClassification) -> HandlerResult {
         let group_id = GroupId(Uuid::from_u128(80_103));
         let system = build_test_kompact_system();
         let local_member = local_member();
@@ -1110,50 +1111,50 @@ mod tests {
     fn catch_up_store_policy_escalates_only_fully_classified_global_failures() {
         let globally_fatal = [
             store_classification(
-                StoreErrorScope::Store,
-                StoreErrorClass::InvalidData,
-                StoreErrorResolution::Repair,
+                ErrorScope::Store,
+                ErrorClass::InvalidData,
+                ErrorResolution::Repair,
             ),
             store_classification(
-                StoreErrorScope::Store,
-                StoreErrorClass::Configuration,
-                StoreErrorResolution::Reconfigure,
+                ErrorScope::Store,
+                ErrorClass::Configuration,
+                ErrorResolution::Reconfigure,
             ),
             store_classification(
-                StoreErrorScope::Environment,
-                StoreErrorClass::Configuration,
-                StoreErrorResolution::Reconfigure,
+                ErrorScope::Environment,
+                ErrorClass::Configuration,
+                ErrorResolution::Reconfigure,
             ),
             store_classification(
-                StoreErrorScope::Store,
-                StoreErrorClass::Contract,
-                StoreErrorResolution::FixBug,
+                ErrorScope::Store,
+                ErrorClass::Contract,
+                ErrorResolution::FixBug,
             ),
         ];
         let per_request = [
-            StoreErrorClassification::UNKNOWN,
-            StoreErrorClassification::UNKNOWN
-                .with_scope(StoreErrorScope::Store)
-                .with_class(StoreErrorClass::InvalidData),
+            STORE_UNKNOWN,
+            STORE_UNKNOWN
+                .with_scope(ErrorScope::Store)
+                .with_class(ErrorClass::InvalidData),
             store_classification(
-                StoreErrorScope::Record,
-                StoreErrorClass::InvalidData,
-                StoreErrorResolution::Repair,
+                ErrorScope::Record,
+                ErrorClass::InvalidData,
+                ErrorResolution::Repair,
             ),
             store_classification(
-                StoreErrorScope::Connection,
-                StoreErrorClass::Unavailable,
-                StoreErrorResolution::Recreate,
+                ErrorScope::Connection,
+                ErrorClass::Unavailable,
+                ErrorResolution::Recreate,
             ),
             store_classification(
-                StoreErrorScope::Environment,
-                StoreErrorClass::ResourceExhaustion,
-                StoreErrorResolution::Unknown,
+                ErrorScope::Environment,
+                ErrorClass::ResourceExhaustion,
+                ErrorResolution::Unknown,
             ),
             store_classification(
-                StoreErrorScope::Transaction,
-                StoreErrorClass::ConcurrentAccess,
-                StoreErrorResolution::Retry,
+                ErrorScope::Transaction,
+                ErrorClass::ConcurrentAccess,
+                ErrorResolution::Retry,
             ),
         ];
 
@@ -1168,9 +1169,9 @@ mod tests {
     #[test]
     fn ordinary_need_range_store_failure_is_non_fatal() {
         let classification = store_classification(
-            StoreErrorScope::Record,
-            StoreErrorClass::InvalidData,
-            StoreErrorResolution::Repair,
+            ErrorScope::Record,
+            ErrorClass::InvalidData,
+            ErrorResolution::Repair,
         );
 
         let result = fulfil_with_store_failure(classification);
@@ -1181,9 +1182,9 @@ mod tests {
     #[test]
     fn globally_unusable_store_failure_escalates_need_range() {
         let classification = store_classification(
-            StoreErrorScope::Store,
-            StoreErrorClass::InvalidData,
-            StoreErrorResolution::Repair,
+            ErrorScope::Store,
+            ErrorClass::InvalidData,
+            ErrorResolution::Repair,
         );
 
         let result = fulfil_with_store_failure(classification);

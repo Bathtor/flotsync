@@ -2,14 +2,14 @@ use crate::{
     api::{
         BoxError,
         EncryptedGroupSecurityMaterial,
+        ErrorClassification,
+        ErrorClassificationSource,
         LoadError,
         LoadSecurityError,
         ReplicationGroupRecord,
         ReplicationStore,
         STORE_SECRET_CRYPTO_V1,
         StoreError,
-        StoreErrorClassification,
-        StoreErrorClassificationSource,
         StoreSecretKeyId,
         load_error,
         load_security_error,
@@ -184,11 +184,13 @@ fn invalid_local_private_keys(
     load_security_error::InvalidLocalPrivateKeysSnafu { member_id }.into_error(source)
 }
 
-/// Preserve non-actionable internals as source context without making them public API.
+/// Log the conversion site and preserve the original security-loading failure as a boxed source.
 #[track_caller]
 fn other_load_security_error(
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> LoadSecurityError {
+    let location = snafu::location!();
+    log::warn!("Replication security loading failed at {location}: {source}");
     let source: BoxError = source.into();
     load_security_error::OtherSnafu.into_error(source)
 }
@@ -198,9 +200,9 @@ fn other_load_security_error(
 #[track_caller]
 fn classified_or_other_load_security_error<E>(source: E) -> LoadSecurityError
 where
-    E: StoreErrorClassificationSource + Into<BoxError> + 'static,
+    E: ErrorClassificationSource + Into<BoxError> + 'static,
 {
-    if let Some(classification) = source.store_error_classification() {
+    if let Some(classification) = source.error_classification() {
         // Snapshot the small classification at this type-erasure boundary so this variant is
         // always classified while `BoxError` retains ordinary Snafu sourcing and downcasting.
         LoadSecurityError::StoreAccess {
@@ -258,10 +260,10 @@ pub(super) enum RuntimeSecurityLoadError {
     },
 }
 
-impl StoreErrorClassificationSource for RuntimeSecurityLoadError {
-    fn store_error_classification(&self) -> Option<StoreErrorClassification> {
+impl ErrorClassificationSource for RuntimeSecurityLoadError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
         match self {
-            Self::StoreAccess { source, .. } => source.store_error_classification(),
+            Self::StoreAccess { source, .. } => source.error_classification(),
             Self::InvalidGroupMembers { .. }
             | Self::KeyIdMismatch { .. }
             | Self::UnsupportedStoreSecretVersion { .. }
@@ -273,14 +275,14 @@ impl StoreErrorClassificationSource for RuntimeSecurityLoadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{StoreErrorClass, StoreErrorResolution, StoreErrorScope};
+    use crate::api::{ErrorClass, ErrorResolution, ErrorScope, STORE_UNKNOWN};
 
     #[test]
     fn runtime_security_store_failure_reaches_public_load_error() {
-        let classification = StoreErrorClassification::UNKNOWN
-            .with_scope(StoreErrorScope::Store)
-            .with_class(StoreErrorClass::InvalidData)
-            .with_resolution(StoreErrorResolution::Repair);
+        let classification = STORE_UNKNOWN
+            .with_scope(ErrorScope::Store)
+            .with_class(ErrorClass::InvalidData)
+            .with_resolution(ErrorResolution::Repair);
         let store_error = StoreError::new(
             classification,
             std::io::Error::other("injected security store failure"),
@@ -296,7 +298,7 @@ mod tests {
             security_error,
         );
 
-        assert_eq!(error.store_error_classification(), Some(classification));
+        assert_eq!(error.error_classification(), Some(classification));
         let LoadError::Security { source, .. } = error else {
             panic!("unexpected load error")
         };

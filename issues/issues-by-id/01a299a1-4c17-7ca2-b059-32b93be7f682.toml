@@ -1,0 +1,19 @@
+id = "01a299a1-4c17-7ca2-b059-32b93be7f682"
+ref = "flotsync-ie7"
+title = "Expose group replacement lineage during application startup synchronisation"
+body = """
+MaintainRS maintain-rs-m5t.13.4 needs to reconcile pending local edits when group membership changed before a crash or restart. The staged application API from flotsync-5ou.3 supplies independent retirements, snapshots and coalesced changes. A retired group ID alone cannot distinguish replacement from loss of access. Live events already describe replacement correspondence in flotsync-v76.
+
+Proposed public contract
+Expose optional replacement information on ApplicationSynchronisation before consuming groups and before complete activates the runtime. Use the same fixed startup view as the ordinary providers. Let an application request information for supplied group IDs and pending dataset and row keys. An equivalent streaming design is fine. Applications must not have to inspect replication storage, reconstruct history, infer links from matching keys, or wait for live traffic.
+
+For each requested predecessor distinguish a verified successor path and its writable endpoint from no known replacement, an incomplete path and an inaccessible destination. Include intermediate hops when available. Handle successors already represented by the supplied token, including those with no incoming rows. Distinguish an accepted but not yet active replacement from a usable destination. Do not expose inaccessible group contents.
+
+For each requested key at each known hop, expose row correspondence, visibility or deletion, unavailable comparisons and changed field names with semantics consistent with PreviousRow and previous_value_differences. Include pending-only keys absent on both sides. A matching visible successor can satisfy a pending insertion. Applications need to distinguish unavailable information from a known absent row. Make the current readable destination values accessible when needed for patching even if omitted from incremental changes. Keep merge and publication decisions application-owned.
+
+Preserve default startup behaviour, bounded streaming, exhaustion, cancellation and shutdown guarantees. Document what happens when historical comparisons are no longer available. Test a direct replacement, a chain, exact and incremental successors, missing history, loss of membership, unrelated groups sharing row keys, tombstones, and failure before activation. A group-scoped RowId remains sufficient. No new stable lineage identity is required."""
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-21T17:23:34.551289Z"
+updated_at = "2026-12-21T17:23:34.551289Z"

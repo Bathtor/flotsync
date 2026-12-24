@@ -10,9 +10,38 @@ Document that applications can commit their new local group record, initial rows
 
 Cover empty local creation, an invitation with initial rows, empty invitation activation, resumed activation and a subsequent ordinary update. Check the lineage, bound token, and delivery order, and update consumers that match DataChangeLineage.
 
-Discovered in MaintainRS maintain-rs-m5t.9.1. Once MaintainRS adopts the new lineage, it can remove its missing-group fallback for Update and fail Sync when an ordinary update lacks a local base."""
-status = "open"
+Discovered in MaintainRS maintain-rs-m5t.9.1. Once MaintainRS adopts the new lineage, it can remove its missing-group fallback for Update and fail Sync when an ordinary update lacks a local base.
+
+## Agreed plan
+
+P01. Add fieldless DataChangeLineage::GroupIntroduced. Document initial rows, including empty introductions, and atomic application of group metadata, rows and the bound token. ApplicationReadToken::apply_data_change merges the introduced group position using the existing merge logic.
+
+P02. Pass lineage into the single-batch listener helper. Local creation sends GroupIntroduced after persistence and waits for the callback before returning success. Ordinary live batches use Update and keep their existing empty-batch handling.
+
+P03. Mark creation-sourced invitations as GroupIntroduced in the common post-commit activation outcome builder used by explicit acceptance, automatic acceptance and startup resume. Membership changes use GroupReplacement and startup reconciliation keeps its separate Snapshot, Changes and Retired entries. An already-active invitation replay does not repeat a group introduction.
+
+P04. Update the checklist validator and queue drain to ingest introductions and advance their token even when there are no rows. Review exhaustive matches and existing fixtures across Flotsync. Track downstream adoption in the MaintainRS tracker, including removing the missing-group fallback for Update once the updated Flotsync revision is available.
+
+P05. Cover empty local creation, a later ordinary update, invitations with and without initial rows and activation resumed at startup. Verify lineage, bound tokens, delivery order and that local creation and explicit acceptance wait for their callback. Verify aggregate token application preserves unrelated group positions. Use existing focused runtime, API and checklist tests.
+
+Estimated implementation size is 170–325 LOC."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 1
+assignee = "codex"
 created_at = "2026-11-08T12:41:57.345903Z"
-updated_at = "2026-11-08T12:41:57.345903Z"
+updated_at = "2026-11-23T10:00:30.274367Z"
+closed_at = "2026-11-23T10:00:30.274367Z"
+
+[[comments]]
+id = "01a207cb-c065-7f50-962f-79a2cb343485"
+author = "lkroll"
+body = "MaintainRS adoption is tracked in maintain-rs-yzi once the Flotsync revision with GroupIntroduced is available. The ticket covers initial group state, missing-base Update rejection and exhaustive matches."
+created_at = "2026-11-23T09:45:23.301204Z"
+
+[[comments]]
+id = "01a207d9-9742-7fe2-b0ab-adcc784b7d0d"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-23T10:00:30.274367Z"

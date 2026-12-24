@@ -619,7 +619,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::StoreErrorClass;
+    use crate::api::ErrorClass;
 
     #[test]
     fn member_index_bounds_failure_reflects_the_index_origin() {
@@ -633,10 +633,7 @@ mod tests {
             sqlite_source(&caller_error),
             SqliteStoreError::InvalidLocalMemberIndex { .. }
         ));
-        assert_eq!(
-            caller_error.classification().class,
-            StoreErrorClass::Contract
-        );
+        assert_eq!(caller_error.classification().class, ErrorClass::Contract);
 
         let stored_error =
             ensure_member_index_in_bounds(member_index, member_count, MemberIndexOrigin::Stored)
@@ -645,10 +642,7 @@ mod tests {
             sqlite_source(&stored_error),
             SqliteStoreError::InvalidStoredLocalMemberIndex { .. }
         ));
-        assert_eq!(
-            stored_error.classification().class,
-            StoreErrorClass::InvalidData
-        );
+        assert_eq!(stored_error.classification().class, ErrorClass::InvalidData);
     }
 
     /// Return the concrete SQLite source retained by a store error.

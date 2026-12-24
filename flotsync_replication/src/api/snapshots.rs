@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Request one peer's current version vector for a group.
+/// Request one group member's observed version vector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SummaryRequest {
     /// Replication group whose progress should be reported.
@@ -11,14 +11,18 @@ pub struct SummaryRequest {
     pub target: MemberIdentity,
 }
 
-/// One peer's reported replication progress for a group.
+/// A summary reports one group member's replication progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     /// Replication group described by this summary.
     pub group_id: GroupId,
     /// Member that produced this summary.
     pub responder: MemberIdentity,
-    /// Group version vector currently known to `responder`.
+    /// This vector reports the group's replication progress as of the responder's store read.
+    ///
+    /// When queried remotely, the responder caps each entry at the corresponding final version
+    /// if it has recorded final versions for a group migration. A local query returns the stored
+    /// vector directly.
     pub has_versions: VersionVector,
 }
 

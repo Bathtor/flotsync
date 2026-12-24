@@ -10,7 +10,6 @@ clap = { version = "4.5", features = ["derive"] }
 flotsync_core = { path = "../flotsync_core" }
 flotsync_data_types = { path = "../flotsync_data_types" }
 flotsync_io = { path = "../flotsync_io" }
-chrono = { workspace = true }
 futures-util = { workspace = true }
 http = "1"
 httparse = "1"

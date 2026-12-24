@@ -62,7 +62,7 @@ type = "task"
 priority = 1
 assignee = "codex"
 created_at = "2026-05-17T06:59:09Z"
-updated_at = "2026-08-09T11:15:21.916995Z"
+updated_at = "2026-12-23T08:45:47.324728Z"
 closed_at = "2026-08-09T11:15:21.916995Z"
 
 [[links]]
@@ -194,3 +194,9 @@ id = "019fe63c-08bd-7522-b22f-a97a697ea090"
 author = "lkroll"
 body = "completed"
 created_at = "2026-08-09T11:15:21.916995Z"
+
+[[comments]]
+id = "01a2a213-f7bc-73e1-ad34-1c25ba4541d1"
+author = "lkroll"
+body = "The partial persistence limitation also applies to change_group_membership (flotsync-5du). Continuing members need proposals and added members need invitations. Independent submissions give the runtime no persistence acknowledgement or atomic guarantee across recipients. After interruption it cannot identify which submissions are safe to retry. Resolve persistence confirmation and partial submission recovery at the reliable delivery boundary before attempting to reinitiate membership setup on restart. This also applies to create_group (flotsync-hb4)."
+created_at = "2026-12-23T08:45:47.324728Z"

@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::api::{
+    ErrorClass,
+    ErrorClassificationSource,
+    ErrorOperation,
+    ErrorResolution,
+    ErrorScope,
+    STORE_UNKNOWN,
     StoreError,
-    StoreErrorClass,
-    StoreErrorClassification,
-    StoreErrorClassificationSource,
-    StoreErrorResolution,
-    StoreErrorScope,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -348,10 +349,10 @@ fn batch_failures_invalidate_and_clear() {
 
 #[test]
 fn store_failure_preserves_classification_and_attempt_cleanup() {
-    let classification = StoreErrorClassification::UNKNOWN
-        .with_scope(StoreErrorScope::Store)
-        .with_class(StoreErrorClass::Unavailable)
-        .with_resolution(StoreErrorResolution::Retry);
+    let classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Store)
+        .with_class(ErrorClass::Unavailable)
+        .with_resolution(ErrorResolution::Retry);
     let source = StoreError::new(
         classification,
         std::io::Error::other("injected store failure"),
@@ -362,17 +363,17 @@ fn store_failure_preserves_classification_and_attempt_cleanup() {
         .expect_err("injected store failure should escape the page fill");
 
     assert!(matches!(&error, PageError::Store { .. }));
-    assert_eq!(error.store_error_classification(), Some(classification));
+    assert_eq!(error.error_classification(), Some(classification));
     assert!(batch.is_empty());
     assert!(cursor.is_failed());
 }
 
 #[test]
 fn page_errors_convert_to_store_errors_without_hiding_backend_failures() {
-    let classification = StoreErrorClassification::UNKNOWN
-        .with_scope(StoreErrorScope::Store)
-        .with_class(StoreErrorClass::Unavailable)
-        .with_resolution(StoreErrorResolution::Retry);
+    let classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Store)
+        .with_class(ErrorClass::Unavailable)
+        .with_resolution(ErrorResolution::Retry);
     let backend = StoreError::new(
         classification,
         std::io::Error::other("preserved backend failure"),
@@ -381,12 +382,19 @@ fn page_errors_convert_to_store_errors_without_hiding_backend_failures() {
     assert_eq!(converted.classification(), classification);
     assert!(converted.to_string().contains("preserved backend failure"));
 
-    let contract: StoreError = PageError::PageLimitExceeded.into();
-    assert_eq!(contract.classification().class, StoreErrorClass::Contract);
-    assert_eq!(contract.classification().scope, StoreErrorScope::Operation);
+    let contract = PageError::PageLimitExceeded;
+    let classification = contract
+        .error_classification()
+        .expect("paging contract failures should be classified");
+    assert_eq!(classification.class, ErrorClass::Contract);
+    assert_eq!(classification.scope, ErrorScope::Operation);
+    assert_eq!(classification.resolution, ErrorResolution::FixBug);
+    assert_eq!(classification.operation, ErrorOperation::Store);
+    let converted: StoreError = contract.into();
     assert_eq!(
-        contract.classification().resolution,
-        StoreErrorResolution::FixBug
+        converted.classification(),
+        classification,
+        "conversion should preserve the complete paging contract classification"
     );
 }
 

@@ -97,10 +97,23 @@ where
     /// Panics if the generated linear insert cannot be represented as a latest-value update.
     /// That indicates corrupted internal link state.
     pub fn update_operation(&self, id: Id, new_value: T) -> UpdateOperation<Id, T> {
+        self.update_operation_with_payload(id, new_value)
+    }
+
+    /// Builds an update from the register's current links without applying it or validating its payload.
+    ///
+    /// The payload can represent a value of type `T` in another form, such as a schema-tagged
+    /// value. The caller must guarantee that the payload corresponds to a valid value for this
+    /// register.
+    pub(crate) fn update_operation_with_payload<Payload>(
+        &self,
+        id: Id,
+        payload: Payload,
+    ) -> UpdateOperation<Id, Payload> {
         let ids = self.data.ids_after_head();
-        ids.insert_operation(id, new_value)
+        ids.insert_operation(id, payload)
             .try_into()
-            .expect("This must succeed")
+            .expect("LinkIds::insert_operation always produces an insert")
     }
 
     /// Apply an update operation received from some replica (including ourselves).

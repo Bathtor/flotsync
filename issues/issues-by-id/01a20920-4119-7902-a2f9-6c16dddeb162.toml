@@ -1,0 +1,41 @@
+id = "01a20920-4119-7902-a2f9-6c16dddeb162"
+ref = "flotsync-euh"
+title = "Classify public key assessment and feedback outcomes"
+body = """
+A4. Document read-only assessment, candidate-binding writes and trust/block feedback. Expose actionable policy refusals including trust of a blocked fingerprint and group setup with missing or ambiguous permitted keys. Distinguish pre-commit rejection from uncertain commit or reply for writes. Cover local key lookup and known-member report read failures. Verify the read/write and policy boundaries with tests.
+
+## Scope after flotsync-qc7
+
+Use ApiError<E> from the prerequisite for local key lookup, known-member reports, bundle assessment and trust/block feedback. Use typed operation failures for store access, invalid key material and policy refusals. Share commit status between the store-access variants. Expose the member and fingerprint for blocked trust, and share missing/ambiguous permitted-key reasons (member, authority scope, denial reasons or permitted count) with group setup in flotsync-hb4. Distinguish a successful read-only assessment reporting a blocked key from refused trust. Candidate writes commit bindings without granting trust. Classify shared ReplyLost at dispatch observation using the invocation mode: restore read access for queries; reconcile current key state before repeating an uncertain write. Preserve the concrete store cause and applicable recovery prerequisites. Verify local bundle access, report reads, policy decisions, and failures on either side of the commit boundary at the public API.
+
+## Agreed implementation plan
+
+1. Cover local_public_key_bundle, known_member_keys, assess_public_key_bundle (ReadOnly and StoreCandidateBindings), and record_public_key_bundle_feedback (TrustMember and BlockFingerprint). Keep their successful output types, eager dispatch and transaction semantics. Use one ErrorOperation::ManagePublicKeys (KX) for these calls. The invocation mode determines recovery at the runtime boundary. Reuse the existing scopes, classes and resolutions.
+
+2. Keep ApiError<Infallible> for the local bundle, which comes directly from loaded keys. Keep KnownMemberKeysFailure::StoreRead covering opening, reading and releasing the read transaction. PublicKeyBundleAssessmentFailure exposes StoreAccess, InvalidKeyEncoding and FingerprintMismatch. Invalid material carries the MemberKeyId and the decoding source or actual fingerprint. PublicKeyBundleFeedbackFailure exposes BlockedTrust with the MemberKeyId and StoreAccess. Both StoreAccess variants carry the original StoreError and the shared api::CommitStatus defined alongside ApiError in api/errors.rs. NotAttempted covers read-only and pre-commit store failures. Uncertain means commit was attempted and returned an error. Use ApiError for dispatch and reply loss.
+
+3. At the public operation boundary classify pre-dispatch failure and lost read replies as Runtime / Unavailable / Recreate. Lost write replies mean Request / Unavailable / Reconcile. Ordinary read and pre-commit store failures preserve the store scope, class and resolution with the key operation set. Invalid stored keys mean Record / InvalidData / Repair. Policy refusal means Record / ConflictingState / Reconcile. A commit error means Request / source class / Reconcile, even if the store recommends Retry. Keep the original StoreError and its classification accessible. Document checking this classification for any store recovery prerequisite before the reconciliation read. Reconcile uncertain writes by a fresh ReadOnly assessment of the same bundle and candidates. Check each requested binding, explicit local trust for the exact member and fingerprint, or the global block flag as applicable before deciding whether the intent remains outstanding.
+
+4. Set CommitStatus::Uncertain at the two transaction.commit() calls. Use the relevant StoreAccessSnafu selector in its operation scope and propagate typed assessment failures directly. Building the candidate report inside a write transaction is still before commit. When an exact candidate binding conflicts, check the stored bytes in that transaction. Return the typed invalid-material cause if validation fails. Handle write errors with if let Err and preserve the store conflict if validation confirms valid material or the stored material cannot be inspected. Return successful read-only observations including globally blocked fingerprints and denied authority. Successful candidate writes confirm the requested bindings committed without adding trust. Successful feedback confirms the requested trust binding or fingerprint-wide block committed. Blocked trust is a definite policy refusal before commit. Keep Rust locations in internal diagnostics. Use the existing neutral ask and eager error mapping at each public handle method. Select read/write semantics from the assessment request before moving it into dispatch.
+
+5. Define PermittedKeySelectionFailure at the domain boundary with NoPermittedKey { member_id, authority_scope, denial_reasons } and AmbiguousPermittedKeys { member_id, authority_scope, permitted_count }. Use it in the actual selection path, preserving existing denial reasons. flotsync-hb4 will expose this source in the public creation failure with the group creation phase and identity. These selection failures are not produced by bundle assessment or feedback. Preserve any existing load-specific group context.
+
+6. Extend existing runtime and security-store fixtures. Check local lookup without a store read, known-member reads including release failure, blocked read-only assessment, candidate persistence without granting trust, blocked trust leaving state unchanged and successful trust/block effects. Cover malformed stored material and fingerprint mismatch in both assessment modes using real SQLite rows that conflict with requested candidate bindings. Assert the complete set of denied authority scopes for the blocked binding; cover pre-commit failure after a staged change; and the same retryable StoreError before versus at commit for both write paths. Inspect commit status, the source and outer classifications, and resulting state. Check read-only store errors report NotAttempted. Cover pre-dispatch and lost replies for read and write modes via the actual boundary mapping, using direct mapping tests when actor fault injection would require production hooks. Exercise missing and ambiguous selection with their fields. Run targeted tests, downstream compilation and pedantic Clippy. Use property tests already in place for diagnostic code assignments.
+
+Estimate: 100–160 changed lines for public types and docs, 100–160 for transaction and dispatch conversions, 35–65 for shared selection and consumers, and 120–200 for tests (355–585 total)."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+blocked_by = ["01a22278-4751-7281-8d69-a7c324b413aa"]
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.48904Z"
+updated_at = "2026-11-29T17:07:53.845926Z"
+closed_at = "2026-11-29T17:07:53.845926Z"
+
+[[comments]]
+id = "01a22847-0975-7a71-a9f8-609ccc4ccb48"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-29T17:07:53.845926Z"

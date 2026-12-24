@@ -1,0 +1,44 @@
+id = "01a20920-41a4-7762-806e-477827cdd7ea"
+ref = "flotsync-bq1"
+title = "Document summary query and diagnostics outcomes"
+body = """
+## Agreed plan (A5, option B)
+
+Give applications a typed outcome for request_summary and precise observation guarantees for group_state and peer_routes. Use the existing shared error classification for automated recovery. The concrete error supplies the group, target and cause where relevant.
+
+### Public API and classification
+
+- Change ReplicationApi::request_summary to return FutureResult<Summary, SummaryError>. Preserve eager dispatch and optional observation of the result. Expose one non-exhaustive Snafu SummaryError through the public API and crate's normal re-exports. Use it directly in the runtime and summary manager. Move SummaryTimedOut from ApiError to this error and update all callers, implementations, mocks and examples affected by the signature.
+- Implement ErrorClassificationSource for SummaryError. Add ErrorOperation::RequestSummary in the existing fixed-width operation registry, with a unique code. Build classifications with the existing const builders. Use the registry property tests for encoding and uniqueness.
+- An unknown locally hosted group carries the group ID and calls for checking or correcting the requested group. A target outside membership carries the group ID and target and calls for correcting the request. Use InvalidRequest / CorrectRequest. A closed group carries the group ID and uses Group / ConflictingState / Reconcile. Refresh group state and select a readable group where appropriate.
+- A group present in local membership but missing from the store is a separate inconsistency. Identify the group and classify the invalid state for repair. Preserve a concrete StoreError for failures opening, reading or releasing the local transaction. Its scope, class and recovery prerequisite carry through to the summary classification with the outer operation set to RequestSummary. Log the call-site location before converting the internal store error to SummaryError::StoreAccess. Apply the same boundary to LoadSecurityError::Other and preserve its boxed cause.
+- Preserve runtime unavailability and lifecycle access failure through the runtime request-error adapter. Retain diagnostic causes where available and provide runtime-scoped recovery advice consistent with other runtime APIs. Distinguish a runtime that cannot return a reply from a remote request reaching its response timeout.
+- Remote timeout carries group ID and target and permits retry of the read-only query (Operation / Unavailable / Retry). It records that no matching reply arrived before the deadline. It establishes no peer frontier. Keep any earlier observation at its original freshness. A timeout alone establishes neither delivery nor peer reachability.
+
+### Runtime paths and observation contracts
+
+- Check local group membership, target membership and stored readability for both paths. Reuse the common membership check where both components need it. Preserve validation at the summary manager boundary. Local reads return the version vector observed in the local read transaction. A store or validation failure during these checks finishes the request before forwarding it to the remote manager.
+- For a remote target, accept a reply only for the pending correlation ID, requested group and responder. Document that a remote responder reports the version vector from its store read, capping each entry at its migration cut when one exists. Either a local or remote observation may already be stale. Keep the existing wire protocol and internal route-triggered summary behaviour. This issue concerns the public query and its evidence.
+- Document group_state as an immutable, internally consistent local metadata snapshot acquired through a running handle. A retained snapshot remains readable after shutdown or subsequent changes. Acquire a fresh one when current membership or lifecycle matters.
+- Document peer_routes as the route manager's local view when it processes the diagnostics request. Acquisition requires a running handle and a response from the component. A route observation can become stale immediately. Neither diagnostics surface establishes whether a particular request was attempted or delivered, what frontier a peer has reached, or whether an application listener is healthy. Retain the existing socket-address privacy guidance.
+
+### Verification and estimated size
+
+- Reuse the local and remote summary success scenarios. Exercise the public boundary for unknown group, closed group, non-member target, inconsistent missing record, classified store failure before remote dispatch, runtime unavailability, and remote timeout. Assert typed context and recovery advice. For the store case, also verify the source classification. Use the existing component harness to verify reply matching, including a mismatched or late reply, and absence of a successful observation on timeout.
+- Check existing snapshot and diagnostics tests for retained snapshot behaviour, acquisition after shutdown and component availability. Add focused cases for uncovered guarantees. Use the existing test socket broker and failure-injecting store as needed. Run affected replication and consumer tests, formatting, and pedantic Clippy.
+- Estimated changed lines: 55–90 for public types and classification, 35–65 for runtime wiring and consumers, 20–35 for contracts, and 60–100 for tests (170–290 total)."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.628167Z"
+updated_at = "2026-11-28T13:20:38.554355Z"
+closed_at = "2026-11-28T13:20:38.554355Z"
+
+[[comments]]
+id = "01a22250-9e9a-70d2-9c6d-472649d6a30c"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-28T13:20:38.554355Z"

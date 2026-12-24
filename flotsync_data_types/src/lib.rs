@@ -1,11 +1,14 @@
 #![deny(clippy::print_stdout)]
 #![deny(clippy::print_stderr)]
 #![deny(clippy::dbg_macro)]
-pub use chrono;
 use snafu::{Location, prelude::*};
 use std::{borrow::Cow, collections::HashMap, fmt, hash::Hash};
 
 pub mod any_data;
+/// Dependencies exposed by the data model's public API.
+pub mod deps {
+    pub use jiff;
+}
 #[allow(unused, reason = "Might re-use some already implemented things later.")]
 mod linear_data;
 pub mod row_values;
@@ -83,6 +86,48 @@ pub enum OperationError {
     #[snafu(display("The operation is invalid for the schema."))]
     SchemaValue {
         source: schema::datamodel::SchemaValueError,
+    },
+    /// A local write would move a total-order register against its declared direction.
+    #[snafu(display(
+        "Field '{field_name}' cannot change from {current_value} to {target_value} in {direction} order."
+    ))]
+    LosingTotalOrderRegisterWrite {
+        /// Name of the field targeted by the write.
+        field_name: String,
+        /// Order declared for the register.
+        direction: Direction,
+        /// Current register value.
+        current_value: Box<schema::values::PrimitiveValue>,
+        /// Value requested by the caller.
+        target_value: Box<schema::values::PrimitiveValue>,
+    },
+    /// A local write tried to move a finite-state register to a lower schema index.
+    #[snafu(display(
+        "Field '{field_name}' cannot transition backwards from {current_value} (state index {current_index}) to {target_value} (state index {target_index})."
+    ))]
+    BackwardFiniteStateTransition {
+        /// Name of the field targeted by the write.
+        field_name: String,
+        /// Schema index of the current state.
+        current_index: usize,
+        /// Schema index requested by the caller.
+        target_index: usize,
+        /// Value of the current state.
+        current_value: Box<schema::values::NullablePrimitiveValue>,
+        /// Value requested by the caller.
+        target_value: Box<schema::values::NullablePrimitiveValue>,
+    },
+    /// A local write tried to decrease a monotonic counter.
+    #[snafu(display(
+        "Field '{field_name}' is monotonic and cannot decrease from {current} to {target}."
+    ))]
+    DecreasingMonotonicCounter {
+        /// Counter field targeted by the write.
+        field_name: String,
+        /// Counter value at the write base.
+        current: u64,
+        /// Requested counter value.
+        target: u64,
     },
     #[snafu(display("The requested linear string change could not be represented."))]
     LinearStringDiff { source: text::DiffError },
@@ -246,6 +291,13 @@ pub trait TableOperations<RowId, OperationId> {
     /// Unspecified fields will remain unchanged.
     ///
     /// If any field has more than one value provided, the last one will be used.
+    ///
+    /// A total-order or finite-state register write to its current value contributes
+    /// no operation. A total-order write that would lose under the declared direction
+    /// returns [`OperationError::LosingTotalOrderRegisterWrite`] and leaves the row unchanged.
+    /// If no field contributes an operation, returns [`OperationOutcome::NoChanges`].
+    /// A write to a lower state index returns [`OperationError::BackwardFiniteStateTransition`]
+    /// and leaves the row unchanged.
     ///
     /// # Errors
     ///

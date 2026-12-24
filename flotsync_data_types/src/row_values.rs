@@ -319,8 +319,8 @@ impl RowValues {
         schema: &Schema,
         row: &impl RowValueRead,
     ) -> Result<Self, InMemoryValueDataError> {
-        let mut fields = HashMap::with_capacity(schema.columns.len());
-        for field_name in schema.columns.keys() {
+        let mut fields = HashMap::with_capacity(schema.columns().len());
+        for field_name in schema.columns().keys() {
             let value = row
                 .get_value(field_name)
                 .ok_or_else(|| InMemoryValueDataError::MissingField {
@@ -647,22 +647,22 @@ fn validate_complete_value_row(
     schema: &Schema,
     fields: &HashMap<String, NullableBasicValue>,
 ) -> Result<(), InMemoryValueDataError> {
-    if fields.len() != schema.columns.len() {
+    if fields.len() != schema.columns().len() {
         return Err(InMemoryValueDataError::FieldCountMismatch {
-            expected: schema.columns.len(),
+            expected: schema.columns().len(),
             actual: fields.len(),
         });
     }
 
     for field_name in fields.keys() {
-        if !schema.columns.contains_key(field_name.as_str()) {
+        if !schema.columns().contains_key(field_name.as_str()) {
             return Err(InMemoryValueDataError::UnknownField {
                 field_name: field_name.clone(),
             });
         }
     }
 
-    for field in &schema.columns {
+    for field in schema.columns() {
         let field_name = &field.name;
         let Some(value) = fields.get(field_name.as_str()) else {
             return Err(InMemoryValueDataError::MissingField {

@@ -26,9 +26,9 @@ Finite ownership is conditional on effect completion or a defined safe timeout/f
 Stopping must leave active completions selectable even behind queued new work or at ordinary capacity. Reliable terminal handling uses the .20 verified processed/retry contract and Summary manager's separate response ownership, not unconditional acknowledgements. Reuse gate cleanup's assertion-unwind release for test hygiene, but do not treat it as production cancellation evidence. Cover retained provider release, hung listener escalation, callback re-entry, late completions and repeated host shutdown; use scheduled timer UUIDs rather than additional timer-generation counters."""
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 blocked_by = ["01a1071c-6519-7f02-99ed-8b6b477df51f"]
 blocks = ["01a1071c-6752-77e1-b939-6ff6c711399e"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:31:04.119746Z"
-updated_at = "2026-10-04T14:22:33.699467Z"
+updated_at = "2026-11-23T14:23:41.174854Z"

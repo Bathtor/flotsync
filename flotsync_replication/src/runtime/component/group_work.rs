@@ -1,6 +1,66 @@
 //! Group-setup and pending-group support local to the runtime component.
 
 use super::*;
+use crate::api::{
+    ErrorClass,
+    ErrorClassification,
+    ErrorClassificationSource,
+    ErrorOperation,
+    ErrorResolution,
+    ErrorScope,
+};
+use flotsync_utils::{FutureResult, NonOwningPhantomData};
+use snafu::IntoError;
+use std::marker::PhantomData;
+
+/// Identifies the pending decision and commit status when a transaction fails.
+pub(super) struct DecisionContext<E> {
+    key: PendingGroupWorkKey,
+    commit_status: CommitStatus,
+    /// Selects the source type supplied by the fallible operation.
+    source: NonOwningPhantomData<E>,
+}
+
+impl<E> DecisionContext<E> {
+    pub(super) fn new(key: PendingGroupWorkKey, commit_status: CommitStatus) -> Self {
+        Self {
+            key,
+            commit_status,
+            source: PhantomData,
+        }
+    }
+}
+
+impl<E> IntoError<GroupDecisionFailure> for DecisionContext<E>
+where
+    E: ErrorClassificationSource + Into<BoxError>,
+{
+    type Source = E;
+
+    fn into_error(self, source: E) -> GroupDecisionFailure {
+        GroupDecisionFailure::Decision {
+            key: self.key,
+            commit_status: self.commit_status,
+            source_classification: source.error_classification(),
+            source: source.into(),
+        }
+    }
+}
+
+/// Preserve both the committed acceptance and what is known about activation.
+pub(super) fn activation_failure(
+    key: PendingGroupWorkKey,
+    source: GroupActivationError,
+) -> GroupDecisionError {
+    let commit_status = source.commit_status();
+    GroupDecisionFailure::Activation {
+        key,
+        commit_status,
+        source_classification: source.error_classification(),
+        source: source.into(),
+    }
+    .into()
+}
 
 /// Locally validated group-creation input before security material is prepared.
 pub(super) struct PreparedCreatedGroup {
@@ -61,6 +121,19 @@ pub(super) struct PendingGroupActivationOutcome {
     pub(super) rows: Box<RowProvider>,
 }
 
+/// Describes the committed activation whose row provider has yet to be opened.
+pub(super) struct CommittedPendingGroupActivation {
+    /// This identifies the activated work and the listener event's lineage.
+    pub(super) key: PendingGroupWorkKey,
+    /// This is the schema used to read rows for the listener.
+    pub(super) group_schema: GroupSchema,
+    /// This records the predecessor's local member index and final versions when hosted here.
+    /// It is absent for invitation activations.
+    pub(super) hosted_predecessor: Option<(MemberIndex, VersionVector)>,
+    /// This fixes the successor's read position at activation.
+    pub(super) read_token: GroupReadToken,
+}
+
 /// Verified target-group material together with its current activation state.
 pub(super) struct ValidatedInboundGroupSetup {
     pub(super) material: ReplicationGroupMaterialRecord,
@@ -78,12 +151,12 @@ pub(super) enum MigrationProposalArrival {
     RejectedConflict,
 }
 
-/// Stored outcome of accepting one listener-mediated pending work item.
-pub(super) enum PendingGroupAcceptOutcome {
-    /// The responder was stale and no matching work remains.
-    Missing,
+/// Changes prepared by processing a pending group decision.
+pub(super) enum PendingGroupDecisionOutcome {
+    /// The work and inactive group material were removed following rejection.
+    Rejected,
     /// The work was removed because its metadata snapshot cannot activate yet.
-    UnsupportedSnapshot(GroupId),
+    UnsupportedSnapshot,
     /// The work moved to accepted activation state.
     Activation(Box<PendingGroupActivationRecord>),
 }
@@ -110,7 +183,7 @@ impl ComponentBackedPendingGroupResponder {
     fn respond(
         self,
         response: PendingGroupDecisionResponseKind,
-    ) -> BoxFuture<'static, Result<(), ApiError>> {
+    ) -> FutureResult<(), GroupDecisionError> {
         let Self {
             runtime_ref,
             work_key,
@@ -122,38 +195,37 @@ impl ComponentBackedPendingGroupResponder {
         let future = runtime_ref.ask_with(move |promise| {
             ReplicationRuntimeMessage::PendingGroupDecisionResponse(Ask::new(promise, request))
         });
-        async move {
+        FutureResult::from_completion(async move {
             match future.await {
                 Ok(reply) => reply,
-                Err(_) => Err(ApiError::RuntimeUnavailable),
+                Err(_) => Err(ApiError::ReplyLost {
+                    classification: ErrorClassification::UNKNOWN
+                        .with_operation(ErrorOperation::RespondToGroupDecision)
+                        .with_scope(ErrorScope::Request)
+                        .with_class(ErrorClass::Unavailable)
+                        .with_resolution(ErrorResolution::Reconcile),
+                }),
             }
-        }
-        .boxed()
+        })
     }
 }
 
 impl GroupInvitationResponder for ComponentBackedPendingGroupResponder {
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn accept(self: Box<Self>) -> FutureResult<(), GroupDecisionError> {
         (*self).respond(PendingGroupDecisionResponseKind::Accept)
     }
 
-    fn reject(
-        self: Box<Self>,
-        reason: RejectionReason,
-    ) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), GroupDecisionError> {
         (*self).respond(PendingGroupDecisionResponseKind::Reject { reason })
     }
 }
 
 impl MigrationProposalResponder for ComponentBackedPendingGroupResponder {
-    fn accept(self: Box<Self>) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn accept(self: Box<Self>) -> FutureResult<(), GroupDecisionError> {
         (*self).respond(PendingGroupDecisionResponseKind::Accept)
     }
 
-    fn reject(
-        self: Box<Self>,
-        reason: RejectionReason,
-    ) -> BoxFuture<'static, Result<(), ApiError>> {
+    fn reject(self: Box<Self>, reason: RejectionReason) -> FutureResult<(), GroupDecisionError> {
         (*self).respond(PendingGroupDecisionResponseKind::Reject { reason })
     }
 }
@@ -162,11 +234,11 @@ impl MigrationProposalResponder for ComponentBackedPendingGroupResponder {
 pub(super) fn creator_first_member_order(
     mut members: Vec<MemberIdentity>,
     creator: &MemberIdentity,
-) -> Result<Vec<MemberIdentity>, CreateGroupError> {
+) -> Result<Vec<MemberIdentity>, CreateGroupFailure> {
     let creator_position = members
         .iter()
         .position(|member| member == creator)
-        .context(CreatorNotInMembersSnafu {
+        .with_context(|| create_group_failure::CreatorNotInMembersSnafu {
             creator: creator.clone(),
         })?;
     members.swap(0, creator_position);

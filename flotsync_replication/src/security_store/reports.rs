@@ -1,21 +1,33 @@
-//! Public-key bundle assessment reports for the security store.
+//! Application-facing key reports for the security store.
 
 use super::*;
 use flotsync_core::member::TrieMap;
+use std::collections::{HashMap, hash_map::Entry};
 
-/// Build the known-member trust report from an already-open store transaction.
+/// Build the known-member key report from an already-open store transaction.
 pub(super) async fn known_member_keys_report_from_transaction(
     transaction: &mut dyn ReplicationStoreReadTransaction,
-) -> Result<KnownMemberKeysReport, SecurityStoreError> {
-    let key_ids = transaction
-        .load_member_public_key_ids()
-        .await
-        .context(StoreAccessSnafu)?;
+) -> Result<KnownMemberKeysReport, StoreError> {
+    let load = transaction.load_member_public_key_ids().await;
+    let key_ids = log_store_failure(load)?;
     let mut keys_by_member: TrieMap<Vec<KnownMemberKeyReport>> = TrieMap::new();
+    let mut block_status_by_fingerprint: HashMap<KeyFingerprint, bool> = HashMap::new();
     for key_id in key_ids {
+        let globally_blocked = match block_status_by_fingerprint.entry(key_id.fingerprint) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let block = transaction
+                    .is_key_fingerprint_blocked(&key_id.fingerprint)
+                    .await;
+                let blocked = log_store_failure(block)?;
+                entry.insert(blocked);
+                blocked
+            }
+        };
         let trust = member_key_trust_report_from_transaction(transaction, &key_id).await?;
         let key = KnownMemberKeyReport {
             fingerprint: key_id.fingerprint,
+            globally_blocked,
             trust,
         };
         if let Some(keys) = keys_by_member.get_mut(&key_id.member_id) {
@@ -40,15 +52,13 @@ pub(super) async fn public_key_bundle_report_from_transaction(
     policy: &TrustPolicy,
     fingerprint: KeyFingerprint,
     candidate_member_ids: HashSet<MemberIdentity>,
-) -> Result<PublicKeyBundleReport, SecurityStoreError> {
-    let globally_blocked = transaction
-        .is_key_fingerprint_blocked(&fingerprint)
-        .await
-        .context(StoreAccessSnafu)?;
-    let known_records = transaction
+) -> Result<PublicKeyBundleReport, PublicKeyBundleAssessmentFailure> {
+    let block = transaction.is_key_fingerprint_blocked(&fingerprint).await;
+    let globally_blocked = assessment_store_access(block)?;
+    let load = transaction
         .load_member_public_keys_for_fingerprint(&fingerprint)
-        .await
-        .context(StoreAccessSnafu)?;
+        .await;
+    let known_records = assessment_store_access(load)?;
     let mut known_bindings = Vec::with_capacity(known_records.len());
     for record in known_records {
         public_keys_from_record(&record)?;
@@ -93,11 +103,11 @@ async fn candidate_member_key_report_from_transaction(
     member_id: MemberIdentity,
     fingerprint: KeyFingerprint,
     globally_blocked: bool,
-) -> Result<CandidateMemberKeyReport, SecurityStoreError> {
-    let records = transaction
+) -> Result<CandidateMemberKeyReport, PublicKeyBundleAssessmentFailure> {
+    let load = transaction
         .load_member_public_keys_for_member(&member_id)
-        .await
-        .context(StoreAccessSnafu)?;
+        .await;
+    let records = assessment_store_access(load)?;
     let mut binding_for_bundle = None;
     let mut other_known_fingerprints = Vec::new();
     for record in records {
@@ -128,11 +138,9 @@ async fn member_key_binding_report_from_transaction(
     policy: &TrustPolicy,
     key_id: &MemberKeyId,
     globally_blocked: bool,
-) -> Result<MemberKeyBindingReport, SecurityStoreError> {
-    let evidence = transaction
-        .load_member_key_trust_evidence(key_id)
-        .await
-        .context(StoreAccessSnafu)?;
+) -> Result<MemberKeyBindingReport, PublicKeyBundleAssessmentFailure> {
+    let load = transaction.load_member_key_trust_evidence(key_id).await;
+    let evidence = assessment_store_access(load)?;
     let trust = evidence.into();
     let authority = AuthorityScope::VALUES
         .iter()
@@ -158,10 +166,8 @@ async fn member_key_binding_report_from_transaction(
 async fn member_key_trust_report_from_transaction(
     transaction: &mut dyn ReplicationStoreReadTransaction,
     key_id: &MemberKeyId,
-) -> Result<MemberKeyTrustReport, SecurityStoreError> {
-    let evidence = transaction
-        .load_member_key_trust_evidence(key_id)
-        .await
-        .context(StoreAccessSnafu)?;
+) -> Result<MemberKeyTrustReport, StoreError> {
+    let load = transaction.load_member_key_trust_evidence(key_id).await;
+    let evidence = log_store_failure(load)?;
     Ok(evidence.into())
 }

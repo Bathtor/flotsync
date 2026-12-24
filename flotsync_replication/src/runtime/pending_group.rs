@@ -1,10 +1,11 @@
 //! Pending-group snapshot projection and embedding helpers.
 
 use super::{
-    errors::{ChangeGroupMembershipError, GroupActivationError, activation, change_membership},
+    errors::{GroupActivationError, MembershipStoreContext, activation},
     in_memory::LocalDataset,
 };
 use crate::api::{
+    ChangeGroupMembershipFailure,
     DatasetId,
     DatasetRowPageBatch,
     DatasetRowStatePatch,
@@ -24,11 +25,13 @@ use crate::api::{
     RowValueRead,
     RowValues,
     StoreError,
+    change_group_membership_failure as membership_failure,
 };
 use flotsync_core::{
     GroupId,
     versions::{UpdateId, VersionVector},
 };
+use flotsync_data_types::InMemoryValueDataError;
 use snafu::prelude::*;
 use std::num::NonZeroUsize;
 
@@ -39,14 +42,16 @@ fn initial_row_state_from_view(
     schema: &flotsync_data_types::schema::datamodel::SchemaSource,
     row_key: RowKey,
     row: &impl RowValueRead,
-) -> Result<InitialValueRow, ChangeGroupMembershipError> {
-    let row_id = RowId {
-        group_id: old_group_id,
-        dataset_id: dataset_id.clone(),
-        row_key,
-    };
-    let row = RowValues::from_row(schema.as_schema(), row)
-        .context(change_membership::SnapshotRowValueSnafu { row_id })?;
+) -> Result<InitialValueRow, MembershipSnapshotError> {
+    let row = RowValues::from_row(schema.as_schema(), row).with_context(|_| {
+        membership_snapshot_error::SnapshotRowValueSnafu {
+            row_id: RowId {
+                group_id: old_group_id,
+                dataset_id: dataset_id.clone(),
+                row_key,
+            },
+        }
+    })?;
     Ok(InitialValueRow { row_key, row })
 }
 
@@ -55,7 +60,7 @@ pub(super) async fn build_inline_initial_snapshot(
     transaction: &mut dyn ReplicationStoreReadTransaction,
     group_id: GroupId,
     group_schema: &GroupSchema,
-) -> Result<InitialSnapshot, ChangeGroupMembershipError> {
+) -> Result<InitialSnapshot, ChangeGroupMembershipFailure> {
     let mut datasets = Vec::new();
     let mut total_rows = 0usize;
     for dataset_schema in group_schema.datasets() {
@@ -73,14 +78,18 @@ pub(super) async fn build_inline_initial_snapshot(
             .scan_dataset_rows_into(&mut cursor, &mut batch)
             .await
             .map_err(StoreError::from)
-            .context(change_membership::StoreAccessSnafu)?;
-        ensure!(
-            cursor.is_exhausted(),
-            change_membership::IncompleteInitialSnapshotScanSnafu {
+            .with_context(|_| MembershipStoreContext::before_commit())?;
+        if !cursor.is_exhausted() {
+            return membership_snapshot_error::IncompleteInitialSnapshotScanSnafu {
                 group_id,
                 dataset_id: dataset_schema.dataset_id.clone(),
             }
-        );
+            .fail()
+            .boxed()
+            .context(membership_failure::PreparationSnafu {
+                source_classification: None,
+            });
+        }
 
         let rows = batch
             .rows()
@@ -95,7 +104,11 @@ pub(super) async fn build_inline_initial_snapshot(
                     &row,
                 )
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .boxed()
+            .context(membership_failure::PreparationSnafu {
+                source_classification: None,
+            })?;
         if !rows.is_empty() {
             total_rows += rows.len();
             datasets.push(InitialDatasetValueRows {
@@ -110,6 +123,27 @@ pub(super) async fn build_inline_initial_snapshot(
     } else {
         Ok(InitialSnapshot::Inline(InitialGroupValueRows { datasets }))
     }
+}
+
+/// Reports an invalid row projection or incomplete scan during snapshot preparation.
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(super)), module)]
+enum MembershipSnapshotError {
+    /// A visible row could not be represented in the successor snapshot.
+    #[snafu(display("Migration inline snapshot could not project row {row_id}: {source}"))]
+    SnapshotRowValue {
+        row_id: RowId,
+        #[snafu(source(from(InMemoryValueDataError, Box::new)))]
+        source: Box<InMemoryValueDataError>,
+    },
+    /// The unbounded snapshot scan did not return every visible row.
+    #[snafu(display(
+        "Migration inline snapshot scan for dataset '{dataset_id}' in group {group_id} did not exhaust in one storage call."
+    ))]
+    IncompleteInitialSnapshotScan {
+        group_id: GroupId,
+        dataset_id: DatasetId,
+    },
 }
 
 /// Embed one dataset's initial value rows into a store patch.

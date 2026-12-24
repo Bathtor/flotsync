@@ -14,6 +14,7 @@ use super::{
     *,
 };
 use indoc::formatdoc;
+use jiff::{Timestamp, tz::TimeZone};
 
 pub async fn run_configured_peer(config_path: &Path) -> Result<(), ReplicatedChecklistError> {
     let config = load_checklist_config(config_path)?;
@@ -217,7 +218,7 @@ pub enum ChecklistGroupSyncError {
     WorkingSet { source: ChecklistWorkingSetError },
     /// The replication runtime rejected or could not complete publication.
     #[snafu(display("{source}"))]
-    Replication { source: ApiError },
+    Replication { source: PublishError },
 }
 
 /// Structured result of one all-group checklist synchronisation pass.
@@ -388,7 +389,7 @@ impl ChecklistRepl {
     {
         self.replication
             .group_state()
-            .context(repl_error::ReplicationSnafu)
+            .context(repl_error::ReplicationAccessSnafu)
     }
 
     /// Count groups whose rows remain application-readable in the current runtime view.
@@ -437,6 +438,9 @@ impl ChecklistRepl {
             match self.handle_command(command).await {
                 Ok(true) => continue 'repl,
                 Ok(false) => break 'repl,
+                Err(error @ ReplicatedChecklistError::PublicationRecoveryRequired { .. }) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     eprintln!("{error}");
                     continue 'repl;
@@ -673,6 +677,11 @@ impl ChecklistRepl {
     ///
     /// Reconciliation results created by the initial event drain deliberately
     /// remain dirty for the next explicit sync.
+    ///
+    /// # Errors
+    ///
+    /// A publication which requires recovery stops the pass immediately.
+    /// Its group and the remaining groups retain their pending edits.
     pub async fn synchronise_groups(
         &mut self,
         dialog: &mut ChecklistDialog<'_>,
@@ -731,6 +740,18 @@ impl ChecklistRepl {
                         group_id,
                         mutation_count,
                     });
+                }
+                Err(ChecklistGroupSyncError::Replication { source })
+                    if !matches!(
+                        source,
+                        ApiError::OperationFailed {
+                            source: PublicationFailure::Rejected { .. }
+                                | PublicationFailure::FailedBeforeCommit { .. },
+                        }
+                    ) =>
+                {
+                    return Err(source)
+                        .context(repl_error::PublicationRecoveryRequiredSnafu { group_id });
                 }
                 Err(error) => {
                     group_outcomes.push(ChecklistGroupSyncOutcome::Failed { group_id, error });
@@ -848,7 +869,7 @@ impl ChecklistRepl {
             let lineage = read_position.lineage();
             ChecklistSession::validate_listener_changes(groups.as_ref(), lineage, &changes)?;
             match lineage {
-                DataChangeLineage::Update => {
+                DataChangeLineage::GroupIntroduced | DataChangeLineage::Update => {
                     self.session
                         .working_set
                         .enqueue_row_changes(changes)
@@ -1140,8 +1161,9 @@ Run `sync` again to publish them.
         limit: Option<usize>,
     ) {
         let events = self.session.working_set.events();
+        let zone = TimeZone::system();
         for event in events.iter().rev().take(limit.unwrap_or(usize::MAX)) {
-            println!("event {}:", format_timestamp(event.timestamp));
+            println!("event {}:", format_timestamp(event.timestamp, zone.clone()));
             for change in &event.changes {
                 let item_id = change.item_id();
                 println!(
@@ -1183,7 +1205,7 @@ Run `sync` again to publish them.
         let snapshot = diagnostics_api
             .peer_routes()
             .await
-            .context(repl_error::ReplicationSnafu)?;
+            .context(repl_error::ReplicationAccessSnafu)?;
         let groups = self.group_state()?;
         let report = ChecklistPeerDiagnostics::new(snapshot, groups.as_ref());
         println!("{report}");
@@ -1437,10 +1459,15 @@ const fn cut_relation_label(relation: Option<AcceptedCutRelation>) -> &'static s
     }
 }
 
-fn format_timestamp(timestamp: SystemTime) -> String {
-    DateTime::<Local>::from(timestamp)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
+/// Render an event in the given zone, falling back to the raw instant outside Jiff's range.
+fn format_timestamp(timestamp: SystemTime, zone: TimeZone) -> String {
+    match Timestamp::try_from(timestamp) {
+        Ok(instant) => {
+            let local = instant.to_zoned_datetime(zone);
+            local.strftime("%F %T %:z").to_string()
+        }
+        Err(_) => format!("{timestamp:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -1460,6 +1487,11 @@ mod tests {
     };
     use flotsync_replication::{
         BatchProvider,
+        ErrorClass,
+        ErrorClassification,
+        ErrorOperation,
+        ErrorResolution,
+        ErrorScope,
         MigrationId,
         PreviousRow,
         PreviousRowAbsence,
@@ -1478,6 +1510,16 @@ mod tests {
         future::{self, BoxFuture},
     };
     use std::{borrow::Cow, collections::VecDeque, io::Cursor};
+
+    #[test]
+    fn event_timestamp_display_includes_offset_seconds_when_present() {
+        let offset = jiff::tz::Offset::from_seconds(-30).unwrap();
+        let zone = TimeZone::fixed(offset);
+        assert_eq!(
+            format_timestamp(SystemTime::UNIX_EPOCH, zone),
+            "1969-12-31 23:59:30 -00:00:30"
+        );
+    }
 
     /// Reload one test store through the application startup boundary into a fresh working set.
     fn reload_test_working_set(
@@ -1992,7 +2034,7 @@ mod tests {
     }
 
     #[test]
-    fn listener_preserves_the_read_token_for_an_empty_data_event() {
+    fn draining_an_empty_group_introduction_records_its_read_token() {
         let member = MemberIdentity::from_array(["alice"]);
         let group_id = GroupId::new_random();
         let fixture = load_test_runtime_with_groups(&member, [group_id]);
@@ -2002,18 +2044,39 @@ mod tests {
             .expect("group token should load during startup");
 
         block_on(fixture.listener.on_event(ReplicationEvent::DataChanged {
-            position: data_change_read_position(DataChangeLineage::Update, read_token.clone()),
+            position: data_change_read_position(
+                DataChangeLineage::GroupIntroduced,
+                read_token.clone(),
+            ),
             rows: Box::new(VecRowProvider::new(Vec::new())),
         }))
         .expect("empty data event should reach the listener");
 
-        let event = fixture
-            .receivers
-            .events
-            .try_recv()
-            .expect("empty event should retain one token-only event");
-        assert_eq!(event.read_position.group_read_token(), &read_token);
-        assert!(event.changes.is_empty());
+        let mut repl = ChecklistRepl::new(
+            test_app_config(),
+            member,
+            fixture.runtime.clone(),
+            fixture.receivers,
+            ChecklistSession::new(ChecklistWorkingSet::new()),
+        );
+        assert!(matches!(
+            repl.session.working_set.group_read_token(&group_id),
+            Err(ChecklistWorkingSetError::MissingApplicationReadToken)
+        ));
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::new();
+        let mut dialog = ChecklistDialog::new(&mut input, &mut output);
+        let report = repl
+            .drain_listener_queue(&mut dialog)
+            .expect("empty introduction should drain");
+        assert_eq!(report.event_count, 1);
+        assert_eq!(
+            repl.session
+                .working_set
+                .group_read_token(&group_id)
+                .expect("introduction should record the group token"),
+            read_token
+        );
 
         block_on(fixture.runtime.shutdown()).expect("test runtime should shut down");
     }
@@ -2405,6 +2468,59 @@ mod tests {
     }
 
     #[test]
+    fn sync_stops_after_committed_listener_failure() {
+        let member = MemberIdentity::from_array(["alice"]);
+        let first_group = GroupId(Uuid::from_u128(72_020));
+        let second_group = GroupId(Uuid::from_u128(72_021));
+        let fixture = load_test_runtime_with_group_records(
+            &member,
+            [
+                named_test_group(first_group, &member, "first"),
+                named_test_group(second_group, &member, "second"),
+            ],
+        );
+        // Disconnect the runtime's listener and keep the REPL's independent
+        // queue available so only the publication handoff fails.
+        drop(fixture.receivers);
+        let (_listener, receivers) = ChecklistListener::pair();
+        let mut working_set = fixture.working_set;
+        for group_id in [first_group, second_group] {
+            working_set.add_item(ChecklistItemAssociation::Group(group_id), "pending");
+        }
+        let mut repl = ChecklistRepl::new(
+            test_app_config(),
+            member,
+            fixture.runtime.clone(),
+            receivers,
+            ChecklistSession::new(working_set),
+        );
+
+        let error = synchronise_test_groups(&mut repl)
+            .expect_err("committed publication with a failed handoff must stop the sync");
+        assert!(matches!(
+            error,
+            ReplicatedChecklistError::PublicationRecoveryRequired {
+                group_id,
+                source: ApiError::OperationFailed { source: PublicationFailure::CommittedListenerFailed { .. } },
+            } if group_id == first_group
+        ));
+        assert_eq!(
+            repl.session.working_set.dirty_group_ids(),
+            HashSet::from([first_group, second_group])
+        );
+        let mut transaction = block_on(fixture.store.begin_read_transaction())
+            .expect("test store should open a read transaction");
+        for (group_id, expected_version) in [(first_group, 1), (second_group, 0)] {
+            let group = block_on(transaction.load_replication_group(&group_id))
+                .expect("group read should succeed")
+                .expect("group should exist");
+            assert_eq!(group.version_vector.version_at(0), expected_version);
+        }
+        block_on(transaction.release()).expect("test transaction should release");
+        block_on(fixture.runtime.shutdown()).expect("test runtime should shut down");
+    }
+
+    #[test]
     fn sync_continues_after_failure_and_defers_listener_draining() {
         let member = MemberIdentity::from_array(["alice"]);
         let unknown_group = GroupId(Uuid::from_u128(72_010));
@@ -2477,7 +2593,15 @@ mod tests {
             group_outcomes: vec![ChecklistGroupSyncOutcome::Failed {
                 group_id: known_group,
                 error: ChecklistGroupSyncError::Replication {
-                    source: ApiError::RuntimeUnavailable,
+                    source: ApiError::RuntimeUnavailable {
+                        classification: Some(
+                            ErrorClassification::UNKNOWN
+                                .with_scope(ErrorScope::Runtime)
+                                .with_class(ErrorClass::Unavailable)
+                                .with_resolution(ErrorResolution::Recreate)
+                                .with_operation(ErrorOperation::Publish),
+                        ),
+                    },
                 },
             }],
             listener_drain_deferred: true,
@@ -2490,7 +2614,7 @@ mod tests {
         assert_eq!(
             repl.format_sync_report(&failed_report)
                 .expect("failed sync report should format"),
-            "sync incomplete:\n  groups:\n    known: failed: Replication runtime component became unavailable.\n  listener events: 0 applied before publication; later events deferred because a group publication failed\n  applied events: 0\n  unsynchronised local items: 0\n  dirty groups: known"
+            "sync incomplete:\n  groups:\n    known: failed: Publication was not submitted: Replication runtime component became unavailable.\n  listener events: 0 applied before publication; later events deferred because a group publication failed\n  applied events: 0\n  unsynchronised local items: 0\n  dirty groups: known"
         );
 
         block_on(fixture.runtime.shutdown()).expect("test runtime should shut down");

@@ -26,9 +26,9 @@ Retain one shared arrival-ordered mailbox; only its actual head can supply new-f
 An arrival-linked slot arena gives constant-time removal once matched, while scans remain bounded/resumable. Preserve first-match order for a flow, invalidate saved cursors when a receive pattern changes, and protect against slot reuse/removal by other flows. Keep completion-capacity reservation hooks distinct from ordinary ingress limits and lifecycle control. The accepted head-blocked traces are executable fixture candidates, not yet implementation evidence."""
 status = "open"
 type = "task"
-priority = 1
+priority = 2
 blocked_by = ["01a1071c-5f8e-7110-9a0d-c80ffd2f3325"]
 blocks = ["01a1071c-61c9-7cc3-818c-9aa5544e6fdc"]
 parent = "01a05e50-a099-7052-aefe-95c3c71cd02e"
 created_at = "2026-10-04T13:31:02.702588Z"
-updated_at = "2026-10-04T14:22:29.335735Z"
+updated_at = "2026-11-23T14:23:41.087409Z"

@@ -1,6 +1,12 @@
 //! Public member-key trust, discovery, and bootstrap validation helpers.
 
 use super::*;
+use crate::api::security::{
+    KnownMemberKeysFailure,
+    KnownPublicKeyBundleFailure,
+    PublicKeyBundleAssessmentFailure,
+    PublicKeyBundleFeedbackFailure,
+};
 
 impl DeliverySecurity {
     /// Return local availability of exact public key material for discovery verification.
@@ -37,21 +43,26 @@ impl DeliverySecurity {
     pub(crate) async fn assess_public_key_bundle(
         &self,
         request: AssessPublicKeyBundleRequest,
-    ) -> Result<PublicKeyBundleReport, DeliverySecurityError> {
-        self.security_store
-            .assess_public_key_bundle(request)
-            .await
-            .context(SecurityStoreSnafu)
+    ) -> Result<PublicKeyBundleReport, PublicKeyBundleAssessmentFailure> {
+        self.security_store.assess_public_key_bundle(request).await
     }
 
     /// Report stored member-key bindings and their local trust evidence.
     pub(crate) async fn known_member_keys_report(
         &self,
-    ) -> Result<KnownMemberKeysReport, DeliverySecurityError> {
-        self.security_store
-            .known_member_keys_report()
-            .await
-            .context(SecurityStoreSnafu)
+    ) -> Result<KnownMemberKeysReport, KnownMemberKeysFailure> {
+        self.security_store.known_member_keys_report().await
+    }
+
+    /// Look up the local public key bundle for the exact member and fingerprint.
+    ///
+    /// `Some` contains the bundle regardless of trust or block state. `None` means the binding
+    /// is absent.
+    pub(crate) async fn known_public_key_bundle(
+        &self,
+        key_id: MemberKeyId,
+    ) -> Result<Option<PublicKeyBundle>, KnownPublicKeyBundleFailure> {
+        self.security_store.known_public_key_bundle(key_id).await
     }
 
     /// Ensure one directly acquired public key bundle as candidate discovery key material.
@@ -70,11 +81,10 @@ impl DeliverySecurity {
     pub(crate) async fn record_public_key_bundle_feedback(
         &self,
         request: RecordPublicKeyBundleFeedbackRequest,
-    ) -> Result<(), DeliverySecurityError> {
+    ) -> Result<(), PublicKeyBundleFeedbackFailure> {
         self.security_store
             .record_public_key_bundle_feedback(request)
             .await
-            .context(SecurityStoreSnafu)
     }
 
     /// Verify one exact encoded discovery claim payload against selected member key material.

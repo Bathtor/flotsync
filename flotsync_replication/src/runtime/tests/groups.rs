@@ -1,6 +1,27 @@
 //! Group-membership and pending-group workflow scenarios.
 
 use super::*;
+use crate::{
+    api::{
+        CommitStatus,
+        ErrorClassificationSource,
+        ErrorOperation,
+        GroupDecisionError,
+        GroupDecisionFailure,
+        GroupMigrationPolicy,
+        security::PermittedKeySelectionFailure,
+    },
+    runtime::ReplicationRuntimeMessage,
+};
+use flotsync_core::membership::GroupMembersError;
+use flotsync_utils::FutureResult;
+use kompact::prelude::{ActorRefFactory, Fulfillable};
+use std::collections::HashMap;
+
+const CREATE_GROUP_CLASSIFICATION: ErrorClassification =
+    ErrorClassification::UNKNOWN.with_operation(ErrorOperation::CreateGroup);
+const MEMBERSHIP_CLASSIFICATION: ErrorClassification =
+    ErrorClassification::UNKNOWN.with_operation(ErrorOperation::ChangeGroupMembership);
 
 #[test]
 fn runtime_group_state_projection_rejects_duplicate_group_ids() {
@@ -222,27 +243,30 @@ fn runtime_startup_hydrates_persisted_group_memberships_from_store() {
 }
 
 #[test]
-fn group_state_retains_one_coherent_view_across_publications() {
+fn local_group_introduction_commits_before_reply_and_precedes_updates() {
     let alice_member = alice_member();
     let group_schema = docs_group_schema();
     let store = sqlite_store(alice_member.clone());
-    let builder = runtime_builder(
-        app_alice_id(),
-        store.clone(),
-        Arc::new(ListenerStub::default()),
-    );
+    let listener = Arc::new(ListenerStub::default());
+    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
     let runtime = load_runtime(builder);
     let before_creation = runtime
         .group_state()
         .expect("initial group state should be available");
 
-    let group_id = wait_for_test_reply(runtime.create_group(CreateGroupRequest {
-        group_name: Some("project notes".to_owned()),
-        message: Some("discard after activation".to_owned()),
-        members: vec![alice_member.clone()],
-        group_schema: group_schema.clone(),
-    }))
-    .expect("group creation should succeed");
+    let (group_id, introduced_token) = introduction_before_reply(&listener, store.as_ref(), || {
+        runtime.create_group(CreateGroupRequest {
+            group_name: Some("project notes".to_owned()),
+            message: Some("discard after activation".to_owned()),
+            members: vec![alice_member.clone()],
+            group_schema: group_schema.clone(),
+        })
+    });
+    assert_eq!(introduced_token.group_id(), group_id);
+    assert_eq!(
+        listener.captured_data_changes(),
+        vec![CapturedDataChange { rows: Vec::new() }]
+    );
 
     let after_creation = runtime
         .group_state()
@@ -262,11 +286,286 @@ fn group_state_retains_one_coherent_view_across_publications() {
     );
     assert_eq!(after_creation.groups().count(), 1);
 
+    let row_id = test_row_id(group_id, docs_dataset_id(), 35);
+    let receipt = publish_changes(
+        runtime.as_ref(),
+        introduced_token.clone(),
+        vec![RowMutation::Upsert {
+            row_id: row_id.clone(),
+            row: crate::row_values! { "title" => "first update" },
+        }],
+    );
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![
+            DataChangeLineage::GroupIntroduced,
+            DataChangeLineage::Update
+        ]
+    );
+    assert_eq!(
+        listener.captured_data_change_read_tokens(),
+        vec![introduced_token, receipt.read_token]
+    );
+    assert_eq!(
+        listener.captured_data_changes()[1].rows,
+        vec![CapturedRowChange::Upsert {
+            row_id,
+            title: "first update".to_owned()
+        }]
+    );
+
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
     assert!(matches!(
         runtime.group_state(),
-        Err(ApiError::RuntimeUnavailable)
+        Err(ApiError::RuntimeUnavailable {
+            classification: None
+        })
     ));
+    assert_eq!(
+        after_creation
+            .group(&group_id)
+            .and_then(|group| group.group_name()),
+        Some("project notes")
+    );
+}
+
+/// Check that an introduction is committed while its callback still holds the API reply.
+fn introduction_before_reply<T, E: std::fmt::Debug>(
+    listener: &ListenerStub,
+    store: &SqliteReplicationStore,
+    request: impl FnOnce() -> FutureResult<T, E>,
+) -> (T, GroupReadToken) {
+    let release = listener.pause_next_data_change();
+    let mut reply = std::pin::pin!(request());
+    assert!(
+        reply.as_mut().now_or_never().is_none(),
+        "request must start without replying before the introduction"
+    );
+    listener.wait_for_data_change_count(1);
+    assert!(
+        reply.as_mut().now_or_never().is_none(),
+        "request must still be pending while the listener callback is held"
+    );
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
+    let mut tokens = listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    let token = tokens.pop().expect("introduction should carry a token");
+    let group = load_persisted_group(store, token.group_id());
+    assert_eq!(token.version(), &group.version_vector);
+    release
+        .fulfil(())
+        .expect("listener callback should be waiting");
+    let outcome = wait_for_test_reply(reply).expect("request should succeed after callback");
+    (outcome, token)
+}
+
+#[test]
+#[deny(unused_must_use)]
+fn create_group_proceeds_without_a_reply_observer() {
+    let alice = alice_member();
+    let store = sqlite_store(alice.clone());
+    let listener = Arc::new(ListenerStub::default());
+    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
+    let runtime = load_runtime(builder);
+    let api: &dyn ReplicationApi = runtime.as_ref();
+
+    api.create_group(CreateGroupRequest {
+        group_name: Some("unobserved group".to_owned()),
+        members: vec![alice],
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    });
+    listener.wait_for_data_change_count(1);
+
+    let tokens = listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    let group = load_persisted_group(store.as_ref(), tokens[0].group_id());
+    assert_eq!(group.group_name.as_deref(), Some("unobserved group"));
+    let groups = runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group.group_id).is_some());
+}
+
+#[test]
+fn create_group_distinguishes_pre_commit_failure_from_commit_uncertainty() {
+    let local_member = alice_member();
+    let fixture = load_failing_runtime_fixture(
+        app_alice_id(),
+        local_member.clone(),
+        ApplicationSchemas::EMPTY,
+    );
+    let request = CreateGroupRequest {
+        group_name: Some("creation outcome".to_owned()),
+        members: vec![local_member],
+        ..Default::default()
+    };
+    let store_classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Transaction)
+        .with_class(ErrorClass::ConcurrentAccess)
+        .with_resolution(ErrorResolution::Retry);
+    fixture
+        .store
+        .fail_after_next_group_insert(store_classification);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(request.clone()))
+            .expect_err("the insert should report an error"),
+    );
+    assert!(
+        matches!(&failure, CreateGroupFailure::StoreAccess { source } if
+            source.classification() == store_classification
+        )
+    );
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(
+        failure.classification(),
+        store_classification.with_operation(ErrorOperation::CreateGroup)
+    );
+    assert_no_group_created(&fixture.runtime, fixture.store.as_ref());
+
+    fixture
+        .store
+        .fail_after_next_commit_with(store_classification);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(request))
+            .expect_err("the commit should report an error"),
+    );
+    let CreateGroupFailure::CommitUncertain { group_id, source } = &failure else {
+        panic!("expected commit uncertainty, got {failure:?}");
+    };
+    let group_id = *group_id;
+    assert_eq!(source.classification(), store_classification);
+    assert_eq!(
+        failure.status(),
+        GroupCreationStatus::CreationUncertain { group_id }
+    );
+    assert_eq!(
+        failure.classification(),
+        CREATE_GROUP_CLASSIFICATION
+            .with_scope(ErrorScope::Request)
+            .with_class(store_classification.class)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+    assert_eq!(fixture.listener.captured_data_changes(), []);
+    let persisted = load_persisted_group(fixture.store.as_ref(), group_id);
+    assert_eq!(persisted.group_name.as_deref(), Some("creation outcome"));
+    let groups = fixture
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group_id).is_none());
+
+    wait_for_test_reply(fixture.runtime.shutdown()).expect("original runtime should shut down");
+    let restarted = load_runtime(runtime_builder(
+        app_alice_id(),
+        fixture.store.clone(),
+        Arc::new(ListenerStub::default()),
+    ));
+    let groups = restarted
+        .group_state()
+        .expect("reloaded group state should be available");
+    assert!(groups.group(&group_id).is_some());
+    wait_for_test_reply(restarted.shutdown()).expect("reloaded runtime should shut down");
+}
+
+#[test]
+fn create_group_reports_live_state_preparation_failure_before_commit() {
+    let local_member = alice_member();
+    let fixture = load_failing_runtime_fixture(
+        app_alice_id(),
+        local_member.clone(),
+        ApplicationSchemas::EMPTY,
+    );
+    let duplicate_record = inactive_group_record(
+        GroupId(Uuid::from_u128(40)),
+        vec![local_member.clone()],
+        GroupSchema::default(),
+    );
+    fixture
+        .store
+        .override_loaded_groups(vec![duplicate_record.clone(), duplicate_record]);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+            members: vec![local_member],
+            ..Default::default()
+        }))
+        .expect_err("invalid group projection should prevent creation"),
+    );
+    assert!(matches!(failure, CreateGroupFailure::Installation { .. }));
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(failure.classification(), CREATE_GROUP_CLASSIFICATION);
+    assert_eq!(fixture.listener.captured_data_changes(), []);
+    assert_no_group_created(&fixture.runtime, fixture.sqlite_owner.as_ref());
+}
+
+#[test]
+fn create_group_invites_before_listener_reply_and_reports_created_on_rejection() {
+    let (_endpoint_lease, [alice, bob]) = load_mutually_trusted_runtime_mesh(&[
+        (app_alice_id(), alice_member()),
+        (app_bob_id(), bob_member()),
+    ]);
+    alice
+        .runtime
+        .wait_for_direct_peer_route_for_test(&bob.local_member);
+    let request = CreateGroupRequest {
+        members: vec![alice.local_member.clone(), bob.local_member.clone()],
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    };
+    alice.listener.reject_next_data_change();
+    let release = alice.listener.pause_next_data_change();
+    let mut reply = std::pin::pin!(alice.runtime.create_group(request.clone()));
+    alice.listener.wait_for_data_change_count(1);
+    let tokens = alice.listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    let initial_token = &tokens[0];
+    let group_id = initial_token.group_id();
+    let persisted = load_persisted_group(alice.store.as_ref(), group_id);
+    assert_eq!(initial_token.version(), &persisted.version_vector);
+    let groups = alice
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group_id).is_some());
+    assert_eq!(
+        alice.listener.captured_data_change_lineages(),
+        [DataChangeLineage::GroupIntroduced]
+    );
+    accept_one_creation_invitation(&bob.listener, group_id, &request.members);
+    assert!(reply.as_mut().now_or_never().is_none());
+    release
+        .fulfil(())
+        .expect("listener callback should be waiting");
+
+    let failure = creation_failure(wait_for_test_reply(reply).expect_err("listener should reject"));
+    assert!(matches!(
+        failure,
+        CreateGroupFailure::Listener {
+            source: ListenerError::Rejected { .. },
+            ..
+        }
+    ));
+    assert_eq!(failure.status(), GroupCreationStatus::Created { group_id });
+    assert_eq!(
+        failure.classification(),
+        CREATE_GROUP_CLASSIFICATION
+            .with_scope(ErrorScope::ApplicationView)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+
+    let second_id = wait_for_test_reply(alice.runtime.create_group(request))
+        .expect("repeating the request should create a separate group");
+    assert_ne!(second_id, group_id);
+    let groups = alice
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    assert!(groups.group(&group_id).is_some());
+    assert!(groups.group(&second_id).is_some());
+    assert_eq!(load_persisted_groups(alice.store.as_ref()).len(), 2);
 }
 
 #[test]
@@ -328,76 +627,416 @@ fn create_group_persists_membership_across_runtime_restart() {
 }
 
 #[test]
+fn replacement_key_and_store_failures_leave_the_predecessor_writable() {
+    let (test, mut request) = membership_replacement_fixture();
+    let group_id = request.group_id;
+    let missing_member = bob_member();
+    request.add_members.insert(missing_member.clone());
+    let failure = membership_operation_failure(
+        wait_for_test_reply(test.runtime.change_group_membership(request.clone()))
+            .expect_err("unknown member key should prevent replacement"),
+    );
+    assert!(matches!(
+        &failure,
+        ChangeGroupMembershipFailure::KeySelection {
+            source: PermittedKeySelectionFailure::NoPermittedKey { member_id, .. },
+        } if member_id == &missing_member
+    ));
+    assert_eq!(failure.status(), MembershipReplacementStatus::NotStaged);
+    assert_eq!(
+        failure.classification(),
+        MEMBERSHIP_CLASSIFICATION
+            .with_scope(ErrorScope::Record)
+            .with_class(ErrorClass::ConflictingState)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+
+    let store_classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Transaction)
+        .with_class(ErrorClass::ConcurrentAccess)
+        .with_resolution(ErrorResolution::Retry);
+    test.store.fail_next_read_release(store_classification);
+    let failure = membership_operation_failure(
+        wait_for_test_reply(test.runtime.change_group_membership(request))
+            .expect_err("snapshot transaction release should prevent staging"),
+    );
+    assert!(matches!(
+        &failure,
+        ChangeGroupMembershipFailure::StoreAccess { source } if
+            source.classification() == store_classification
+    ));
+    assert_eq!(failure.status(), MembershipReplacementStatus::NotStaged);
+    assert_eq!(
+        failure.classification(),
+        store_classification.with_operation(ErrorOperation::ChangeGroupMembership)
+    );
+    let groups = load_persisted_groups(test.store.as_ref());
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(load_pending_group_activations(test.store.as_ref()), []);
+    assert_live_group_lifecycle(&test.runtime, group_id, &ReplicationGroupLifecycle::Open);
+    assert_eq!(
+        test.listener.captured_data_change_lineages(),
+        [DataChangeLineage::GroupIntroduced]
+    );
+}
+
+#[test]
+fn replacement_staging_commit_error_reports_the_stored_direction() {
+    let (test, request) = membership_replacement_fixture();
+    let old_group_id = request.group_id;
+    let store_classification = STORE_UNKNOWN
+        .with_class(ErrorClass::Unavailable)
+        .with_resolution(ErrorResolution::WaitForResume);
+    test.store.fail_after_next_commit_with(store_classification);
+
+    let failure = membership_operation_failure(
+        wait_for_test_reply(test.runtime.change_group_membership(request))
+            .expect_err("staging commit should report an error"),
+    );
+    let MembershipReplacementStatus::StagingUncertain { migration_id } = failure.status() else {
+        panic!("expected uncertain staging, got {failure:?}");
+    };
+    assert_eq!(migration_id.old_group_id, old_group_id);
+    assert_eq!(
+        failure.classification(),
+        MEMBERSHIP_CLASSIFICATION
+            .with_scope(ErrorScope::Request)
+            .with_class(store_classification.class)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+    assert_staged_replacement(test.store.as_ref(), migration_id);
+    assert_live_group_lifecycle(
+        &test.runtime,
+        old_group_id,
+        &ReplicationGroupLifecycle::Open,
+    );
+    assert_eq!(
+        test.listener.captured_data_change_lineages(),
+        [DataChangeLineage::GroupIntroduced]
+    );
+}
+
+#[test]
+fn replacement_reports_pending_and_uncertain_activation_at_distinct_checkpoints() {
+    for (commit_status, class) in [
+        (CommitStatus::NotAttempted, ErrorClass::ConcurrentAccess),
+        (CommitStatus::Uncertain, ErrorClass::Unknown),
+    ] {
+        let (test, request) = membership_replacement_fixture();
+        let old_group_id = request.group_id;
+        match commit_status {
+            CommitStatus::NotAttempted => test.store.fail_next_activate_replication_group(),
+            CommitStatus::Uncertain => test.store.fail_after_next_activation_commit(),
+        }
+        let failure = membership_operation_failure(
+            wait_for_test_reply(test.runtime.change_group_membership(request))
+                .expect_err("activation should report an error"),
+        );
+        let ChangeGroupMembershipFailure::Activation { migration_id, .. } = &failure else {
+            panic!("expected an activation failure, got {failure:?}");
+        };
+        let migration_id = *migration_id;
+        assert_eq!(migration_id.old_group_id, old_group_id);
+        assert_eq!(
+            failure.classification(),
+            MEMBERSHIP_CLASSIFICATION
+                .with_scope(ErrorScope::Group)
+                .with_class(class)
+                .with_resolution(ErrorResolution::Reconcile)
+        );
+        match commit_status {
+            CommitStatus::NotAttempted => {
+                assert_eq!(
+                    failure.status(),
+                    MembershipReplacementStatus::ActivationPending { migration_id }
+                );
+                assert_staged_replacement(test.store.as_ref(), migration_id);
+            }
+            CommitStatus::Uncertain => {
+                assert_eq!(
+                    failure.status(),
+                    MembershipReplacementStatus::ActivationUncertain { migration_id }
+                );
+                assert_committed_replacement(test.store.as_ref(), migration_id);
+            }
+        }
+        let live_groups = test
+            .runtime
+            .group_state()
+            .expect("group state should be readable");
+        assert!(live_groups.group(&migration_id.new_group_id).is_none());
+        assert!(matches!(
+            live_groups.group(&old_group_id).expect("predecessor should be live").lifecycle(),
+            ReplicationGroupLifecycle::ReadOnly { successor_group_id, .. } if *successor_group_id == migration_id.new_group_id
+        ));
+        assert_eq!(
+            test.listener.captured_data_change_lineages(),
+            [DataChangeLineage::GroupIntroduced]
+        );
+
+        wait_for_test_reply(test.runtime.shutdown()).expect("original runtime should shut down");
+        let restarted = load_runtime(runtime_builder(
+            app_alice_id(),
+            test.store.clone(),
+            Arc::new(ListenerStub::default()),
+        ));
+        assert_committed_replacement(test.store.as_ref(), migration_id);
+        assert_live_group_lifecycle(
+            &restarted,
+            migration_id.new_group_id,
+            &ReplicationGroupLifecycle::Open,
+        );
+        wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
+    }
+}
+
+#[test]
+fn replacement_listener_rejection_preserves_the_active_successor() {
+    let (test, request) = membership_replacement_fixture();
+    test.listener.reject_next_data_change();
+    let release = test.listener.pause_next_data_change();
+    let mut reply = std::pin::pin!(test.runtime.change_group_membership(request));
+    test.listener.wait_for_data_change_count(2);
+    let lineages = test.listener.captured_data_change_lineages();
+    let DataChangeLineage::GroupReplacement { migration_id } = lineages[1] else {
+        panic!("expected the replacement event");
+    };
+    assert!(reply.as_mut().now_or_never().is_none());
+    release
+        .fulfil(())
+        .expect("listener should be awaiting release");
+    let failure = membership_operation_failure(
+        wait_for_test_reply(reply).expect_err("the local listener should reject replacement"),
+    );
+    assert!(matches!(
+        &failure,
+        ChangeGroupMembershipFailure::Listener {
+            source: ListenerError::Rejected { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        failure.status(),
+        MembershipReplacementStatus::Activated { migration_id }
+    );
+    assert_eq!(
+        failure.classification(),
+        MEMBERSHIP_CLASSIFICATION
+            .with_scope(ErrorScope::ApplicationView)
+            .with_resolution(ErrorResolution::Reconcile)
+    );
+    assert_committed_replacement(test.store.as_ref(), migration_id);
+    assert_live_group_lifecycle(
+        &test.runtime,
+        migration_id.new_group_id,
+        &ReplicationGroupLifecycle::Open,
+    );
+}
+
+#[test]
+fn replacement_finishes_after_the_result_observer_is_dropped() {
+    let (test, request) = membership_replacement_fixture();
+    drop(test.runtime.change_group_membership(request));
+    test.listener.wait_for_data_change_count(2);
+    let DataChangeLineage::GroupReplacement { migration_id } =
+        test.listener.captured_data_change_lineages()[1]
+    else {
+        panic!("expected the replacement event");
+    };
+    assert_committed_replacement(test.store.as_ref(), migration_id);
+    assert_live_group_lifecycle(
+        &test.runtime,
+        migration_id.new_group_id,
+        &ReplicationGroupLifecycle::Open,
+    );
+}
+
+/// Load a single-member predecessor group with injectable replacement faults.
+fn membership_replacement_fixture() -> (
+    RuntimeFixture<FailingStore<SqliteReplicationStore>>,
+    ChangeGroupMembershipRequest,
+) {
+    let member = alice_member();
+    let test =
+        load_failing_runtime_fixture(app_alice_id(), member.clone(), ApplicationSchemas::EMPTY);
+    let group_id = wait_for_test_reply(test.runtime.create_group(CreateGroupRequest {
+        members: vec![member],
+        ..Default::default()
+    }))
+    .expect("predecessor creation should succeed");
+    (
+        test,
+        ChangeGroupMembershipRequest {
+            group_id,
+            ..Default::default()
+        },
+    )
+}
+
+/// Return an operation failure and reject unexpected dispatch failures.
+fn membership_operation_failure(error: ChangeGroupMembershipError) -> ChangeGroupMembershipFailure {
+    match error {
+        ApiError::OperationFailed { source } => source,
+        error => panic!("expected an operation failure, got {error:?}"),
+    }
+}
+
+/// Verify that the store accepted a direction but has not activated the successor.
+fn assert_staged_replacement(store: &impl ReplicationStore, migration_id: MigrationId) {
+    let [old] = load_persisted_groups(store)
+        .try_into()
+        .expect("only the predecessor should be active");
+    assert_eq!(old.group_id, migration_id.old_group_id);
+    assert_eq!(
+        old.lifecycle,
+        ReplicationGroupLifecycle::ReadOnly {
+            successor_group_id: migration_id.new_group_id,
+            final_versions: old.version_vector,
+        }
+    );
+    let [pending] = load_pending_group_activations(store)
+        .try_into()
+        .expect("replacement should be pending");
+    assert_eq!(
+        pending.key(),
+        PendingGroupWorkKey::MigrationProposal { migration_id }
+    );
+}
+
+/// Verify that the store closed the predecessor and activated the successor.
+fn assert_committed_replacement(store: &impl ReplicationStore, migration_id: MigrationId) {
+    let old = load_persisted_group(store, migration_id.old_group_id);
+    assert_eq!(
+        old.lifecycle,
+        ReplicationGroupLifecycle::Closed {
+            successor_group_id: migration_id.new_group_id,
+            final_versions: old.version_vector,
+        }
+    );
+    let new = load_persisted_group(store, migration_id.new_group_id);
+    assert_eq!(new.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(load_pending_group_activations(store), []);
+}
+
+/// Verify the lifecycle the runtime currently exposes for the addressed group.
+fn assert_live_group_lifecycle(
+    runtime: &ReplicationRuntime,
+    group_id: GroupId,
+    expected: &ReplicationGroupLifecycle,
+) {
+    let groups = runtime
+        .group_state()
+        .expect("runtime group state should be available");
+    let group = groups.group(&group_id).expect("group should be installed");
+    assert_eq!(group.lifecycle(), expected);
+}
+
+#[test]
 fn post_commit_activation_read_failure_faults_runtime_and_requires_restart_resync() {
-    let alice_member = alice_member();
+    let (_endpoint_lease, [alice, bob]) = load_mutually_trusted_runtime_mesh_with_store(
+        &[
+            (app_alice_id(), alice_member()),
+            (app_bob_id(), bob_member()),
+        ],
+        |store| Arc::new(FailingStore::new(store)),
+    );
+    alice
+        .runtime
+        .wait_for_direct_peer_route_for_test(&bob.local_member);
     let dataset_id = docs_dataset_id();
     let row_key = RowKey(Uuid::from_u128(33_001));
-    let sqlite_store = sqlite_store(alice_member.clone());
-    let failing_store = Arc::new(FailingStore::new(sqlite_store.clone()));
-    let builder = runtime_builder(
-        app_alice_id(),
-        failing_store.clone(),
-        Arc::new(ListenerStub::default()),
-    )
-    .application_schemas(&TITLE_APPLICATION_SCHEMAS);
-    let runtime = load_runtime(builder);
+    let runtime = &alice.runtime;
     let old_group_id = wait_for_test_reply(runtime.create_group(CreateGroupRequest {
-        members: vec![alice_member],
+        members: vec![alice.local_member.clone()],
         group_schema: docs_group_schema(),
         ..CreateGroupRequest::default()
     }))
     .expect("initial group creation should succeed");
-    let old_row_id = RowId::new(old_group_id, dataset_id.clone(), row_key);
     let read_token = group_read_token(runtime.as_ref(), old_group_id);
     publish_changes(
         runtime.as_ref(),
         read_token,
         vec![RowMutation::Upsert {
-            row_id: old_row_id,
+            row_id: RowId::new(old_group_id, dataset_id.clone(), row_key),
             row: crate::row_values! {
                 "title" => "survives missed activation event",
             },
         }],
     );
-    failing_store.fail_activation_read_after_next_commit();
-
-    let error = wait_for_test_reply(runtime.change_group_membership(
-        ChangeGroupMembershipRequest {
+    alice.listener.wait_for_data_change_count(2);
+    let release = alice.store.pause_activation_read_failure();
+    let mut reply = std::pin::pin!(
+        runtime.change_group_membership(ChangeGroupMembershipRequest {
             group_id: old_group_id,
-            ..ChangeGroupMembershipRequest::default()
-        },
-    ))
-    .expect_err("post-commit provider failure should fault the runtime");
-    assert!(matches!(error, ApiError::RuntimeUnavailable));
+            add_members: HashSet::from([bob.local_member.clone()]),
+            ..Default::default()
+        })
+    );
 
-    let groups = load_persisted_groups(sqlite_store.as_ref());
-    assert_eq!(groups.len(), 2);
-    let successor_group_id = groups
-        .iter()
-        .find(|group| group.group_id != old_group_id)
-        .expect("committed replacement group should exist")
-        .group_id;
-    assert!(load_pending_group_activations(sqlite_store.as_ref()).is_empty());
+    bob.listener.wait_for_pending_group_event_count(1);
+    let mut events = bob.listener.take_pending_group_events();
+    let Some(CapturedPendingGroupEvent::GroupInvitation { invitation, .. }) = events.pop() else {
+        panic!("new member should receive a replacement invitation before the provider opens");
+    };
+    let migration_id = MigrationId {
+        old_group_id,
+        new_group_id: invitation.group_id,
+    };
+    assert_eq!(
+        invitation.source,
+        GroupInvitationSource::Migration { migration_id }
+    );
+    assert!(reply.as_mut().now_or_never().is_none());
+    assert_eq!(alice.listener.captured_data_changes().len(), 2);
+    assert_committed_replacement(alice.sqlite_owner.as_ref(), migration_id);
+    assert_live_group_lifecycle(
+        runtime,
+        migration_id.new_group_id,
+        &ReplicationGroupLifecycle::Open,
+    );
+    release.fulfil(()).expect("provider read should be waiting");
+
+    let failure = membership_operation_failure(
+        wait_for_test_reply(reply)
+            .expect_err("post-commit provider failure should fault the runtime"),
+    );
+    assert!(matches!(
+        &failure,
+        ChangeGroupMembershipFailure::ListenerPreparation { source, .. }
+            if source.classification() == STORE_UNKNOWN
+    ));
+    assert_eq!(
+        failure.status(),
+        MembershipReplacementStatus::Activated { migration_id }
+    );
+    assert_eq!(
+        failure.classification(),
+        MEMBERSHIP_CLASSIFICATION
+            .with_scope(ErrorScope::Runtime)
+            .with_resolution(ErrorResolution::Recreate)
+    );
+
     let successor_row = load_persisted_row_slice(
-        sqlite_store.as_ref(),
-        successor_group_id,
+        alice.sqlite_owner.as_ref(),
+        migration_id.new_group_id,
         &dataset_id,
         [row_key],
     );
     assert!(loaded_state_row(&successor_row, &row_key).is_some());
-    wait_for_test_reply(runtime.shutdown())
-        .expect("runtime host should shut down after the induced component fault");
+    runtime.wait_for_fault_for_test();
+    wait_for_test_reply(runtime.shutdown()).expect("faulted runtime host should shut down");
 
     let restarted_listener = Arc::new(ListenerStub::default());
     let restarted_builder = runtime_builder(
         app_alice_id(),
-        sqlite_store.clone(),
+        alice.sqlite_owner.clone(),
         restarted_listener.clone(),
     )
     .application_schemas(&TITLE_APPLICATION_SCHEMAS);
     let restarted_runtime = load_runtime(restarted_builder);
-    wait_for_group_install(&restarted_runtime, successor_group_id);
-    assert!(restarted_listener.captured_data_changes().is_empty());
+    wait_for_group_install(&restarted_runtime, migration_id.new_group_id);
+    assert_eq!(restarted_listener.captured_data_changes(), []);
     wait_for_test_reply(restarted_runtime.shutdown()).expect("restarted runtime should shut down");
 }
 
@@ -420,22 +1059,16 @@ fn create_group_rejects_empty_name_after_trimming() {
     }))
     .expect_err("empty-after-trim name should fail");
 
-    match error {
-        ApiError::ApiExternal { source } => {
-            assert!(matches!(
-                source.downcast_ref::<CreateGroupError>(),
-                Some(CreateGroupError::EmptyGroupName)
-            ));
-        }
-        error => panic!("unexpected API error: {error:?}"),
-    }
-    assert!(load_persisted_groups(store.as_ref()).is_empty());
+    let failure = creation_failure(error);
+    assert!(matches!(failure, CreateGroupFailure::EmptyGroupName));
+    assert_invalid_creation_request(&failure);
+    assert_no_group_created(&runtime, store.as_ref());
 }
 
 #[test]
 fn create_group_default_is_rejected_as_incomplete() {
     let alice_member = alice_member();
-    let store = sqlite_store(alice_member);
+    let store = sqlite_store(alice_member.clone());
     let builder = runtime_builder(
         app_alice_id(),
         store.clone(),
@@ -445,14 +1078,142 @@ fn create_group_default_is_rejected_as_incomplete() {
 
     let error = wait_for_test_reply(runtime.create_group(CreateGroupRequest::default()))
         .expect_err("default request should be incomplete");
-    match error {
-        ApiError::ApiExternal { source } => assert!(matches!(
-            source.downcast_ref::<CreateGroupError>(),
-            Some(CreateGroupError::CreatorNotInMembers { .. })
+    let failure = creation_failure(error);
+    assert!(matches!(
+        &failure,
+        CreateGroupFailure::CreatorNotInMembers { creator } if creator == &alice_member
+    ));
+    assert_invalid_creation_request(&failure);
+    assert_no_group_created(&runtime, store.as_ref());
+}
+
+#[test]
+fn create_group_rejects_duplicate_members() {
+    let fixture = load_runtime_fixture(app_alice_id(), alice_member(), ApplicationSchemas::EMPTY);
+    let member = fixture.local_member.clone();
+    let error = wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+        members: vec![member.clone(), member.clone()],
+        ..Default::default()
+    }))
+    .expect_err("duplicate members should be rejected");
+    let failure = creation_failure(error);
+    assert!(matches!(&failure, CreateGroupFailure::InvalidMembers {
+        source: GroupMembersError::DuplicateMember { member: duplicate },
+    } if duplicate == &member));
+    assert_invalid_creation_request(&failure);
+    assert_no_group_created(&fixture.runtime, fixture.store.as_ref());
+}
+
+fn assert_invalid_creation_request(failure: &CreateGroupFailure) {
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(
+        failure.classification(),
+        CREATE_GROUP_CLASSIFICATION
+            .with_scope(ErrorScope::Request)
+            .with_class(ErrorClass::InvalidRequest)
+            .with_resolution(ErrorResolution::CorrectRequest)
+    );
+}
+
+#[test]
+fn pending_group_decisions_expose_the_setup_author_live_and_on_startup() {
+    let author = alice_member();
+    let recipient = bob_member();
+    let old_members = vec![author.clone(), recipient.clone()];
+    let proposed_members = vec![author.clone(), recipient.clone(), carol_member()];
+    let members = GroupMembers::from_ordered_members(proposed_members.clone())
+        .expect("proposed members should be valid");
+    let migration_id = runtime_test_migration_id();
+    let invitation_migration_id = MigrationId {
+        old_group_id: migration_id.old_group_id,
+        new_group_id: GroupId(Uuid::from_u128(70_003)),
+    };
+    let decisions = [
+        PendingGroupDecisionRecord::GroupInvitation(GroupInvitation::new_creation(
+            GroupId(Uuid::from_u128(70_004)),
+            proposed_members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
         )),
-        error => panic!("unexpected API error: {error:?}"),
+        PendingGroupDecisionRecord::GroupInvitation(GroupInvitation::new_migration(
+            invitation_migration_id,
+            proposed_members.clone(),
+            GroupSchema::default(),
+            InitialSnapshot::Empty,
+            None,
+            None,
+        )),
+        migration_proposal_decision(
+            migration_id.old_group_id,
+            migration_id.new_group_id,
+            proposed_members,
+        ),
+    ];
+
+    for decision in decisions {
+        let store = sqlite_store(recipient.clone());
+        provision_test_security(store.as_ref(), &recipient, [author.clone()]);
+        let listener = Arc::new(ListenerStub::default());
+        let runtime = load_runtime(runtime_builder(
+            app_bob_id(),
+            store.clone(),
+            listener.clone(),
+        ));
+        if matches!(decision, PendingGroupDecisionRecord::MigrationProposal(_)) {
+            let predecessor = GroupMembers::from_ordered_members(old_members.clone())
+                .expect("predecessor members should be valid");
+            runtime
+                .install_group_for_test(migration_id.old_group_id, predecessor)
+                .expect("predecessor should install");
+        }
+        let key = decision.key();
+        let setup = prepare_group_setup_for_members(key.group_id(), &author, &members);
+        runtime
+            .apply_pending_group_for_test(author.clone(), decision, setup)
+            .expect("pending decision should reach the runtime");
+        assert_pending_group_event_author(&listener, key, &author);
+        wait_for_test_reply(runtime.shutdown()).expect("first runtime should shut down");
+
+        let listener = Arc::new(ListenerStub::default());
+        let restarted = load_runtime(runtime_builder(
+            app_bob_id(),
+            store.clone(),
+            listener.clone(),
+        ));
+        assert_pending_group_event_author(&listener, key, &author);
+        wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
     }
-    assert!(load_persisted_groups(store.as_ref()).is_empty());
+}
+
+/// Checks the author and decision key on the single event delivered to the listener.
+fn assert_pending_group_event_author(
+    listener: &ListenerStub,
+    expected_key: PendingGroupWorkKey,
+    expected_author: &MemberIdentity,
+) {
+    listener.wait_for_pending_group_event_count(1);
+    let [event] = listener
+        .take_pending_group_events()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one pending decision event"));
+    let actual_key = match event {
+        CapturedPendingGroupEvent::GroupInvitation { invitation, .. } => {
+            assert_eq!(invitation.author(), Some(expected_author));
+            PendingGroupWorkKey::GroupInvitation {
+                group_id: invitation.group_id,
+                source: invitation.source,
+            }
+        }
+        CapturedPendingGroupEvent::MigrationProposal { proposal, .. } => {
+            assert_eq!(proposal.author(), Some(expected_author));
+            PendingGroupWorkKey::MigrationProposal {
+                migration_id: proposal.migration_id,
+            }
+        }
+    };
+    assert_eq!(actual_key, expected_key);
 }
 
 #[test]
@@ -462,6 +1223,12 @@ fn runtime_replays_pending_group_decisions_and_persists_responses_on_startup() {
     store_pending_group_decision(
         store.as_ref(),
         runtime_test_invitation_decision(invited_group_id),
+    );
+    persist_group_membership_for_member(
+        store.as_ref(),
+        runtime_test_migration_id().old_group_id,
+        vec![alice_member(), bob_member()],
+        0,
     );
     store_pending_group_decision(store.as_ref(), runtime_test_migration_proposal_decision());
     let listener = Arc::new(ListenerStub::default());
@@ -503,31 +1270,39 @@ fn runtime_replays_pending_group_decisions_and_persists_responses_on_startup() {
     }
     assert!(accepted_invitation);
     assert!(rejected_migration);
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced],
+    );
+    assert!(
+        load_group_material(store.as_ref(), runtime_test_migration_id().new_group_id).is_none()
+    );
     assert!(load_pending_group_decisions(store.as_ref()).is_empty());
     assert!(load_pending_group_activations(store.as_ref()).is_empty());
     assert_eq!(
         load_persisted_group(store.as_ref(), invited_group_id).group_id,
         invited_group_id
     );
-    drop(runtime);
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
 
-    let restarted_listener = Arc::new(ListenerStub::default());
-    let restarted_builder =
-        runtime_builder(app_alice_id(), store.clone(), restarted_listener.clone());
-    let restarted_runtime = load_runtime(restarted_builder);
-
-    assert!(restarted_listener.take_pending_group_events().is_empty());
-    assert!(load_pending_group_decisions(store.as_ref()).is_empty());
-    assert!(load_pending_group_activations(store.as_ref()).is_empty());
-    wait_for_test_reply(restarted_runtime.shutdown()).expect("restarted runtime should shut down");
+    assert_no_group_work_after_restart(&store, ReplicationConfig::default(), invited_group_id);
 }
 
 #[test]
 fn runtime_groups_competing_migration_proposals_and_activates_only_the_selected_target() {
+    for member_added in [PolicyDecision::AutoAccept, PolicyDecision::AskListener] {
+        assert_competitors_require_manual_selection(member_added);
+    }
+}
+
+/// Check that both automatic and manual candidates wait for one explicit selection.
+fn assert_competitors_require_manual_selection(member_added: PolicyDecision) {
     let store = sqlite_store(alice_member());
     let old_group_id = GroupId(Uuid::from_u128(60_120));
     let selected_group_id = GroupId(Uuid::from_u128(60_121));
     let competing_group_id = GroupId(Uuid::from_u128(60_122));
+    let other_group_id = GroupId(Uuid::from_u128(60_125));
+    let rejected_group_id = GroupId(Uuid::from_u128(60_126));
     persist_group_in_store(
         store.as_ref(),
         inactive_group_record(
@@ -536,68 +1311,118 @@ fn runtime_groups_competing_migration_proposals_and_activates_only_the_selected_
             GroupSchema::default(),
         ),
     );
-    store_pending_group_decision(
-        store.as_ref(),
-        migration_proposal_decision(old_group_id, selected_group_id),
-    );
-    store_pending_group_decision(
-        store.as_ref(),
-        migration_proposal_decision(old_group_id, competing_group_id),
-    );
+    for (target, members) in [
+        (selected_group_id, vec![alice_member(), bob_member()]),
+        (
+            competing_group_id,
+            vec![alice_member(), bob_member(), carol_member()],
+        ),
+        (
+            other_group_id,
+            vec![alice_member(), bob_member(), carol_member()],
+        ),
+        (rejected_group_id, vec![alice_member()]),
+    ] {
+        store_pending_group_decision(
+            store.as_ref(),
+            migration_proposal_decision(old_group_id, target, members),
+        );
+    }
     let listener = Arc::new(ListenerStub::default());
-    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
+    let config = ReplicationConfig {
+        group_migration_policy: GroupMigrationPolicy {
+            member_added,
+            member_removed: PolicyDecision::AutoReject,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone()).config(config);
     let runtime = load_runtime(builder);
 
-    listener.wait_for_pending_group_event_count(2);
-    assert_eq!(listener.migration_proposal_event_sizes(), vec![2]);
-    let events = listener.take_pending_group_events();
-    let selected = events
+    listener.wait_for_pending_group_event_count(3);
+    assert_eq!(listener.migration_proposal_event_sizes(), vec![3]);
+    let mut responders: HashMap<_, _> = listener
+        .take_pending_group_events()
         .into_iter()
-        .find_map(|event| match event {
-            CapturedPendingGroupEvent::MigrationProposal { proposal, respond }
-                if proposal.migration_id.new_group_id == selected_group_id =>
-            {
-                Some(respond)
+        .map(|event| match event {
+            CapturedPendingGroupEvent::MigrationProposal { proposal, respond } => {
+                (proposal.migration_id.new_group_id, respond)
             }
-            _ => None,
+            CapturedPendingGroupEvent::GroupInvitation { .. } => {
+                panic!("expected migration proposal event")
+            }
         })
+        .collect();
+    assert!(!responders.contains_key(&rejected_group_id));
+    assert!(load_group_material(store.as_ref(), rejected_group_id).is_none());
+    assert_eq!(load_pending_group_decisions(store.as_ref()).len(), 3);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert_eq!(listener.captured_data_changes(), []);
+    let selected = responders
+        .remove(&selected_group_id)
         .expect("selected migration proposal should be exposed");
     wait_for_test_reply(selected.accept()).expect("selected migration should activate");
+    for (new_group_id, respond) in responders {
+        let response = if new_group_id == competing_group_id {
+            respond.reject(RejectionReason::UserDenied)
+        } else {
+            respond.accept()
+        };
+        let error = wait_for_test_reply(response).expect_err("competing work is already resolved");
+        let key = PendingGroupWorkKey::MigrationProposal {
+            migration_id: MigrationId {
+                old_group_id,
+                new_group_id,
+            },
+        };
+        assert_already_resolved(&error, key);
+        assert!(load_group_material(store.as_ref(), new_group_id).is_none());
+    }
+    assert_eq!(listener.captured_data_changes().len(), 1);
 
-    assert!(load_pending_group_decisions(store.as_ref()).is_empty());
-    assert!(load_pending_group_activations(store.as_ref()).is_empty());
-    assert!(load_group_material(store.as_ref(), competing_group_id).is_none());
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert_selected_migration_lifecycle(
+        runtime.as_ref(),
+        store.as_ref(),
+        old_group_id,
+        selected_group_id,
+        competing_group_id,
+    );
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+}
+
+/// Check the stored and published group lifecycle after resolving competing proposals.
+fn assert_selected_migration_lifecycle(
+    runtime: &ReplicationRuntime,
+    store: &dyn ReplicationStore,
+    old_group_id: GroupId,
+    selected_group_id: GroupId,
+    competing_group_id: GroupId,
+) {
+    let expected_predecessor = ReplicationGroupLifecycle::Closed {
+        successor_group_id: selected_group_id,
+        final_versions: VersionVector::initial(
+            NonZeroUsize::new(2).expect("two old-group members"),
+        ),
+    };
     assert_eq!(
-        load_persisted_group(store.as_ref(), old_group_id).lifecycle,
-        ReplicationGroupLifecycle::Closed {
-            successor_group_id: selected_group_id,
-            final_versions: VersionVector::initial(
-                NonZeroUsize::new(2).expect("two old-group members"),
-            ),
-        }
+        load_persisted_group(store, old_group_id).lifecycle,
+        expected_predecessor
     );
     assert_eq!(
-        load_persisted_group(store.as_ref(), selected_group_id).lifecycle,
+        load_persisted_group(store, selected_group_id).lifecycle,
         ReplicationGroupLifecycle::Open
     );
     let group_state = runtime
         .group_state()
         .expect("activated group state should be available");
-    assert!(matches!(
+    assert_eq!(
         group_state
             .group(&old_group_id)
-            .expect("source group should remain visible")
-            .lifecycle(),
-        ReplicationGroupLifecycle::Closed {
-            successor_group_id,
-            ..
-        } if *successor_group_id == selected_group_id
-    ));
-    assert!(
-        !group_state
-            .group(&old_group_id)
-            .expect("source group should remain visible")
-            .is_readable()
+            .map(ReplicationGroupView::lifecycle),
+        Some(&expected_predecessor)
     );
     assert_eq!(
         group_state
@@ -614,7 +1439,259 @@ fn runtime_groups_competing_migration_proposals_and_activates_only_the_selected_
         HashSet::from([selected_group_id])
     );
     assert!(group_state.group(&competing_group_id).is_none());
-    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+}
+
+#[test]
+fn startup_applies_changed_invitation_policy_and_resumes_accepted_work_in_order() {
+    assert_changed_invitation_policy(PolicyDecision::AutoAccept, PolicyDecision::AutoReject);
+    assert_changed_invitation_policy(PolicyDecision::AutoReject, PolicyDecision::AutoAccept);
+}
+
+/// Check policy selection for both invitation sources while accepted work resumes independently.
+fn assert_changed_invitation_policy(
+    creation: PolicyDecision,
+    migration_added_member: PolicyDecision,
+) {
+    let store = sqlite_store(alice_member());
+    let already_accepted = GroupId(Uuid::from_u128(60_140));
+    let from_creation = GroupId(Uuid::from_u128(60_141));
+    let pending_migration = MigrationId {
+        old_group_id: GroupId(Uuid::from_u128(60_143)),
+        new_group_id: GroupId(Uuid::from_u128(60_142)),
+    };
+    let accepted_migration = MigrationId {
+        old_group_id: GroupId(Uuid::from_u128(60_144)),
+        new_group_id: already_accepted,
+    };
+    store_pending_group_decision(
+        store.as_ref(),
+        runtime_test_invitation_decision(from_creation),
+    );
+    store_pending_group_decision(
+        store.as_ref(),
+        PendingGroupDecisionRecord::GroupInvitation(startup_migration_invitation(
+            pending_migration,
+        )),
+    );
+    let migration_event_sizes = start_and_shutdown_with_pending_group_events(&store, 2);
+    assert_eq!(migration_event_sizes, []);
+
+    store_pending_group_activation(
+        store.as_ref(),
+        PendingGroupActivationRecord::GroupInvitation(startup_migration_invitation(
+            accepted_migration,
+        )),
+    );
+    let config = ReplicationConfig {
+        group_invitation_policy: GroupInvitationPolicy {
+            creation,
+            migration_added_member,
+        },
+        ..Default::default()
+    };
+    let listener = Arc::new(ListenerStub::default());
+    let builder =
+        runtime_builder(app_alice_id(), store.clone(), listener.clone()).config(config.clone());
+    let (restarted, tokens) = assert_startup_activations_wait_for_each_callback(
+        builder,
+        listener.as_ref(),
+        store.as_ref(),
+    );
+    let (activated_group, rejected_group, lineage) = if creation == PolicyDecision::AutoAccept {
+        (
+            from_creation,
+            pending_migration.new_group_id,
+            DataChangeLineage::GroupIntroduced,
+        )
+    } else {
+        (
+            pending_migration.new_group_id,
+            from_creation,
+            DataChangeLineage::GroupReplacement {
+                migration_id: pending_migration,
+            },
+        )
+    };
+    let expected = HashMap::from([
+        (
+            already_accepted,
+            (
+                group_read_token(restarted.as_ref(), already_accepted),
+                DataChangeLineage::GroupReplacement {
+                    migration_id: accepted_migration,
+                },
+            ),
+        ),
+        (
+            activated_group,
+            (
+                group_read_token(restarted.as_ref(), activated_group),
+                lineage,
+            ),
+        ),
+    ]);
+    let lineages = listener.captured_data_change_lineages();
+    assert_eq!(lineages.len(), tokens.len());
+    let observed: HashMap<_, _> = tokens
+        .into_iter()
+        .zip(lineages)
+        .map(|(token, lineage)| (token.group_id(), (token, lineage)))
+        .collect();
+    assert_eq!(observed, expected);
+    assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert!(load_group_material(store.as_ref(), rejected_group).is_none());
+    wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
+
+    assert_no_group_work_after_restart(&store, config, activated_group);
+}
+
+/// Check that the second activation stays pending while the first callback is paused.
+fn assert_startup_activations_wait_for_each_callback(
+    builder: ReplicationRuntimeBuilder,
+    listener: &ListenerStub,
+    store: &dyn ReplicationStore,
+) -> (Arc<ReplicationRuntime>, Vec<GroupReadToken>) {
+    let (runtime, first_tokens, pending_when_paused) = std::thread::scope(|scope| {
+        let release = listener.pause_next_data_change();
+        let start = scope.spawn(|| load_runtime(builder));
+        listener.wait_for_data_change_count(1);
+        let tokens = listener.captured_data_change_read_tokens();
+        let pending = load_pending_group_activations(store);
+        release
+            .fulfil(())
+            .expect("first activation callback should resume");
+        (
+            start.join().expect("runtime should restart"),
+            tokens,
+            pending,
+        )
+    });
+    listener.wait_for_data_change_count(2);
+    assert_eq!(first_tokens.len(), 1);
+    assert_eq!(pending_when_paused.len(), 1);
+    let tokens = listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0], first_tokens[0]);
+    assert_eq!(
+        tokens[1].group_id(),
+        pending_when_paused[0].key().group_id()
+    );
+    (runtime, tokens)
+}
+
+/// Build an invitation for a new member who does not host the old group.
+fn startup_migration_invitation(migration_id: MigrationId) -> GroupInvitation {
+    GroupInvitation::new_migration(
+        migration_id,
+        vec![alice_member(), bob_member()],
+        GroupSchema::default(),
+        InitialSnapshot::Empty,
+        None,
+        None,
+    )
+}
+
+#[test]
+fn startup_accepts_the_only_migration_left_after_policy_rejection() {
+    let store = sqlite_store(alice_member());
+    let old_group_id = GroupId(Uuid::from_u128(60_145));
+    let accepted_group_id = GroupId(Uuid::from_u128(60_146));
+    let rejected_group_id = GroupId(Uuid::from_u128(60_147));
+    persist_group_membership_for_member(
+        store.as_ref(),
+        old_group_id,
+        vec![alice_member(), bob_member()],
+        0,
+    );
+    let accepted = migration_proposal_decision(
+        old_group_id,
+        accepted_group_id,
+        vec![alice_member(), bob_member(), carol_member()],
+    );
+    let rejected =
+        migration_proposal_decision(old_group_id, rejected_group_id, vec![alice_member()]);
+    store_pending_group_decision(store.as_ref(), accepted);
+    store_pending_group_decision(store.as_ref(), rejected);
+    let migration_event_sizes = start_and_shutdown_with_pending_group_events(&store, 2);
+    assert_eq!(migration_event_sizes, vec![2]);
+
+    let config = ReplicationConfig {
+        group_migration_policy: GroupMigrationPolicy {
+            member_added: PolicyDecision::AutoAccept,
+            member_removed: PolicyDecision::AutoReject,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let listener = Arc::new(ListenerStub::default());
+    let builder =
+        runtime_builder(app_alice_id(), store.clone(), listener.clone()).config(config.clone());
+    let restarted = load_runtime(builder);
+    listener.wait_for_data_change_count(1);
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupReplacement {
+            migration_id: MigrationId {
+                old_group_id,
+                new_group_id: accepted_group_id,
+            },
+        }]
+    );
+    assert!(matches!(
+        load_persisted_group(store.as_ref(), old_group_id).lifecycle,
+        ReplicationGroupLifecycle::Closed { successor_group_id, .. }
+            if successor_group_id == accepted_group_id
+    ));
+    assert_eq!(
+        load_persisted_group(store.as_ref(), accepted_group_id).lifecycle,
+        ReplicationGroupLifecycle::Open
+    );
+    assert!(listener.take_pending_group_events().is_empty());
+    assert!(load_group_material(store.as_ref(), rejected_group_id).is_none());
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
+
+    assert_no_group_work_after_restart(&store, config, accepted_group_id);
+}
+
+/// Start with the default policy, check the number of pending decisions and shut down.
+///
+/// The returned values count the candidates in each migration proposal event.
+fn start_and_shutdown_with_pending_group_events(
+    store: &TestSqliteStore,
+    count: usize,
+) -> Vec<usize> {
+    let listener = Arc::new(ListenerStub::default());
+    let runtime = load_runtime(runtime_builder(
+        app_alice_id(),
+        Arc::clone(store),
+        listener.clone(),
+    ));
+    listener.wait_for_pending_group_event_count(count);
+    wait_for_test_reply(runtime.shutdown()).expect("first runtime should shut down");
+    assert_eq!(listener.take_pending_group_events().len(), count);
+    listener.migration_proposal_event_sizes()
+}
+
+/// Check that a later start neither reopens decisions nor repeats activation notifications.
+fn assert_no_group_work_after_restart(
+    store: &TestSqliteStore,
+    config: ReplicationConfig,
+    active_group_id: GroupId,
+) {
+    let listener = Arc::new(ListenerStub::default());
+    let builder =
+        runtime_builder(app_alice_id(), Arc::clone(store), listener.clone()).config(config);
+    let restarted = load_runtime(builder);
+    let _barrier = restarted.group_read_token_for_test(active_group_id);
+    assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(listener.captured_data_changes(), []);
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
 }
 
 #[test]
@@ -687,6 +1764,19 @@ fn auto_accept_commit_failure_restarts_from_activation_instead_of_listener_decis
     );
     assert!(restarted_listener.take_pending_group_events().is_empty());
     assert!(load_pending_group_activations(bob_sqlite_store.as_ref()).is_empty());
+    restarted_listener.wait_for_data_change_count(1);
+    assert_eq!(
+        restarted_listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
+    assert_eq!(
+        restarted_listener.captured_data_changes(),
+        vec![CapturedDataChange { rows: Vec::new() }]
+    );
+    assert_eq!(
+        restarted_listener.captured_data_change_read_tokens(),
+        vec![group_read_token(restarted_runtime.as_ref(), group_id)]
+    );
     wait_for_test_reply(restarted_runtime.shutdown()).expect("restarted runtime should shut down");
     wait_for_test_reply(alice_runtime.shutdown()).expect("alice runtime should shut down");
 }
@@ -869,7 +1959,7 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
     );
     assert_eq!(
         listener.captured_data_change_lineages(),
-        vec![DataChangeLineage::Update]
+        vec![DataChangeLineage::GroupIntroduced]
     );
     let read_tokens = listener.captured_data_change_read_tokens();
     let activation_read_token = read_tokens
@@ -1044,7 +2134,9 @@ fn runtime_accepts_replayed_invitation_with_stored_group_material() {
     };
     assert_eq!(invitation.group_name.as_deref(), Some(""));
     assert_eq!(invitation.message.as_deref(), Some(""));
-    wait_for_test_reply(respond.accept()).expect("accept should activate pending group work");
+    let ((), read_token) =
+        introduction_before_reply(&listener, store.as_ref(), || respond.accept());
+    assert_eq!(read_token.group_id(), group_id);
 
     listener.wait_for_data_change_count(1);
     assert_eq!(
@@ -1151,6 +2243,10 @@ fn active_group_invitation_replay_refreshes_metadata_without_reopening_decision(
     let activation_tokens = listener.captured_data_change_read_tokens();
     assert_eq!(activation_tokens.len(), 1);
     assert_eq!(activation_tokens[0].group_id(), group_id);
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
 
     let mut replay = invitation;
     replay.group_name = Some(String::new());
@@ -1164,6 +2260,10 @@ fn active_group_invitation_replay_refreshes_metadata_without_reopening_decision(
         .expect("active metadata replay should succeed");
 
     assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(
+        listener.captured_data_change_read_tokens(),
+        activation_tokens
+    );
     let stored = load_persisted_group(bob_store.as_ref(), group_id);
     assert_eq!(stored.group_name.as_deref(), Some(""));
     let group_state = runtime
@@ -1335,31 +2435,50 @@ fn migration_proposal_with_changed_schema_is_rejected_before_pending_work_is_sto
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
 }
 
-/// Assert manually restored Metadata work cannot transition into activation.
+/// Check automatic startup rejection and the reply to a direct acceptance of metadata work.
 fn assert_metadata_work_accept_rejects_without_activation(record: PendingGroupDecisionRecord) {
     let group_id = record.group_id();
+    let key = record.key();
     let store = sqlite_store(alice_member());
-    store_pending_group_decision(store.as_ref(), record);
+    store_pending_group_decision(store.as_ref(), record.clone());
     let listener = Arc::new(ListenerStub::default());
-    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
-    let runtime = load_runtime(builder);
-
-    listener.wait_for_pending_group_event_count(1);
-    let mut events = listener.take_pending_group_events();
-    let accept = match events.pop().expect("pending work should be replayed") {
-        CapturedPendingGroupEvent::GroupInvitation { respond, .. } => respond.accept(),
-        CapturedPendingGroupEvent::MigrationProposal { respond, .. } => respond.accept(),
+    let config = ReplicationConfig {
+        group_invitation_policy: GroupInvitationPolicy {
+            creation: PolicyDecision::AutoAccept,
+            ..Default::default()
+        },
+        ..Default::default()
     };
-    let result = wait_for_test_reply(accept);
-
-    assert!(
-        matches!(result, Err(ApiError::ApiExternal { .. })),
-        "metadata accept should fail before activation is persisted: {result:?}"
-    );
-    assert!(load_pending_group_decisions(store.as_ref()).is_empty());
-    assert!(load_pending_group_activations(store.as_ref()).is_empty());
+    let mut host = start_pending_group_test_host(&store, config, listener.clone());
+    assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
     assert!(load_group_material(store.as_ref(), group_id).is_none());
-    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+
+    store_pending_group_decision(store.as_ref(), record);
+    let error =
+        accept_stored_decision(&host, key).expect_err("metadata-only snapshot cannot activate");
+
+    assert!(matches!(
+        error,
+        ApiError::OperationFailed {
+            source: GroupDecisionFailure::UnsupportedInitialSnapshot { key: actual }
+        } if actual == key
+    ));
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            GROUP_DECISION_CLASSIFICATION
+                .with_scope(ErrorScope::Group)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::ReviewRequest)
+        )
+    );
+    assert_eq!(listener.captured_data_changes(), []);
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert!(load_group_material(store.as_ref(), group_id).is_none());
+    wait_for_test_reply(host.shutdown()).expect("host should shut down");
 }
 
 #[test]
@@ -1396,43 +2515,402 @@ fn metadata_pending_group_work_accept_rejects_without_persisting_activation() {
     );
 }
 
+const GROUP_DECISION_CLASSIFICATION: ErrorClassification =
+    ErrorClassification::UNKNOWN.with_operation(ErrorOperation::RespondToGroupDecision);
+
+/// Check the error for a live responder whose exact pending key no longer exists.
+fn assert_already_resolved(error: &GroupDecisionError, key: PendingGroupWorkKey) {
+    assert!(matches!(
+        error,
+        ApiError::OperationFailed {
+            source: GroupDecisionFailure::AlreadyResolved { key: actual }
+        } if *actual == key
+    ));
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            GROUP_DECISION_CLASSIFICATION
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::Contract)
+                .with_resolution(ErrorResolution::FixBug)
+        )
+    );
+}
+
+/// Check that a missing reply carries reconciliation advice without inferring a decision.
+fn assert_group_decision_reply_lost(error: &GroupDecisionError) {
+    assert!(matches!(error, ApiError::ReplyLost { .. }));
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            GROUP_DECISION_CLASSIFICATION
+                .with_scope(ErrorScope::Request)
+                .with_class(ErrorClass::Unavailable)
+                .with_resolution(ErrorResolution::Reconcile)
+        )
+    );
+}
+
 #[test]
-fn stopped_runtime_stale_invitation_accept_reports_unavailable_after_reject() {
+fn stale_invitation_responses_preserve_replacement_work_with_the_same_target() {
+    let store = sqlite_store(alice_member());
+    let group_id = GroupId(Uuid::from_u128(60_126));
+    let original = runtime_test_invitation_decision(group_id);
+    let original_key = original.key();
+    store_pending_group_decision(store.as_ref(), original);
+    let (first_runtime, accept, first_listener) =
+        replay_one_pending_invitation(store.clone(), group_id);
+    let (second_runtime, reject, second_listener) =
+        replay_one_pending_invitation(store.clone(), group_id);
+    let replacement = PendingGroupDecisionRecord::GroupInvitation(GroupInvitation::new_migration(
+        MigrationId {
+            old_group_id: GroupId(Uuid::from_u128(60_127)),
+            new_group_id: group_id,
+        },
+        vec![alice_member(), bob_member()],
+        GroupSchema::default(),
+        InitialSnapshot::Empty,
+        None,
+        None,
+    ));
+    wait_for_test_future(async {
+        let mut transaction = store
+            .begin_transaction()
+            .await
+            .expect("replacement transaction");
+        assert!(
+            transaction
+                .remove_pending_group_decision(original_key)
+                .await
+                .expect("remove original")
+        );
+        transaction
+            .upsert_pending_group_decision(replacement.clone())
+            .await
+            .expect("store replacement");
+        transaction.commit().await.expect("commit replacement");
+    });
+    let material = load_group_material(store.as_ref(), group_id).expect("replacement material");
+
+    let error = wait_for_test_reply(accept.accept()).expect_err("stale accept must fail");
+    assert_already_resolved(&error, original_key);
+    let error = wait_for_test_reply(reject.reject(RejectionReason::UserDenied))
+        .expect_err("stale rejection must fail");
+    assert_already_resolved(&error, original_key);
+
+    assert_eq!(
+        load_pending_group_decisions(store.as_ref()),
+        vec![replacement]
+    );
+    assert_eq!(
+        load_group_material(store.as_ref(), group_id),
+        Some(material)
+    );
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert_eq!(first_listener.captured_data_changes(), []);
+    assert_eq!(second_listener.captured_data_changes(), []);
+    wait_for_test_reply(first_runtime.shutdown()).expect("first runtime should shut down");
+    wait_for_test_reply(second_runtime.shutdown()).expect("second runtime should shut down");
+}
+
+/// Runs a listener-mediated invitation against a store with per-operation fault injection.
+struct InvitationFailureTest {
+    runtime: Arc<ReplicationRuntime>,
+    respond: Box<dyn GroupInvitationResponder>,
+    listener: Arc<ListenerStub>,
+    faults: Arc<FailingStore<SqliteReplicationStore>>,
+    /// Close the store after the runtime and fault injector have been dropped.
+    store: TestSqliteStore,
+}
+
+impl InvitationFailureTest {
+    /// Store the invitation and wait for the live runtime to expose its responder.
+    fn replay(decision: PendingGroupDecisionRecord) -> Self {
+        let store = sqlite_store(alice_member());
+        let faults = Arc::new(FailingStore::new(store.clone()));
+        let group_id = decision.group_id();
+        store_pending_group_decision(store.as_ref(), decision);
+        let (runtime, respond, listener) = replay_one_pending_invitation(faults.clone(), group_id);
+        Self {
+            runtime,
+            respond,
+            listener,
+            faults,
+            store,
+        }
+    }
+}
+
+#[test]
+fn metadata_cleanup_failure_preserves_the_pending_decision_and_store_advice() {
+    let group_id = GroupId(Uuid::from_u128(60_128));
+    let decision = PendingGroupDecisionRecord::GroupInvitation(GroupInvitation::new_creation(
+        group_id,
+        vec![alice_member(), bob_member()],
+        GroupSchema::default(),
+        metadata_initial_snapshot(group_id, NonZeroUsize::new(2).expect("two members")),
+        None,
+        None,
+    ));
+    let key = decision.key();
+    let store = sqlite_store(alice_member());
+    let faults = Arc::new(FailingStore::new(store.clone()));
+    let listener = Arc::new(ListenerStub::default());
+    let mut host =
+        start_pending_group_test_host(&faults, ReplicationConfig::default(), listener.clone());
+    store_pending_group_decision(store.as_ref(), decision.clone());
+    let store_classification = STORE_UNKNOWN
+        .with_scope(ErrorScope::Transaction)
+        .with_class(ErrorClass::ConcurrentAccess)
+        .with_resolution(ErrorResolution::Retry);
+    faults.fail_next_inactive_group_cleanup(store_classification);
+
+    let error = accept_stored_decision(&host, key).expect_err("cleanup was interrupted");
+    assert!(matches!(
+        &error,
+        ApiError::OperationFailed {
+            source: GroupDecisionFailure::Decision {
+                key: actual,
+                commit_status: CommitStatus::NotAttempted,
+                source,
+                ..
+            }
+        } if *actual == key && source.downcast_ref::<StoreError>().is_some()
+    ));
+    assert_eq!(
+        error.error_classification(),
+        Some(store_classification.with_operation(ErrorOperation::RespondToGroupDecision)),
+    );
+    assert_eq!(load_pending_group_decisions(store.as_ref()), vec![decision]);
+    assert!(load_group_material(store.as_ref(), group_id).is_some());
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert_eq!(listener.captured_data_changes(), []);
+    wait_for_test_reply(host.shutdown()).expect("host should shut down");
+}
+
+#[test]
+fn decision_commit_error_reports_uncertainty_after_rejection_commits() {
+    let group_id = GroupId(Uuid::from_u128(60_129));
+    let decision = runtime_test_invitation_decision(group_id);
+    let key = decision.key();
+    let test = InvitationFailureTest::replay(decision);
+    test.faults.fail_after_next_commit();
+
+    let error = wait_for_test_reply(test.respond.reject(RejectionReason::UserDenied))
+        .expect_err("rejection commit reply failed");
+    assert!(matches!(
+        error,
+        ApiError::OperationFailed {
+            source: GroupDecisionFailure::Decision {
+                key: actual,
+                commit_status: CommitStatus::Uncertain,
+                ..
+            }
+        } if actual == key
+    ));
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            GROUP_DECISION_CLASSIFICATION
+                .with_scope(ErrorScope::Request)
+                .with_resolution(ErrorResolution::Reconcile)
+        ),
+    );
+    assert_eq!(load_pending_group_decisions(test.store.as_ref()), []);
+    assert!(load_group_material(test.store.as_ref(), group_id).is_none());
+    assert_eq!(load_pending_group_activations(test.store.as_ref()), []);
+    assert_eq!(test.listener.captured_data_changes(), []);
+    wait_for_test_reply(test.runtime.shutdown()).expect("runtime should shut down");
+}
+
+#[test]
+fn accepted_invitation_activation_failure_preserves_accepted_work_for_startup() {
+    let group_id = GroupId(Uuid::from_u128(60_130));
+    let decision = runtime_test_invitation_decision(group_id);
+    let key = decision.key();
+    let test = InvitationFailureTest::replay(decision);
+    test.faults.fail_next_activate_replication_group();
+
+    let error = wait_for_test_reply(test.respond.accept()).expect_err("activation was interrupted");
+    assert!(matches!(
+        &error,
+        ApiError::OperationFailed {
+            source: GroupDecisionFailure::Activation {
+                key: actual,
+                commit_status: CommitStatus::NotAttempted,
+                source,
+                ..
+            }
+        } if *actual == key && source.downcast_ref::<super::super::errors::GroupActivationError>().is_some()
+    ));
+    assert_eq!(
+        error.error_classification(),
+        Some(
+            GROUP_DECISION_CLASSIFICATION
+                .with_scope(ErrorScope::Runtime)
+                .with_class(ErrorClass::ConcurrentAccess)
+                .with_resolution(ErrorResolution::Recreate)
+        ),
+    );
+    assert_eq!(load_pending_group_decisions(test.store.as_ref()), []);
+    let activations = load_pending_group_activations(test.store.as_ref());
+    assert_eq!(activations.len(), 1);
+    assert_eq!(activations[0].key(), key);
+    assert_eq!(load_persisted_groups(test.store.as_ref()), []);
+    assert_eq!(test.listener.captured_data_changes(), []);
+    wait_for_test_reply(test.runtime.shutdown()).expect("runtime should shut down");
+
+    let resumed_listener = Arc::new(ListenerStub::default());
+    let restarted = load_runtime(runtime_builder(
+        app_alice_id(),
+        test.store.clone(),
+        resumed_listener.clone(),
+    ));
+    resumed_listener.wait_for_data_change_count(1);
+    assert_eq!(
+        resumed_listener.captured_data_change_lineages(),
+        vec![DataChangeLineage::GroupIntroduced]
+    );
+    assert_eq!(resumed_listener.take_pending_group_events().len(), 0);
+    assert_eq!(load_pending_group_activations(test.store.as_ref()), []);
+    assert_eq!(
+        load_persisted_group(test.store.as_ref(), group_id).group_id,
+        group_id
+    );
+    wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
+}
+
+#[test]
+fn activation_commit_and_listener_failures_report_distinct_outcomes() {
+    for fail_commit in [true, false] {
+        let group_id = GroupId(Uuid::from_u128(60_131));
+        let decision = runtime_test_invitation_decision(group_id);
+        let key = decision.key();
+        let test = InvitationFailureTest::replay(decision);
+        if fail_commit {
+            test.faults.fail_after_next_activation_commit();
+        } else {
+            test.listener.reject_next_data_change();
+        }
+
+        let error =
+            wait_for_test_reply(test.respond.accept()).expect_err("activation or listener failed");
+        let expected_scope = if fail_commit {
+            assert!(matches!(
+                error,
+                ApiError::OperationFailed {
+                    source: GroupDecisionFailure::Activation {
+                        key: actual,
+                        commit_status: CommitStatus::Uncertain,
+                        ..
+                    }
+                } if actual == key
+            ));
+            assert_eq!(test.listener.captured_data_changes(), []);
+            ErrorScope::Request
+        } else {
+            assert!(matches!(
+                error,
+                ApiError::OperationFailed {
+                    source: GroupDecisionFailure::Listener { key: actual, source: ListenerError::Rejected { .. } }
+                } if actual == key
+            ));
+            assert_eq!(
+                test.listener.captured_data_change_lineages(),
+                vec![DataChangeLineage::GroupIntroduced]
+            );
+            ErrorScope::ApplicationView
+        };
+        assert_eq!(
+            error.error_classification(),
+            Some(
+                GROUP_DECISION_CLASSIFICATION
+                    .with_scope(expected_scope)
+                    .with_resolution(ErrorResolution::Reconcile)
+            ),
+        );
+        assert_eq!(load_pending_group_decisions(test.store.as_ref()), []);
+        assert_eq!(load_pending_group_activations(test.store.as_ref()), []);
+        assert_eq!(
+            load_persisted_group(test.store.as_ref(), group_id).group_id,
+            group_id
+        );
+        wait_for_test_reply(test.runtime.shutdown()).expect("runtime should shut down");
+    }
+}
+
+#[test]
+fn responder_loses_reply_when_committed_activation_provider_faults_the_runtime() {
+    let group_id = GroupId(Uuid::from_u128(60_132));
+    let test = InvitationFailureTest::replay(runtime_test_invitation_decision(group_id));
+    test.faults.fail_activation_read_after_next_commit();
+
+    let error =
+        wait_for_test_reply(test.respond.accept()).expect_err("the runtime fault prevents a reply");
+    assert_group_decision_reply_lost(&error);
+    assert_eq!(
+        load_persisted_group(test.store.as_ref(), group_id).group_id,
+        group_id
+    );
+    assert_eq!(load_pending_group_decisions(test.store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(test.store.as_ref()), []);
+    assert_eq!(test.listener.captured_data_changes(), []);
+    wait_for_test_reply(test.runtime.shutdown()).expect("faulted runtime host should shut down");
+}
+
+#[test]
+fn dropping_invitation_accept_observer_leaves_activation_in_flight() {
+    let store = sqlite_store(alice_member());
+    let group_id = GroupId(Uuid::from_u128(60_133));
+    store_pending_group_decision(store.as_ref(), runtime_test_invitation_decision(group_id));
+    let (runtime, respond, listener) = replay_one_pending_invitation(store.clone(), group_id);
+
+    drop(respond.accept());
+    listener.wait_for_data_change_count(1);
+
+    assert_eq!(
+        load_persisted_group(store.as_ref(), group_id).group_id,
+        group_id
+    );
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+}
+
+#[test]
+fn stopped_runtime_stale_invitation_accept_reports_lost_reply_after_reject() {
     let store = sqlite_store(alice_member());
     let group_id = GroupId(Uuid::from_u128(60_103));
     store_pending_group_decision(store.as_ref(), runtime_test_invitation_decision(group_id));
-    let (first_runtime, stale_accept) = replay_one_pending_invitation(store.clone(), group_id);
+    let (first_runtime, stale_accept, _) = replay_one_pending_invitation(store.clone(), group_id);
     wait_for_test_reply(first_runtime.shutdown()).expect("first runtime should shut down");
-    let (second_runtime, reject) = replay_one_pending_invitation(store.clone(), group_id);
+    let (second_runtime, reject, _) = replay_one_pending_invitation(store.clone(), group_id);
 
     wait_for_test_reply(reject.reject(RejectionReason::UserDenied))
         .expect("reject should resolve the decision");
-    let stale_result = wait_for_test_reply(stale_accept.accept());
-    assert!(
-        matches!(stale_result, Err(ApiError::RuntimeUnavailable)),
-        "unexpected stale accept result: {stale_result:?}"
-    );
+    let error =
+        wait_for_test_reply(stale_accept.accept()).expect_err("stopped runtime cannot reply");
+    assert_group_decision_reply_lost(&error);
 
     assert!(load_pending_group_decisions(store.as_ref()).is_empty());
     assert!(load_pending_group_activations(store.as_ref()).is_empty());
+    assert!(load_group_material(store.as_ref(), group_id).is_none());
     wait_for_test_reply(second_runtime.shutdown()).expect("second runtime should shut down");
 }
 
 #[test]
-fn stopped_runtime_stale_invitation_reject_reports_unavailable_after_accept() {
+fn stopped_runtime_stale_invitation_reject_reports_lost_reply_after_accept() {
     let store = sqlite_store(alice_member());
     let group_id = GroupId(Uuid::from_u128(60_104));
     store_pending_group_decision(store.as_ref(), runtime_test_invitation_decision(group_id));
-    let (first_runtime, stale_reject) = replay_one_pending_invitation(store.clone(), group_id);
+    let (first_runtime, stale_reject, _) = replay_one_pending_invitation(store.clone(), group_id);
     wait_for_test_reply(first_runtime.shutdown()).expect("first runtime should shut down");
-    let (second_runtime, accept) = replay_one_pending_invitation(store.clone(), group_id);
+    let (second_runtime, accept, _) = replay_one_pending_invitation(store.clone(), group_id);
 
     wait_for_test_reply(accept.accept()).expect("accept should resolve the decision");
-    let stale_result = wait_for_test_reply(stale_reject.reject(RejectionReason::UserDenied));
-    assert!(
-        matches!(stale_result, Err(ApiError::RuntimeUnavailable)),
-        "unexpected stale reject result: {stale_result:?}"
-    );
+    let error = wait_for_test_reply(stale_reject.reject(RejectionReason::UserDenied))
+        .expect_err("stopped runtime cannot reply");
+    assert_group_decision_reply_lost(&error);
 
     assert!(load_pending_group_decisions(store.as_ref()).is_empty());
     assert!(load_pending_group_activations(store.as_ref()).is_empty());
@@ -1445,60 +2923,132 @@ fn stopped_runtime_stale_invitation_reject_reports_unavailable_after_accept() {
 
 #[test]
 fn runtime_replay_listener_failure_keeps_pending_group_decision() {
-    let alice_member = alice_member();
-    let store = sqlite_store(alice_member.clone());
-    provision_test_security(store.as_ref(), &alice_member, []);
+    let store = sqlite_store(alice_member());
     let group_id = GroupId(Uuid::from_u128(60_102));
     let decision = runtime_test_invitation_decision(group_id);
     let decision_key = decision.key();
     store_pending_group_decision(store.as_ref(), decision);
-    let security = load_test_runtime_security(store.clone(), &alice_member);
     let listener = Arc::new(ListenerStub::default());
     listener.reject_pending_group_events();
-    let group_state = load_group_state_for_test(&alice_member, ApplicationSchemas::EMPTY, &store);
-    let args = DeliveryRuntimeHostPrepareArgs {
-        local_member: &alice_member,
-        group_memberships: group_state,
-        store: store.clone(),
-        config: ReplicationConfig::default(),
-        security,
-        runtime_config_fragments: smallvec::SmallVec::new(),
-    };
-    let prepare_result = kompact::prelude::block_on(DeliveryRuntimeHost::prepare(args));
-    let start_result = match prepare_result {
-        Ok(host) => {
-            let activate_result =
-                kompact::prelude::block_on(host.activate_runtime(listener.clone()));
-            activate_result.map(|()| host)
-        }
-        Err(error) => Err(error),
-    };
-
-    match start_result {
-        Ok(mut host) => {
-            let startup_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                host.wait_for_runtime_startup();
-            }));
-            assert!(startup_result.is_err());
-            let _ = wait_for_test_future(host.shutdown());
-        }
-        Err(error) => {
-            assert!(
-                matches!(
-                    error,
-                    RuntimeHostError::StartComponent {
-                        component: "ReplicationRuntimeComponent",
-                        ..
-                    }
-                ),
-                "unexpected startup error while replay listener rejects: {error:?}"
-            );
-        }
-    }
+    let mut host = prepare_pending_group_test_host(&store, ReplicationConfig::default());
+    assert_pending_group_startup_fails(&mut host, listener.clone());
 
     assert_eq!(listener.rejected_pending_group_event_count(), 1);
     let decisions = load_pending_group_decisions(store.as_ref());
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].key(), decision_key);
-    assert!(load_pending_group_activations(store.as_ref()).is_empty());
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+}
+
+#[test]
+fn startup_commit_failure_resumes_accepted_work_on_the_next_load() {
+    let store = sqlite_store(alice_member());
+    let faults = Arc::new(FailingStore::new(store.clone()));
+    let group_id = GroupId(Uuid::from_u128(60_148));
+    let decision = runtime_test_invitation_decision(group_id);
+    let activation = decision.clone().into_activation();
+    store_pending_group_decision(store.as_ref(), decision);
+    let config = ReplicationConfig {
+        group_invitation_policy: GroupInvitationPolicy {
+            creation: PolicyDecision::AutoAccept,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let listener = Arc::new(ListenerStub::default());
+    let mut host = prepare_pending_group_test_host(&faults, config);
+    faults.fail_after_next_pending_group_commit();
+    assert_pending_group_startup_fails(&mut host, listener.clone());
+
+    assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(listener.captured_data_changes(), []);
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(
+        load_pending_group_activations(store.as_ref()),
+        vec![activation]
+    );
+    assert_eq!(load_persisted_groups(store.as_ref()), []);
+
+    let listener = Arc::new(ListenerStub::default());
+    let restarted = load_runtime(runtime_builder(
+        app_alice_id(),
+        store.clone(),
+        listener.clone(),
+    ));
+    listener.wait_for_data_change_count(1);
+    assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(
+        listener.captured_data_change_read_tokens(),
+        vec![group_read_token(restarted.as_ref(), group_id)]
+    );
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    wait_for_test_reply(restarted.shutdown()).expect("restarted runtime should shut down");
+}
+
+/// Prepare the runtime host without starting its pending-group logic.
+fn prepare_pending_group_test_host<S: ReplicationStore + 'static>(
+    store: &Arc<S>,
+    config: ReplicationConfig,
+) -> DeliveryRuntimeHost {
+    let alice_member = alice_member();
+    let security = load_test_runtime_security(store.clone(), &alice_member);
+    let group_state = load_group_state_for_test(&alice_member, ApplicationSchemas::EMPTY, store);
+    let args = DeliveryRuntimeHostPrepareArgs {
+        local_member: &alice_member,
+        group_memberships: group_state,
+        store: store.clone(),
+        config,
+        security,
+        runtime_config_fragments: smallvec::SmallVec::new(),
+    };
+    wait_for_test_reply(DeliveryRuntimeHost::prepare(args)).expect("host should prepare")
+}
+
+/// Start the test host and confirm that it can process group decisions.
+fn start_pending_group_test_host<S: ReplicationStore + 'static>(
+    store: &Arc<S>,
+    config: ReplicationConfig,
+    listener: Arc<ListenerStub>,
+) -> DeliveryRuntimeHost {
+    let host = prepare_pending_group_test_host(store, config);
+    wait_for_test_reply(host.activate_runtime(listener)).expect("host should start");
+    host.wait_for_runtime_startup();
+    host
+}
+
+/// Wait for a fault during startup and shut down the test host.
+fn assert_pending_group_startup_fails(host: &mut DeliveryRuntimeHost, listener: Arc<ListenerStub>) {
+    let start_result = kompact::prelude::block_on(host.activate_runtime(listener));
+    if let Err(error) = start_result {
+        assert!(
+            matches!(
+                error,
+                RuntimeHostError::StartComponent {
+                    component: "ReplicationRuntimeComponent",
+                    ..
+                }
+            ),
+            "unexpected pending-group startup error: {error:?}"
+        );
+    } else {
+        let component = host.runtime_component();
+        eventually(
+            TEST_WAIT_TIMEOUT,
+            || component.is_faulty() || component.is_destroyed(),
+            "runtime component should fault during startup",
+        );
+    }
+    let _shutdown = wait_for_test_future(host.shutdown());
+}
+
+/// Deliver an acceptance directly to the running component, as a responder would.
+fn accept_stored_decision(
+    host: &DeliveryRuntimeHost,
+    key: PendingGroupWorkKey,
+) -> Result<(), GroupDecisionError> {
+    let acceptance = host
+        .runtime_component()
+        .actor_ref()
+        .ask_with(|promise| ReplicationRuntimeMessage::test_accept_pending_group(promise, key));
+    wait_for_test_reply(acceptance).expect("group decision should reply")
 }

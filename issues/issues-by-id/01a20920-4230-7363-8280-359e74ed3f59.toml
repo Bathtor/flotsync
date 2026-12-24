@@ -1,0 +1,67 @@
+id = "01a20920-4230-7363-8280-359e74ed3f59"
+ref = "flotsync-34g"
+title = "Specify provider retry and synchronisation recovery"
+body = """
+## Agreed plan (A6)
+
+Expose recovery advice through the shared error classification at the boundary where the runtime knows whether the caller can reuse the object. Add ErrorOperation::Synchronise for startup synchronisation and ErrorOperation::ReadRows for row reads. Use the existing scopes and resolutions. Retain the underlying store error and its classification for diagnostics.
+
+- When next_group() restores the pending incremental candidate and retains a usable read transaction after an operation-scoped retryable failure, return Operation / Retry. Repeating next_group() on the same handle attempts the same group.
+- When a startup snapshot scan loses its cursor or final transaction release fails, the staged runtime is unusable. For an otherwise retryable cause return Runtime / Recreate on the first failure. Shut down the staged runtime and call load() again. The staged runtime owns the read transaction, so the existing Runtime scope covers its replacement.
+- Preserve actionable prerequisites such as Record / Repair or Reconfigure on the first error when a fresh load alone cannot resolve the cause. Only explicit Operation / Retry authorises retrying the failed call on the existing object. Once the prerequisite is resolved, replace the failed runtime.
+- For a terminal live DataChanged stream failure, report ApplicationView / Reconcile. The listener reports failure and the application restores agreement between its rows and recorded position before processing later transitions. Make terminal activation-provider failures sticky, including final release failure. Subsequent reads must report failure even if the transaction has already been taken for release.
+
+## Exhaustion and checkpoints
+
+Document the guarantees on fill_batch(), next_group(), complete() and DataChanged. A row stream signals natural exhaustion with Ok(None). At the group level Ok(None) means no further group can be claimed, including after dropping a partially consumed provider. complete() checks natural exhaustion of every claimed provider and shuts down an incomplete staged runtime.
+
+Advance a group or event token only after consuming and applying the entire corresponding transition, including empty transitions. At startup a fresh load can reuse fully applied, checkpointed group positions. If partial rows were written, the application must roll them back or reconcile them before relying on its saved token. The aggregate token represents the full reconciliation.
+
+## Verification and estimate
+
+Reuse existing coverage and fill gaps with focused tests. Inject the same transient store error during incremental preparation and during snapshot scanning. Check the first error's outer classification, the retained cause and what a second call actually does. Cover terminal activation and final release errors on repeated reads, natural exhaustion, abandonment followed by next_group() and failed complete(), and the checkpoint boundary.
+
+Estimate 35–60 lines for classification and public contracts, 40–80 for error mapping and terminal state, and 50–90 for tests.
+
+## Agreed review fixes
+
+Keep an incremental candidate queued until preparation succeeds and keep a claimed snapshot installed while scanning pages. Cancelling either operation must leave the group available for retry or leave synchronisation incomplete. Repeated reads after natural exhaustion of a startup snapshot or change provider return Ok(None).
+
+Explicit shutdown reports failures encountered during cleanup. An earlier stream error on an already failed provider must not interrupt shutdown and reload.
+
+Test cancellation during incremental preparation and snapshot paging, repeated exhaustion of both provider kinds, and the public shutdown and reload sequence using a fully applied checkpoint. Record the transaction identity to verify that successful incremental retry uses the original cut.
+
+Estimate 35–65 production lines and 90–140 test lines for the review fixes."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-23T15:57:18.768225Z"
+updated_at = "2026-11-28T11:59:43.514729Z"
+closed_at = "2026-11-28T11:59:43.514729Z"
+
+[[comments]]
+id = "01a2217c-3c32-7c90-b921-36de46d822c1"
+author = "lkroll"
+body = "Implemented provider recovery classification and documented exhaustion and checkpoint rules. The same transient store failure now permits retry during incremental preparation and requires a fresh load after snapshot or final release failure. Live activation reads stay failed after a terminal error. Replication and checklist tests, formatting, and strict pedantic Clippy passed."
+created_at = "2026-11-28T09:28:39.730557Z"
+
+[[comments]]
+id = "01a22196-4814-7421-acda-1043dd316b2b"
+author = "lkroll"
+body = "The review fixes cover cancelling in-flight startup reads, repeated exhaustion, shutdown after a terminal read error, and direct verification of read transaction reuse."
+created_at = "2026-11-28T09:57:06.708162Z"
+
+[[comments]]
+id = "01a2219c-81c7-72e0-8ef8-8763db0a1c71"
+author = "lkroll"
+body = "Implemented the four review fixes. Cancellation preserves pending work and unfinished snapshots, exhausted providers keep returning None, and shutdown after a terminal read failure permits reload. Tests verify transaction identity on retry and checkpoint recovery through completion. Replication and checklist suites passed all 552 tests. Formatting and strict pedantic Clippy passed."
+created_at = "2026-11-28T10:03:54.695846Z"
+
+[[comments]]
+id = "01a22206-899a-7262-b586-165395734d57"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-28T11:59:43.514729Z"

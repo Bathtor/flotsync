@@ -42,7 +42,7 @@ async fn export_local_keys(
     let bundle = replication
         .local_public_key_bundle()
         .await
-        .context(repl_error::ReplicationSnafu)?;
+        .context(repl_error::ReplicationAccessSnafu)?;
     print_local_public_bundle_without_member(&bundle);
     Ok(())
 }
@@ -86,7 +86,7 @@ async fn trust_public_bundle(
             },
         })
         .await
-        .context(repl_error::ReplicationSnafu)?;
+        .context(repl_error::KeyFeedbackSnafu)?;
     println!("trusted member: {member_id}");
     print_fingerprint("trusted fingerprint", fingerprint);
     Ok(())
@@ -112,7 +112,7 @@ async fn block_public_bundle(
             feedback: PublicKeyBundleFeedback::BlockFingerprint,
         })
         .await
-        .context(repl_error::ReplicationSnafu)?;
+        .context(repl_error::KeyFeedbackSnafu)?;
     println!("blocked fingerprint recorded");
     print_fingerprint("blocked fingerprint", fingerprint);
     Ok(())
@@ -131,7 +131,7 @@ async fn assess_public_bundle(
             material_storage: PublicKeyBundleAssessmentStorage::ReadOnly,
         })
         .await
-        .context(repl_error::ReplicationSnafu)
+        .context(repl_error::KeyAssessmentSnafu)
 }
 
 /// Decode pasteable public bundle text for runtime command handlers.
@@ -160,16 +160,25 @@ fn print_fingerprint(label: &str, fingerprint: KeyFingerprint) {
 mod tests {
     use super::*;
     use flotsync_replication::{
+        ChangeGroupMembershipError,
         ChangeGroupMembershipRequest,
         CreateGroupRequest,
+        MemberKeyId,
         MigrationId,
+        PublishError,
         PublishReceipt,
         Summary,
-        security::{KnownMemberKeysReport, PublicKeyBundleSchemeReport},
+        SummaryError,
+        deps::flotsync_utils::FutureResult,
+        security::{
+            KnownMemberKeysError,
+            KnownMemberKeysReport,
+            KnownPublicKeyBundleError,
+            PublicKeyBundleSchemeReport,
+        },
         test_support::test_public_member_keys,
     };
-    use futures_util::future;
-    use std::{io::Cursor, sync::Mutex};
+    use std::{convert::Infallible, io::Cursor, sync::Mutex};
 
     struct RecordingApi {
         local_bundle: PublicKeyBundle,
@@ -194,32 +203,34 @@ mod tests {
 
         fn group_state(
             &self,
-        ) -> Result<Arc<dyn flotsync_replication::ReplicationGroupSnapshot>, ApiError> {
+        ) -> Result<Arc<dyn flotsync_replication::ReplicationGroupSnapshot>, ApiError<Infallible>>
+        {
             panic!("checklist key tests must not request group state")
         }
 
-        fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + '_>> {
-            future::ready(Ok(())).boxed()
+        fn shutdown(&self) -> FutureResult<(), ApiError> {
+            FutureResult::ready_ok(())
         }
 
-        fn local_public_key_bundle(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = Result<PublicKeyBundle, ApiError>> + Send + '_>> {
-            future::ready(Ok(self.local_bundle.clone())).boxed()
+        fn local_public_key_bundle(&self) -> FutureResult<PublicKeyBundle, ApiError<Infallible>> {
+            FutureResult::ready_ok(self.local_bundle.clone())
         }
 
-        fn known_member_keys(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = Result<KnownMemberKeysReport, ApiError>> + Send + '_>>
-        {
+        fn known_member_keys(&self) -> FutureResult<KnownMemberKeysReport, KnownMemberKeysError> {
             panic!("checklist key tests must not enumerate known members")
+        }
+
+        fn known_public_key_bundle(
+            &self,
+            _key_id: MemberKeyId,
+        ) -> FutureResult<Option<PublicKeyBundle>, KnownPublicKeyBundleError> {
+            panic!("checklist key tests must not look up stored public key bundles")
         }
 
         fn assess_public_key_bundle(
             &self,
             request: AssessPublicKeyBundleRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<PublicKeyBundleReport, ApiError>> + Send + '_>>
-        {
+        ) -> FutureResult<PublicKeyBundleReport, PublicKeyBundleAssessmentError> {
             let report = PublicKeyBundleReport {
                 fingerprint: request.bundle.fingerprint(),
                 schemes: PublicKeyBundleSchemeReport::SUPPORTED,
@@ -231,45 +242,42 @@ mod tests {
                 .lock()
                 .expect("assessment lock should be available")
                 .push(request);
-            future::ready(Ok(report)).boxed()
+            FutureResult::ready_ok(report)
         }
 
         fn record_public_key_bundle_feedback(
             &self,
             request: RecordPublicKeyBundleFeedbackRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + '_>> {
+        ) -> FutureResult<(), PublicKeyBundleFeedbackError> {
             self.feedback
                 .lock()
                 .expect("feedback lock should be available")
                 .push(request);
-            future::ready(Ok(())).boxed()
+            FutureResult::ready_ok(())
         }
 
         fn publish_changes(
             &self,
             _request: PublishChangesRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<PublishReceipt, ApiError>> + Send + '_>> {
+        ) -> FutureResult<PublishReceipt, PublishError> {
             panic!("checklist key tests must not publish changes")
         }
 
-        fn request_summary(
-            &self,
-            _request: SummaryRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<Summary, ApiError>> + Send + '_>> {
+        fn request_summary(&self, _request: SummaryRequest) -> FutureResult<Summary, SummaryError> {
             panic!("checklist key tests must not request summaries")
         }
 
         fn create_group(
             &self,
             _request: CreateGroupRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<GroupId, ApiError>> + Send + '_>> {
+        ) -> FutureResult<GroupId, CreateGroupError> {
             panic!("checklist key tests must not create groups")
         }
 
         fn change_group_membership(
             &self,
             _request: ChangeGroupMembershipRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<MigrationId, ApiError>> + Send + '_>> {
+        ) -> FutureResult<MigrationId, ChangeGroupMembershipError> {
             panic!("checklist key tests must not change membership")
         }
     }

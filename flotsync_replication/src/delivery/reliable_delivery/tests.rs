@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{
+    api::STORE_UNKNOWN,
     delivery::ingress::{DeliveryIngressComponent, DeliveryInterestConfig, DeliveryTargetHint},
     store::test_support::{ControlledStore, ReliableDeliveryLoadFault, classified_store_error},
     test_support::{
@@ -526,40 +527,40 @@ impl FullStackHarness {
 
 /// Build one complete test classification.
 fn store_classification(
-    scope: StoreErrorScope,
-    class: StoreErrorClass,
-    resolution: StoreErrorResolution,
-) -> StoreErrorClassification {
-    StoreErrorClassification::UNKNOWN
+    scope: ErrorScope,
+    class: ErrorClass,
+    resolution: ErrorResolution,
+) -> ErrorClassification {
+    STORE_UNKNOWN
         .with_scope(scope)
         .with_class(class)
         .with_resolution(resolution)
 }
 
 /// Build the ordinary transient classification used by retry behaviour tests.
-fn retryable_store_classification() -> StoreErrorClassification {
+fn retryable_store_classification() -> ErrorClassification {
     store_classification(
-        StoreErrorScope::Transaction,
-        StoreErrorClass::ConcurrentAccess,
-        StoreErrorResolution::Retry,
+        ErrorScope::Transaction,
+        ErrorClass::ConcurrentAccess,
+        ErrorResolution::Retry,
     )
 }
 
 /// Build one non-retryable failure which cannot safely be isolated to one stored row.
-fn fatal_store_classification() -> StoreErrorClassification {
+fn fatal_store_classification() -> ErrorClassification {
     store_classification(
-        StoreErrorScope::Store,
-        StoreErrorClass::Configuration,
-        StoreErrorResolution::Reconfigure,
+        ErrorScope::Store,
+        ErrorClass::Configuration,
+        ErrorResolution::Reconfigure,
     )
 }
 
 /// Build the exact selected-row classification which authorises record isolation.
-fn invalid_record_classification() -> StoreErrorClassification {
+fn invalid_record_classification() -> ErrorClassification {
     store_classification(
-        StoreErrorScope::Record,
-        StoreErrorClass::InvalidData,
-        StoreErrorResolution::Repair,
+        ErrorScope::Record,
+        ErrorClass::InvalidData,
+        ErrorResolution::Repair,
     )
 }
 
@@ -1216,18 +1217,18 @@ fn route_withdrawal_partitions_ready_work_by_recipient() {
 fn classified_store_failures_select_only_explicit_reliable_delivery_actions() {
     let retry = retryable_store_classification();
     let wait_for_resume = store_classification(
-        StoreErrorScope::Connection,
-        StoreErrorClass::Unavailable,
-        StoreErrorResolution::WaitForResume,
+        ErrorScope::Connection,
+        ErrorClass::Unavailable,
+        ErrorResolution::WaitForResume,
     );
     let invalid_record = invalid_record_classification();
-    let incomplete_invalid_record = StoreErrorClassification::UNKNOWN
-        .with_scope(StoreErrorScope::Record)
-        .with_class(StoreErrorClass::InvalidData);
+    let incomplete_invalid_record = STORE_UNKNOWN
+        .with_scope(ErrorScope::Record)
+        .with_class(ErrorClass::InvalidData);
     let recreate_connection = store_classification(
-        StoreErrorScope::Connection,
-        StoreErrorClass::Unavailable,
-        StoreErrorResolution::Recreate,
+        ErrorScope::Connection,
+        ErrorClass::Unavailable,
+        ErrorResolution::Recreate,
     );
 
     for classification in [retry, wait_for_resume] {
@@ -1238,7 +1239,7 @@ fn classified_store_failures_select_only_explicit_reliable_delivery_actions() {
         );
     }
     for classification in [
-        StoreErrorClassification::UNKNOWN,
+        STORE_UNKNOWN,
         incomplete_invalid_record,
         recreate_connection,
         fatal_store_classification(),

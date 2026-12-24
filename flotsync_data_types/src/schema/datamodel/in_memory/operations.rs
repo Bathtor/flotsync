@@ -1,6 +1,8 @@
 //! Table-operation application for the in-memory data model.
 
 use super::*;
+use crate::schema::{Direction, Field, FieldTargetValue, comparison::ComparisonSemantics};
+use std::cmp::Ordering;
 
 impl<RowId, OperationId> TableOperations<RowId, OperationId>
     for InMemoryStateData<RowId, OperationId>
@@ -107,16 +109,21 @@ where
             });
         }
         let changed_values = collect_pending_updates(self.schema(), changed_values)?;
-        let mut fields = Vec::with_capacity(changed_values.len());
+        let mut staged_fields = Vec::with_capacity(changed_values.len());
 
         'changed_fields: for (field_name, target_value) in changed_values {
             let field_index = self
                 .field_index(field_name.as_str())
                 .expect("field exists in schema and index map");
-            let current_value = self.rows[row_index].fields[field_index].clone();
+            let schema_field = self
+                .schema
+                .ordered_schema()
+                .field_at(field_index)
+                .expect("field index is defined by the ordered schema");
+            let current_value = &self.rows[row_index].fields[field_index];
             let Some(operation_value) = build_field_operation(
-                field_name.as_str(),
-                &current_value,
+                schema_field,
+                current_value,
                 target_value,
                 operation_id.clone(),
             )?
@@ -126,18 +133,27 @@ where
                 // keep collecting changes for the remaining inputs.
                 continue 'changed_fields;
             };
-            apply_operation_value(
-                &mut self.rows[row_index].fields[field_index],
-                operation_value.clone(),
-            )?;
-            fields.push(OperationFieldValue {
-                field_name: Cow::Owned(field_name),
-                value: operation_value,
+            let mut next_value = current_value.clone();
+            apply_operation_value(schema_field, &mut next_value, operation_value.clone())?;
+            staged_fields.push(StagedFieldUpdate {
+                field_index,
+                next_value,
+                operation: OperationFieldValue {
+                    field_name: Cow::Owned(field_name),
+                    value: operation_value,
+                },
             });
         }
 
-        if fields.is_empty() {
+        if staged_fields.is_empty() {
             return Ok(OperationOutcome::NoChanges);
+        }
+
+        // Install the staged states only after every field operation has succeeded.
+        let mut fields = Vec::with_capacity(staged_fields.len());
+        for update in staged_fields {
+            self.rows[row_index].fields[update.field_index] = update.next_value;
+            fields.push(update.operation);
         }
 
         Ok(OperationOutcome::Applied(SchemaOperation {
@@ -175,7 +191,7 @@ where
 fn collect_initial_values<'a>(
     schema: &Schema,
     initial_values: impl IntoIterator<Item = crate::schema::InitialFieldValue<'a>>,
-) -> crate::OperationResult<HashMap<String, super::super::super::public_api::FieldTargetValue>> {
+) -> crate::OperationResult<HashMap<String, FieldTargetValue>> {
     let mut collected = HashMap::new();
     for initial_value in initial_values {
         let field_name = initial_value.field_name();
@@ -193,6 +209,14 @@ fn collect_initial_values<'a>(
                     source: DataModelValueError::InvalidSnapshotValueForType,
                 },
             });
+        }
+        if let (
+            ReplicatedDataType::TotalOrderFiniteStateRegister { value_type, states },
+            FieldTargetValue::NullablePrimitive(target),
+        ) = (&schema_field.data_type, initial_value.value())
+        {
+            finite_state_target_index(field_name, *value_type, states, target)
+                .context(crate::SchemaValueSnafu)?;
         }
         collected.insert(field_name.to_owned(), initial_value.value().clone());
     }
@@ -212,7 +236,7 @@ fn collect_initial_values<'a>(
 pub(super) fn materialize_default_target_value(
     field_name: &str,
     schema_field: &crate::schema::Field,
-) -> crate::OperationResult<Option<super::super::super::public_api::FieldTargetValue>> {
+) -> crate::OperationResult<Option<FieldTargetValue>> {
     schema_field
         .default_target_value()
         .map_err(|_| crate::OperationError::SchemaValue {
@@ -226,7 +250,7 @@ pub(super) fn materialize_default_target_value(
 fn collect_pending_updates<'a>(
     schema: &Schema,
     changed_values: impl IntoIterator<Item = crate::schema::PendingFieldUpdate<'a>>,
-) -> crate::OperationResult<HashMap<String, super::super::super::public_api::FieldTargetValue>> {
+) -> crate::OperationResult<HashMap<String, FieldTargetValue>> {
     let mut collected = HashMap::new();
     for changed_value in changed_values {
         let field_name = changed_value.field_name();
@@ -257,7 +281,7 @@ fn collect_pending_updates<'a>(
 pub(super) fn build_initial_field_value<OperationId>(
     field_name: &str,
     data_type: &ReplicatedDataType,
-    target_value: &super::super::super::public_api::FieldTargetValue,
+    target_value: &FieldTargetValue,
     operation_id: &OperationId,
 ) -> crate::OperationResult<InMemoryFieldState<OperationId>>
 where
@@ -267,20 +291,19 @@ where
     match (data_type, target_value) {
         (
             ReplicatedDataType::LatestValueWins { value_type },
-            super::super::super::public_api::FieldTargetValue::NullableBasic(value),
+            FieldTargetValue::NullableBasic(value),
         ) => build_initial_lww_value(field_name, value_type, value, operation_id),
-        (
-            ReplicatedDataType::LinearString,
-            super::super::super::public_api::FieldTargetValue::String(value),
-        ) => Ok(InMemoryFieldState::LinearString(LinearString::with_value(
-            value.clone(),
-            operation_id.clone(),
-        ))),
+        (ReplicatedDataType::LinearString, FieldTargetValue::String(value)) => {
+            Ok(InMemoryFieldState::LinearString(LinearString::with_value(
+                value.clone(),
+                operation_id.clone(),
+            )))
+        }
         (
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::String,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::String(
             LinearList::with_values(
                 decode_list_string(value.clone()).map_err(operation_invalid_value)?,
@@ -291,7 +314,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::UInt,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::UInt(
             LinearList::with_values(
                 decode_list_uint(value.clone()).map_err(operation_invalid_value)?,
@@ -302,7 +325,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Int,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Int(
             LinearList::with_values(
                 decode_list_int(value.clone()).map_err(operation_invalid_value)?,
@@ -313,7 +336,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Byte,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Byte(
             LinearList::with_values(
                 decode_list_byte(value.clone()).map_err(operation_invalid_value)?,
@@ -324,7 +347,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Float,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Float(
             LinearList::with_values(
                 decode_list_float(value.clone()).map_err(operation_invalid_value)?,
@@ -335,7 +358,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Boolean,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Boolean(
             LinearList::with_values(
                 decode_list_boolean(value.clone()).map_err(operation_invalid_value)?,
@@ -346,7 +369,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Binary,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Binary(
             LinearList::with_values(
                 decode_list_binary(value.clone()).map_err(operation_invalid_value)?,
@@ -357,7 +380,7 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Date,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Date(
             LinearList::with_values(
                 decode_list_date(value.clone()).map_err(operation_invalid_value)?,
@@ -368,24 +391,22 @@ where
             ReplicatedDataType::LinearList {
                 value_type: PrimitiveType::Timestamp,
             },
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(value),
+            FieldTargetValue::PrimitiveArray(value),
         ) => Ok(InMemoryFieldState::LinearList(LinearListState::Timestamp(
             LinearList::with_values(
                 decode_list_timestamp(value.clone()).map_err(operation_invalid_value)?,
                 operation_id.clone(),
             ),
         ))),
-        (
-            ReplicatedDataType::MonotonicCounter { .. },
-            super::super::super::public_api::FieldTargetValue::Counter(value),
-        ) => Ok(InMemoryFieldState::MonotonicCounter(*value)),
-        (
-            ReplicatedDataType::TotalOrderRegister { .. },
-            super::super::super::public_api::FieldTargetValue::Primitive(value),
-        ) => Ok(InMemoryFieldState::TotalOrderRegister(value.clone())),
+        (ReplicatedDataType::MonotonicCounter { .. }, FieldTargetValue::Counter(value)) => {
+            Ok(InMemoryFieldState::MonotonicCounter(*value))
+        }
+        (ReplicatedDataType::TotalOrderRegister { .. }, FieldTargetValue::Primitive(value)) => {
+            Ok(InMemoryFieldState::TotalOrderRegister(value.clone()))
+        }
         (
             ReplicatedDataType::TotalOrderFiniteStateRegister { .. },
-            super::super::super::public_api::FieldTargetValue::NullablePrimitive(value),
+            FieldTargetValue::NullablePrimitive(value),
         ) => Ok(InMemoryFieldState::TotalOrderFiniteStateRegister(
             value.clone(),
         )),
@@ -584,7 +605,7 @@ where
         (
             NullableBasicDataType::Nullable(BasicDataType::Primitive(PrimitiveType::Date)),
             NullableBasicValue::Null,
-        ) => build_lww_variant!(NullableDate, None::<NaiveDate>),
+        ) => build_lww_variant!(NullableDate, None::<Date>),
         (
             NullableBasicDataType::Nullable(BasicDataType::Primitive(PrimitiveType::Timestamp)),
             NullableBasicValue::Null,
@@ -602,7 +623,7 @@ where
             }
             PrimitiveType::Boolean => build_lww_variant!(NullableBooleanArray, None::<Vec<bool>>),
             PrimitiveType::Binary => build_lww_variant!(NullableBinaryArray, None::<Vec<Vec<u8>>>),
-            PrimitiveType::Date => build_lww_variant!(NullableDateArray, None::<Vec<NaiveDate>>),
+            PrimitiveType::Date => build_lww_variant!(NullableDateArray, None::<Vec<Date>>),
             PrimitiveType::Timestamp => {
                 build_lww_variant!(NullableTimestampArray, None::<Vec<UnixTimestamp>>)
             }
@@ -756,377 +777,25 @@ where
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "This operation builder deliberately keeps the public target-value to concrete CRDT operation mapping in one exhaustive match."
-)]
+/// Derive the operation needed to reach a local field target.
+///
+/// Returns `Ok(None)` when the requested value needs no operation.
 fn build_field_operation<OperationId>(
-    field_name: &str,
+    schema_field: &Field,
     current_value: &InMemoryFieldState<OperationId>,
-    target_value: super::super::super::public_api::FieldTargetValue,
+    target_value: FieldTargetValue,
     operation_id: OperationId,
 ) -> crate::OperationResult<Option<OperationValue<OperationId>>>
 where
     OperationId:
         Clone + fmt::Debug + fmt::Display + PartialEq + Eq + Hash + PartialOrd + Ord + 'static,
 {
+    let field_name = schema_field.name.as_str();
     match (current_value, target_value) {
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::String(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_string(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::UInt(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_uint(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Int(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_int(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Byte(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_byte(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Float(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_float(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Boolean(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_boolean(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Binary(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_binary(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Date(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_date(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::Timestamp(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_timestamp(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::StringArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_string_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::UIntArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_uint_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::IntArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_int_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::ByteArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_byte_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::FloatArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_float_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::BooleanArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_boolean_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::BinaryArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_binary_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::DateArray(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_date_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::TimestampArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_required_timestamp_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableString(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_string(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableUInt(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_uint(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableInt(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_int(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableByte(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_byte(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableFloat(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_float(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBoolean(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_boolean(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBinary(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_binary(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableDate(current)),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_date(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableTimestamp(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_timestamp(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableStringArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_string_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableUIntArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_uint_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableIntArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_int_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableByteArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_byte_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableFloatArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_float_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBooleanArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_boolean_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableBinaryArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_binary_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(LinearLatestValueWinsState::NullableDateArray(
-                current,
-            )),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_date_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LatestValueWins(
-                LinearLatestValueWinsState::NullableTimestampArray(current),
-            ),
-            super::super::super::public_api::FieldTargetValue::NullableBasic(target),
-        ) => build_lww_operation(
-            current,
-            decode_optional_timestamp_array(target).map_err(operation_invalid_value)?,
-            operation_id,
-        )
-        .map(|value| value.map(OperationValue::LatestValueWins)),
-        (
-            InMemoryFieldState::LinearString(current),
-            super::super::super::public_api::FieldTargetValue::String(target),
-        ) => {
+        (InMemoryFieldState::LatestValueWins(current), FieldTargetValue::NullableBasic(target)) => {
+            Ok(build_lww_operation(current, target, operation_id))
+        }
+        (InMemoryFieldState::LinearString(current), FieldTargetValue::String(target)) => {
             if current.to_string() == target {
                 return Ok(None);
             }
@@ -1140,36 +809,47 @@ where
                 Ok(Some(OperationValue::LinearString(operations)))
             }
         }
-        (
-            InMemoryFieldState::LinearList(current),
-            super::super::super::public_api::FieldTargetValue::PrimitiveArray(target),
-        ) => build_linear_list_operation(current, target, &operation_id)
-            .map(|value| value.map(OperationValue::LinearList)),
-        (
-            InMemoryFieldState::MonotonicCounter(current),
-            super::super::super::public_api::FieldTargetValue::Counter(target),
-        ) => build_counter_operation(field_name, *current, target)
-            .map(|value| value.map(OperationValue::MonotonicCounterIncrement)),
-        (
-            InMemoryFieldState::TotalOrderRegister(current),
-            super::super::super::public_api::FieldTargetValue::Primitive(target),
-        ) => {
-            if *current == target {
-                Ok(None)
-            } else {
-                Ok(Some(OperationValue::TotalOrderRegisterSet(target)))
+        (InMemoryFieldState::LinearList(current), FieldTargetValue::PrimitiveArray(target)) => {
+            build_linear_list_operation(current, target, &operation_id)
+                .map(|value| value.map(OperationValue::LinearList))
+        }
+        (InMemoryFieldState::MonotonicCounter(current), FieldTargetValue::Counter(target)) => {
+            build_counter_operation(field_name, *current, target)
+                .map(|value| value.map(OperationValue::MonotonicCounterIncrement))
+        }
+        (InMemoryFieldState::TotalOrderRegister(current), FieldTargetValue::Primitive(target)) => {
+            let (direction, relationship) =
+                compare_total_order_target(schema_field, current, &target)?;
+            match relationship {
+                Ordering::Less => crate::LosingTotalOrderRegisterWriteSnafu {
+                    field_name: field_name.to_owned(),
+                    direction: direction.clone(),
+                    current_value: Box::new(current.clone()),
+                    target_value: Box::new(target),
+                }
+                .fail(),
+                Ordering::Equal => Ok(None),
+                Ordering::Greater => Ok(Some(OperationValue::TotalOrderRegisterSet(target))),
             }
         }
         (
             InMemoryFieldState::TotalOrderFiniteStateRegister(current),
-            super::super::super::public_api::FieldTargetValue::NullablePrimitive(target),
+            FieldTargetValue::NullablePrimitive(target),
         ) => {
-            if *current == target {
-                Ok(None)
-            } else {
-                Ok(Some(OperationValue::TotalOrderFiniteStateRegisterSet(
+            let indices = finite_state_transition_indices(schema_field, current, &target)?;
+            match indices.target_index.cmp(&indices.current_index) {
+                Ordering::Less => crate::BackwardFiniteStateTransitionSnafu {
+                    field_name: field_name.to_owned(),
+                    current_index: indices.current_index,
+                    target_index: indices.target_index,
+                    current_value: Box::new(current.clone()),
+                    target_value: Box::new(target),
+                }
+                .fail(),
+                Ordering::Equal => Ok(None),
+                Ordering::Greater => Ok(Some(OperationValue::TotalOrderFiniteStateRegisterSet(
                     target,
-                )))
+                ))),
             }
         }
         _ => crate::InternalOperationSnafu {
@@ -1181,32 +861,176 @@ where
     }
 }
 
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "The helper shares the operation-result shape used by neighbouring builders and call sites."
-)]
-fn build_lww_operation<OperationId, T>(
-    current: &LinearLatestValueWins<IdWithIndex<OperationId>, T>,
-    target: T,
+/// Compare the target to the current register value in the field's declared order.
+///
+/// Greater means the target wins, equal means it matches, and less means it loses.
+/// An unsupported field definition or an operand type mismatch returns an invariant error.
+fn compare_total_order_target<'a>(
+    field: &'a Field,
+    current: &PrimitiveValue,
+    target: &PrimitiveValue,
+) -> crate::OperationResult<(&'a Direction, Ordering)> {
+    if let ReplicatedDataType::TotalOrderRegister {
+        value_type,
+        direction,
+    } = &field.data_type
+    {
+        let comparator = value_type
+            .comparator(ComparisonSemantics::RepresentationPreservingTotalOrder)
+            .map_err(|error| {
+                crate::InternalOperationSnafu {
+                    context: format!("Invalid total-order register '{}'. {error}", field.name),
+                }
+                .build()
+            })?;
+        let ordering = comparator.compare(target, current).map_err(|error| {
+            crate::InternalOperationSnafu {
+                context: format!(
+                    "Cannot compare the target (left) and current value (right) of total-order register '{}'. {error}",
+                    field.name
+                ),
+            }
+            .build()
+        })?;
+        let relationship = match direction {
+            Direction::Ascending => ordering,
+            Direction::Descending => ordering.reverse(),
+        };
+        Ok((direction, relationship))
+    } else {
+        crate::InternalOperationSnafu {
+            context: format!(
+                "Field '{}' must have a total-order register schema.",
+                field.name
+            ),
+        }
+        .fail()
+    }
+}
+
+/// Resolve the current and target values against the same field definition.
+///
+/// An invalid current value is an in-memory state error. An invalid target is
+/// a schema-value error for the attempted operation.
+fn finite_state_transition_indices(
+    field: &Field,
+    current: &NullablePrimitiveValue,
+    target: &NullablePrimitiveValue,
+) -> crate::OperationResult<FiniteStateTransitionIndices> {
+    if let ReplicatedDataType::TotalOrderFiniteStateRegister { value_type, states } =
+        &field.data_type
+    {
+        let current_index =
+            validation::finite_state_value_index(*value_type, states, &current.as_ref())
+                .with_context(|_| super::InvalidFieldValueSnafu {
+                    field_name: field.name.clone(),
+                })
+                .context(crate::InMemoryStateDataSnafu)?;
+        let target_index = finite_state_target_index(&field.name, *value_type, states, target)
+            .context(crate::SchemaValueSnafu)?;
+        Ok(FiniteStateTransitionIndices {
+            current_index,
+            target_index,
+        })
+    } else {
+        crate::InternalOperationSnafu {
+            context: format!("Field '{}' must have a finite-state schema.", field.name),
+        }
+        .fail()
+    }
+}
+
+/// Resolve a caller-supplied target against the register's declared states.
+fn finite_state_target_index(
+    field_name: &str,
+    value_type: NullablePrimitiveType,
+    states: &NullablePrimitiveValueArray,
+    target: &NullablePrimitiveValue,
+) -> Result<usize, SchemaValueError> {
+    validation::finite_state_value_index(value_type, states, &target.as_ref()).with_context(|_| {
+        InvalidOperationFieldValueSnafu {
+            field_name: field_name.to_owned(),
+        }
+    })
+}
+
+/// Builds a register update from a validated target.
+///
+/// Returns `Some(operation)` when the target differs from the current projection and
+/// `None` when they match. The target carries its schema tag because the same Rust
+/// type can represent different schema types, such as timestamps and integers.
+fn build_lww_operation<OperationId>(
+    current: &LinearLatestValueWinsState<OperationId>,
+    target: NullableBasicValue,
     operation_id: OperationId,
-) -> crate::OperationResult<Option<UpdateOperation<IdWithIndex<OperationId>, NullableBasicValue>>>
+) -> Option<OperationValue<OperationId>>
 where
     OperationId:
         Clone + fmt::Debug + fmt::Display + PartialEq + Eq + Hash + PartialOrd + Ord + 'static,
-    T: Clone + fmt::Debug + PartialEq,
-    NullableBasicValue: From<T>,
 {
-    if current.content() == &target {
-        Ok(None)
+    use LinearLatestValueWinsState as State;
+
+    if current.project_value() == target.as_ref() {
+        None
     } else {
-        let indexed_operation_id = IdWithIndex::zero(operation_id);
-        let operation = current.update_operation(indexed_operation_id, target);
-        Ok(Some(UpdateOperation {
-            id: operation.id,
-            pred: operation.pred,
-            succ: operation.succ,
-            value: operation.value.into(),
-        }))
+        let id = IdWithIndex::zero(operation_id);
+        let operation = match current {
+            State::String(register) => register.update_operation_with_payload(id, target),
+            State::UInt(register) => register.update_operation_with_payload(id, target),
+            State::Int(register) | State::Timestamp(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::Byte(register) => register.update_operation_with_payload(id, target),
+            State::Float(register) => register.update_operation_with_payload(id, target),
+            State::Boolean(register) => register.update_operation_with_payload(id, target),
+            State::Binary(register) | State::ByteArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::Date(register) => register.update_operation_with_payload(id, target),
+            State::StringArray(register) => register.update_operation_with_payload(id, target),
+            State::UIntArray(register) => register.update_operation_with_payload(id, target),
+            State::IntArray(register) | State::TimestampArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::FloatArray(register) => register.update_operation_with_payload(id, target),
+            State::BooleanArray(register) => register.update_operation_with_payload(id, target),
+            State::BinaryArray(register) => register.update_operation_with_payload(id, target),
+            State::DateArray(register) => register.update_operation_with_payload(id, target),
+            State::NullableString(register) => register.update_operation_with_payload(id, target),
+            State::NullableUInt(register) => register.update_operation_with_payload(id, target),
+            State::NullableInt(register) | State::NullableTimestamp(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableByte(register) => register.update_operation_with_payload(id, target),
+            State::NullableFloat(register) => register.update_operation_with_payload(id, target),
+            State::NullableBoolean(register) => register.update_operation_with_payload(id, target),
+            State::NullableBinary(register) | State::NullableByteArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableDate(register) => register.update_operation_with_payload(id, target),
+            State::NullableStringArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableUIntArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableIntArray(register) | State::NullableTimestampArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableFloatArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableBooleanArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableBinaryArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+            State::NullableDateArray(register) => {
+                register.update_operation_with_payload(id, target)
+            }
+        };
+        Some(OperationValue::LatestValueWins(operation))
     }
 }
 
@@ -1218,10 +1042,10 @@ fn build_counter_operation(
     match (current, target) {
         (CounterValue::Byte(current), CounterValue::Byte(target)) => {
             if target < current {
-                return crate::UnsupportedOperationVariantSnafu {
-                    explanation: Cow::Owned(format!(
-                        "Field '{field_name}' is monotonic and cannot decrease from {current} to {target}."
-                    )),
+                return crate::DecreasingMonotonicCounterSnafu {
+                    field_name: field_name.to_owned(),
+                    current: u64::from(current),
+                    target: u64::from(target),
                 }
                 .fail();
             }
@@ -1233,10 +1057,10 @@ fn build_counter_operation(
         }
         (CounterValue::UInt(current), CounterValue::UInt(target)) => {
             if target < current {
-                return crate::UnsupportedOperationVariantSnafu {
-                    explanation: Cow::Owned(format!(
-                        "Field '{field_name}' is monotonic and cannot decrease from {current} to {target}."
-                    )),
+                return crate::DecreasingMonotonicCounterSnafu {
+                    field_name: field_name.to_owned(),
+                    current,
+                    target,
                 }
                 .fail();
             }
@@ -1327,11 +1151,13 @@ fn map_data_operation_value<Id, InputValue, OutputValue, E>(
     }
 }
 
+/// Apply a concrete operation under the field's merge rules.
 #[allow(
     clippy::too_many_lines,
     reason = "Applying operation values is an exhaustive CRDT variant dispatch table."
 )]
 pub(super) fn apply_operation_value<OperationId>(
+    schema_field: &Field,
     field_value: &mut InMemoryFieldState<OperationId>,
     operation_value: OperationValue<OperationId>,
 ) -> crate::OperationResult<()>
@@ -1617,14 +1443,20 @@ where
             InMemoryFieldState::TotalOrderRegister(current),
             OperationValue::TotalOrderRegisterSet(value),
         ) => {
-            *current = value;
+            let (_, relationship) = compare_total_order_target(schema_field, current, &value)?;
+            if relationship == Ordering::Greater {
+                *current = value;
+            }
             Ok(())
         }
         (
             InMemoryFieldState::TotalOrderFiniteStateRegister(current),
             OperationValue::TotalOrderFiniteStateRegisterSet(value),
         ) => {
-            *current = value;
+            let indices = finite_state_transition_indices(schema_field, current, &value)?;
+            if indices.target_index > indices.current_index {
+                *current = value;
+            }
             Ok(())
         }
         _ => crate::InternalOperationSnafu {
@@ -1642,4 +1474,17 @@ fn operation_invalid_value(source: DataModelValueError) -> crate::OperationError
             source,
         },
     }
+}
+
+/// A field operation and the state it produces, held until every field succeeds.
+struct StagedFieldUpdate<OperationId> {
+    field_index: usize,
+    next_value: InMemoryFieldState<OperationId>,
+    operation: OperationFieldValue<'static, OperationId>,
+}
+
+/// Indices of the current state and the proposed target in one field's schema.
+struct FiniteStateTransitionIndices {
+    current_index: usize,
+    target_index: usize,
 }

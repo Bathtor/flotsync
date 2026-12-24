@@ -1,6 +1,6 @@
 //! Replication runtime component, host, and runtime protocol support.
 
-use kompact::{config::UsizeValue, kompact_config};
+use kompact::{KompactLogger, config::UsizeValue, kompact_config, prelude::*};
 
 /// Default maximum group size for inlining public key bundles in bootstrap messages.
 pub const DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES: usize = 10;
@@ -46,6 +46,15 @@ pub use handle::{
     RetiredGroupSynchronisation,
     SingleGroupSynchronisation,
 };
+
+/// Deliver an API reply and record the caller's location if its observer was dropped.
+#[track_caller]
+fn reply_api<T: Send + 'static>(logger: &KompactLogger, promise: KPromise<T>, reply: T) {
+    if promise.fulfil(reply).is_err() {
+        let location = snafu::location!();
+        debug!(logger, "dropping API reply at {location}");
+    }
+}
 
 #[cfg(test)]
 mod tests;

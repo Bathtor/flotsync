@@ -173,10 +173,9 @@ X01. Parent architecture is agreed. Read the child, parent and current code befo
 X02. Each child body supplies scope, exclusions, validation and size. Give source-to-destination maps for mechanical moves and separate them from semantics. Aim for 300-800 substantive review lines; split over 1000 including tests/glue. If implementation uncovers extra required work, add linked gitrack work and update the holistic parent rather than hiding a TODO.
 X03. Preserve Snafu error classification, Kompact message documentation, protobuf conversion traits and existing paging/provider contracts. Use rustfmt and pedantic Clippy, meaningful focused tests, serial sandbox cargo tests and socket reservations as required. Inspect touched files for newly duplicated helpers. PR validation describes coverage, not local command lists.
 X04. References to source methods/modules are investigation anchors, not fixed line numbers; locate them in the current checkout. Implementation can make routine local choices within the agreed design. Per-input overflow/public API details and backend contracts must be made concrete before enabling their behaviour; material changes require renewed alignment, not an automatic architecture restart."""
-status = "in-progress"
-status_reason = "plan agreed"
+status = "open"
 type = "task"
-priority = 1
+priority = 2
 assignee = "codex"
 children = [
     "01a1071b-c612-7091-bfd1-4f885b41735c",
@@ -205,7 +204,7 @@ children = [
     "01a1071c-6752-77e1-b939-6ff6c711399e",
 ]
 created_at = "2026-09-01T18:52:17.43323Z"
-updated_at = "2026-10-05T08:13:57.360169Z"
+updated_at = "2026-11-23T14:23:40.773504Z"
 
 [[comments]]
 id = "01a106d2-868c-7f30-9214-1cff929b62d7"

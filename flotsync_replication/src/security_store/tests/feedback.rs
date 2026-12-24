@@ -254,9 +254,7 @@ fn public_key_bundle_feedback_rejects_trust_for_blocked_fingerprint() {
 
     assert!(matches!(
         error,
-        SecurityStoreError::BlockedKeyTrust {
-            member_id,
-            fingerprint: error_fingerprint,
-        } if member_id == remote_member() && error_fingerprint == fingerprint
+        PublicKeyBundleFeedbackFailure::BlockedTrust { key_id }
+            if key_id.member_id == remote_member() && key_id.fingerprint == fingerprint
     ));
 }

@@ -1,0 +1,36 @@
+id = "01a22278-4751-7281-8d69-a7c324b413aa"
+ref = "flotsync-qc7"
+title = "Generalise ApiError over operation-specific failures"
+body = """
+## Agreed plan — behaviour-preserving refactor
+
+Introduce one non-exhaustive Snafu ApiError<E> across the running replication API. E is the operation-specific failure type. Use one generic parameter. Shared runtime failure variants belong directly to ApiError. OperationFailed carries E as its error source. Use Infallible where the operation itself cannot fail and concrete aliases where they improve signatures. No operation marker trait, second reply-context parameter or parallel RequestError wrapper.
+
+1. Inventory the current result, error, source and classification mapping at each entry point before changing signatures. Include group_state, shutdown, peer_routes, all four public key methods, publish_changes, request_summary, create_group, change_group_membership and pending invitation and migration responders. diagnostics() itself is infallible. Builder loading, startup synchronisation, row providers, store and listener interfaces keep their separate contracts.
+2. Factor out the runtime errors for unavailable handles, poisoned lifecycle access and lost replies. Construct shared errors at the point the runtime knows the dispatch outcome. Have runtime_ref return the live actor or the appropriate API error directly, preserving the distinction between unavailability and lifecycle poisoning. Let ask submit eagerly and return an unboxed EagerFuture with neutral dispatch errors. Attach the invocation-specific classification when publication or summary observes the result. Use a shared legacy adapter for existing methods that report an unclassified unavailable runtime after losing a reply. Delegate operation failures to E. Keep reported None, all existing dimension values and rendered classification codes, source chains and actionable identifiers. Keep source locations internal. Log lifecycle lock poisoning with snafu::Location and use the optional classification as the only public context on RuntimeLifecyclePoisoned. A remote summary timeout is a delivered operation failure. It differs from losing the local runtime reply.
+3. Preserve current observable distinctions. Across the type and pattern changes, keep every success, failure guarantee and recovery decision equivalent. In particular, paths that currently collapse a lost reply into RuntimeUnavailable must keep that mapping until their semantic ticket changes it. Where generic methods currently return boxed external or classified store failures, use an operation payload preserving those cases. Carry existing publication and summary outcomes into suitable payloads or shared variants, including publication commit uncertainty and committed listener failure with its identifiers. Do not introduce new policy refusals, phase guarantees or classification codes here.
+4. Update actor messages, dispatch helpers, aliases, mocks, examples, consumers and documentation mechanically. Preserve eager dispatch, optional observation, ordering, transaction boundaries, listener delivery and shutdown completion sharing. Add map_ok and map_err to result-valued EagerFuture and boxed to Send eager observers so dispatch results can be mapped before one boxing step. Preserve the public dispatch and lost-reply diagnostics for publication and summary. Use the operation in the existing classification when formatting shared errors so consumers can display the error directly. Describe publication failure outcomes in the API documentation. Keep invocation details private to dispatch when needed to compute a shared error. The new type does not require echoing an operation in the public error.
+5. Port the existing tests and verify parity for pre-dispatch failure, classified and unclassified sources, summary timeout versus lost reply, publication uncertain commit versus lost reply, and listener failure after commit. Verify existing generic paths continue to report their previous effective outcomes. Compare the full pre-dispatch classification at both public entry points and check the publication diagnostics for failure to submit and for a lost reply. Use existing fixtures or direct conversion tests. Verify that eager result mapping only runs the matching callback when observed, supports borrowed observers, and skips the callback when dropped. Check the public lifecycle poisoning error and its internal location log. Run affected consumer and replication tests, formatting and pedantic Clippy.
+
+Estimate 80–140 lines for the generic error and classification machinery, 220–360 for runtime signatures, mappings, consumers and docs, and 80–150 for tests (380–650 total). The open sibling issues own any change in operational semantics."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 0
+assignee = "Codex"
+blocks = [
+    "01a20920-3f70-7e33-9cb5-c589f8625295",
+    "01a20920-3ffe-79f1-aa1d-a2969769aa9f",
+    "01a20920-408c-7ae2-8dab-ceda6a662291",
+    "01a20920-4119-7902-a2f9-6c16dddeb162",
+]
+parent = "01a17380-d5d9-74d3-9735-23da355dfa77"
+created_at = "2026-11-28T14:03:57.649448Z"
+updated_at = "2026-11-28T16:43:57.644324Z"
+closed_at = "2026-11-28T16:43:57.644324Z"
+
+[[comments]]
+id = "01a2230a-c34c-7140-9314-22488ca8c172"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-28T16:43:57.644324Z"

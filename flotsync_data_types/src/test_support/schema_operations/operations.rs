@@ -106,7 +106,7 @@ where
         OperationValue::MonotonicCounterIncrement(CounterValue::UInt(42)),
     ));
 
-    for primitive_type in primitive_types() {
+    for primitive_type in total_order_register_types() {
         operations.push(single_field_operation(
             row_ids.next_id()?,
             ids.next_id()?,
@@ -243,7 +243,7 @@ where
         OperationValue::MonotonicCounterIncrement(CounterValue::UInt(42)),
     ));
 
-    for primitive_type in primitive_types() {
+    for primitive_type in total_order_register_types() {
         fields.push(field(
             total_order_register_field_name(&Direction::Ascending, primitive_type),
             OperationValue::TotalOrderRegisterSet(primitive_value(primitive_type)),

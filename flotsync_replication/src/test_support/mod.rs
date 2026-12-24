@@ -1,6 +1,7 @@
-//! Shared replication test stores, memberships, listeners, and runtime fixtures.
+//! Shared replication fixtures for tokens, stores, memberships, listeners and runtimes.
 
 use crate::{
+    MAX_VERSION_VALUE,
     ReplicationRuntime,
     ReplicationRuntimeBuilder,
     ReplicationRuntimeLoad,
@@ -55,7 +56,13 @@ use crate::{
 };
 #[cfg(test)]
 use flotsync_core::membership::{GroupMemberships, SharedGroupMemberships};
-use flotsync_core::{ApplicationId, GroupId, MemberIdentity, membership::GroupMembers};
+use flotsync_core::{
+    ApplicationId,
+    GroupId,
+    MemberIdentity,
+    membership::GroupMembers,
+    versions::{UpdateId, VersionVector},
+};
 use flotsync_data_types::{Field, RowOperations, Schema};
 use flotsync_security::{
     GroupKey,
@@ -74,6 +81,7 @@ use futures_util::FutureExt;
 use snafu::prelude::*;
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex, mpsc},
     time::Duration,
@@ -126,7 +134,47 @@ pub fn replication_group_snapshot(
         .expect("test group records should pass production runtime projection")
 }
 
+/// Build a read token for a single-member group at the supplied applied version.
+///
+/// The member has node index `0`. Version `0` represents the initial position
+/// before the group has published any updates.
+///
+/// # Panics
+/// Panics if `version` exceeds [`MAX_VERSION_VALUE`].
+#[must_use]
+pub fn group_read_token(group_id: GroupId, version: u64) -> GroupReadToken {
+    assert!(
+        version <= MAX_VERSION_VALUE,
+        "fixture read-token version {version} exceeds {MAX_VERSION_VALUE}"
+    );
+    let group_version = VersionVector::initial(NonZeroUsize::MIN).with_version_at(0, version);
+    GroupReadToken::from_group_version(group_id, group_version)
+}
+
+/// Build a successful publish receipt for a single-member group.
+///
+/// The token records the position immediately after the update at `version`
+/// was applied. The publishing member has node index `0`.
+///
+/// # Panics
+/// Panics if `version` is zero or exceeds [`MAX_VERSION_VALUE`].
+#[must_use]
+pub fn publish_receipt(group_id: GroupId, version: u64) -> PublishReceipt {
+    assert!(version > 0, "fixture publish version must be positive");
+    PublishReceipt {
+        update_id: UpdateId {
+            version,
+            node_index: 0,
+        },
+        read_token: group_read_token(group_id, version),
+    }
+}
+
 /// Bind listener lineage to a group read token for an externally constructed test event.
+///
+/// Use [`group_read_token`] to build the position reached by an ordinary update
+/// or by a group replacement. For [`DataChangeLineage::GroupReplacement`],
+/// build the token for the successor group named by the migration ID.
 ///
 /// # Panics
 ///

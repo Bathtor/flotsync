@@ -22,7 +22,6 @@ use super::{
     parse_checklist_command,
     reconciliation::{ChecklistReconciliation, ChecklistReplacementPlan},
 };
-use chrono::{DateTime, Local};
 use clap::{Parser, Subcommand};
 use flotsync_core::{GroupId, MemberIdentity, member::IdentifierParseError};
 use flotsync_replication::{
@@ -30,9 +29,11 @@ use flotsync_replication::{
     ApiError,
     ApplicationSchemas,
     ApplicationSynchronisation,
+    CreateGroupError,
     CreateGroupRequest,
     DataChangeLineage,
     DataChangeReadPosition,
+    GroupDecisionError,
     GroupInvitation,
     GroupInvitationResponder,
     GroupSchema,
@@ -43,7 +44,9 @@ use flotsync_replication::{
     PreviousRowCreator,
     PreviousRowEvidence,
     ProvisionLocalIdentityError,
+    PublicationFailure,
     PublishChangesRequest,
+    PublishError,
     RejectionReason,
     ReplicationApi,
     ReplicationEvent,
@@ -64,9 +67,12 @@ use flotsync_replication::{
     provision_local_identity,
     security::{
         AssessPublicKeyBundleRequest,
+        KnownMemberKeysError,
         KnownMemberKeysReport,
+        PublicKeyBundleAssessmentError,
         PublicKeyBundleAssessmentStorage,
         PublicKeyBundleFeedback,
+        PublicKeyBundleFeedbackError,
         PublicKeyBundleReport,
         RecordPublicKeyBundleFeedbackRequest,
     },
@@ -85,6 +91,7 @@ use sha2::{Digest, Sha256};
 use snafu::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fs,
     future::Future,
     io::{self, BufRead, Write},
@@ -184,6 +191,37 @@ pub enum ReplicatedChecklistError {
     UnsupportedRuntimeLoadState,
     #[snafu(display("Replication API call failed: {source}"))]
     Replication { source: ApiError },
+    /// The request could not confirm a complete group creation.
+    #[snafu(display("{source}"))]
+    GroupCreation { source: CreateGroupError },
+    /// The response to a pending group invitation failed.
+    #[snafu(display("Group invitation response failed: {source}"))]
+    GroupDecision { source: GroupDecisionError },
+    #[snafu(display("Replication API call failed: {source}"))]
+    ReplicationAccess { source: ApiError<Infallible> },
+    /// The runtime could not read known member keys.
+    #[snafu(display("Could not read known member keys: {source}"))]
+    KnownMemberKeys { source: KnownMemberKeysError },
+    /// The runtime could not assess the requested bundle.
+    #[snafu(display("Public key assessment failed: {source}"))]
+    KeyAssessment {
+        source: PublicKeyBundleAssessmentError,
+    },
+    /// The runtime did not confirm the requested key feedback.
+    #[snafu(display("Could not confirm key feedback: {source}"))]
+    KeyFeedback {
+        source: PublicKeyBundleFeedbackError,
+    },
+    /// Publication left the checklist session unable to continue safely.
+    #[snafu(display(
+        "Publication for checklist group {group_id} requires recovery. Restart the checklist to reload the application view: {source}"
+    ))]
+    PublicationRecoveryRequired {
+        /// Group targeted by the failed publication.
+        group_id: GroupId,
+        /// Outcome that requires recovery.
+        source: PublishError,
+    },
     #[snafu(display("Failed to load checklist startup rows from replication store: {source}"))]
     SynchronisationRows { source: RowProviderError },
     #[snafu(display("{source}"))]

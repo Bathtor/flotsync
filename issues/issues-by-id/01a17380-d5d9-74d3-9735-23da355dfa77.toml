@@ -2,6 +2,66 @@ id = "01a17380-d5d9-74d3-9735-23da355dfa77"
 ref = "flotsync-vu3"
 title = "Classify public API errors by application resolution"
 body = """
+## Agreed publication design
+
+Implement the following P and S items in this issue. Change publish_changes to return Result<PublishReceipt, PublishError> with a dedicated non-exhaustive Snafu error. Preserve actionable diagnostic sources and the store classification where available. Remove the standalone publication reason codes in this commit. Shared classification follows immediately in flotsync-v5i (P0). Include group, dataset, row and field context where it helps callers respond. A row identifies a diagnostic location within the whole atomic request.
+
+P1 — NotSubmitted. Failure obtaining the handle before dispatch establishes no change. Distinguish shutdown and poisoned lifecycle access. Restore a usable handle and preserve intent.
+P2 — Rejected. The whole batch was rejected before commit. Correct, reconcile or set aside the intent according to its typed reason. This rejection alone permits publication to other groups. Independent listener integrity failure takes precedence.
+P3 — FailedBeforeCommit. The whole batch is uncommitted following an operational failure. Use its specific cause and storage scope/resolution to choose retry, repair or intervention.
+P4 — OutcomeUnknown. Commit returned an error or a dispatched request lost its reply. Preserve pending identities and recover coherent runtime and application state before replay. Calling publish_changes dispatches before returning the future. Dropping or timing out that future can abandon the reply.
+P5 — CommittedListenerFailed. The update committed locally and broadcast was submitted. Handoff can already have had effects. Stop ordinary work, recover the view and retain intent under the consumer’s at-least-once policy. No ordinary receipt.
+P6 — Ok(PublishReceipt). Commit completed and every required callback accepted the handoff. Record receipt cleanup immediately. No peer acknowledgement or exactly-once guarantee.
+
+S1 — Distinguish unknown group from known non-writable group (read-only or closed). Verify the target or reconcile against justified lineage. A successor ID alone does not supply a valid base.
+S2 — Identify empty batch, mixed groups, wrong-group token, unknown dataset or field, and invalid value so callers can correct the request or schema assumptions.
+S3 — Distinguish token member-count mismatch and a frontier the store does not dominate. Verify application/runtime context. Older valid tokens are supported and replacing one can change intent.
+S4 — Surface write-base domain failures such as backwards finite-state transitions, losing total-order writes and modification of a deleted row. Preserve the distinction from internal failure applying an encoded operation to current state.
+S5 — NoEffectiveChanges rejects the whole batch when it produces no operation. Preserve or assess intent. Mixed effective and ineffective mutations may succeed.
+S6 — A committed operation can produce no visible row change, skip the empty ordinary listener batch and still return a receipt. Preserve empty introduction and replacement event semantics.
+S7 — Distinguish store failures, group update-ID exhaustion, inconsistent group state, unavailable replay history and general pre-commit internal failures. Log internal preparation, encoding and merge details in the runtime. Give callers the evidence to retry, diagnose or repair while preserving pending edits.
+
+Classify at handle dispatch, transaction commit and post-commit handoff. Unknown or unfamiliar failures default to conservative recovery. Document whole-batch guarantees, cancellation, receipt fields and cleanup, listener handoff versus subsequent application failure, and the store commit error contract. Consumers need no private downcasts, display parsing, attempt journal or inference from snapshots or row equality.
+
+Validation covers whole-batch rejection on a later invalid row, continuing another group after non-writable rejection, pre-commit write failure, a backend that commits then reports an error, pre-dispatch unavailability, listener rejection after verified persistence, success with and without visible rows, receipt ordering, actionable source retention and conservative fallback. Extend existing write-base and receipt-ordering coverage.
+
+Estimate: 100–160 LOC public contract, 90–150 dispatch/runtime mapping, 180–300 tests, 60–100 docs and affected callers, totalling 430–710 LOC.
+
+## Agreed review fixes
+
+R-001 — Treat an exhausted replay queue below the requested frontier as inconsistent history and report a pre-commit replay failure. Inline activation snapshots start at the initial frontier. Test a missing final stored update through the publication API.
+R-002 — Reject explicit finite-state targets absent from the applicable schema for inserts and edits, with row and field diagnostics. Malformed schema and stored state remain operational failures.
+R-003 — The checklist ends the interactive session through normal shutdown when a publication requires recovery. Stop dispatching immediately, retain pending edits through the error path, and continue other groups after independent local rejection. Verify that a later dirty group is untouched.
+R-004 — Document each rejection condition. Apply the agreed rename below for read tokens that include updates unavailable locally.
+R-005 — Superseded. Remove the publication code accessors and registry test. Update callers, tests and docs to use the typed outcomes. Keep coverage for publication behaviour.
+
+Review fix estimate: 330–510 additional LOC including regression coverage.
+
+## Agreed API simplification
+
+Construct public publication errors directly where the actionable condition is established. Keep genuinely internal failures in the runtime and log their stage, row, group and source location as applicable before returning a general pre-commit internal failure. Keep actionable group failures typed, including update-ID exhaustion, inconsistent group state and history unavailable for replay. Share the group identity in group errors and the row and field identities in field rejections. Expose the typed store error for a store failure before commit or during an uncertain commit. Log publication group and source location internally. Preserve actionable request and store diagnostic sources.
+
+Rename ReadTokenNotDominated to ReadTokenIncludesUnappliedUpdates. Explain that the token includes updates the local store has yet to apply. Describe the pending edits and row IDs to retain, the conditions for another publication attempt, and when to reconcile or resynchronise. Distinguish EmptyChanges, which signals a request constructed with no mutations, from NoEffectiveChanges, which signals that the submitted mutations generated no operations against the read base. Put independent listener health guidance in the listener contract. Explain that a failed handoff can leave an incremental application view missing all or part of a committed transition, requiring resynchronisation. The update identity and read position on this failure are for diagnosis and recovery only.
+
+Use a private RuntimeRequestFailure with named pre-dispatch and lost-reply outcomes and From implementations for ApiError and PublishError. Keep eager dispatch. Document that a lost reply can follow a local commit. Remove the component's test-only reply-discard message, flag and branch. Drop the synthetic lost-reply test that used the actor hook. Preserve the shutdown and uncertain-commit regression coverage. Import FieldTargetValue once in in-memory operations.
+
+Use a private PublishContext selector for publication validation, with fail() for ensure! and IntoError with NoneError for missing values. Use a typed PublishStoreContext selector to log the group, caller location and source on pre-commit store failures and retain the store error. Use snafu::Location to identify publication error call sites, including internal row-operation diagnostics. Clarify this rule in AGENTS.md. Keep commit error translation explicit at the transaction boundary. Verify typed rejections and both store failure phases through existing tests.
+
+## Shared classification follow-up
+
+P0 flotsync-v5i will explore a common error classification. Finalise its design at pickup. The publication cleanup exposes typed outcomes and reasons and drops publication-specific string codes.
+
+## Wider audit follow-ups
+A1 — flotsync-hb4 — Expose group creation outcomes after local persistence
+A2 — flotsync-5du — Expose membership replacement checkpoints to applications
+A3 — flotsync-ett — Distinguish stale decisions and consumed unsupported invitations
+A4 — flotsync-euh — Classify public key assessment and feedback outcomes
+A5 — flotsync-bq1 — Document summary query and diagnostics outcomes
+A6 — flotsync-34g — Specify provider retry and synchronisation recovery
+A7 — flotsync-ucd — Define the public shutdown completion guarantee
+
+## Original requirements and consumer context
+
 Make public replication API errors distinguish failures that require different application-side resolutions. Requested on 25 October 2026 while planning MaintainRS explicit publication (maintain-rs-m5t.8 in /Users/lkroll/Programming/maintain-rs). This is future work only; do not implement as part of the MaintainRS task.
 
 Problem and baseline
@@ -15,17 +75,10 @@ R04: Commit outcome or reply delivery is uncertain: do not promise rollback/non-
 R05: Successful receipt: local flotsync persistence plus the existing successful listener-notification contract; the application immediately records receipt cleanup. No peer-acknowledgement or exactly-once guarantee.
 R06: Unknown/new failures: callers can choose conservative recovery without misclassifying them as definitely rejected. Independent listener integrity failure overrides an otherwise cheaper rejection response.
 
-Design direction
-Prefer public named error variants/classifications that clearly describe or classify the appropriate application-side resolution, with contextual diagnostic source chains. Commit certainty and resolution are related but distinct: a non-commit guarantee alone does not establish whether the caller should reconcile, correct a request, repair state or recreate the runtime. Audit public API operations for materially different resolutions hidden behind the same generic wrappers; begin with publication and bound any wider changes explicitly in the agreed plan.
-
-Choose the public shape during planning; no solution is preselected. Options already assessed: additive classification accessor on ApiError; typed publication rejection/resolution variants on ApiError; dedicated publication error type. Exposing private internal enums alone does not solve commit-phase ambiguity, and broadening StoreErrorClassification into a guessed publication outcome is insufficient. Preserve original errors and available storage classifications. Do not require applications to parse display strings, downcast private types, infer an attempt outcome from group snapshots/row equality, or persist an attempt journal. No receipt-on-listener-failure change is assumed.
-
 Validation/acceptance
 Document each public classification's guarantees and required/allowed caller actions. Focused tests cover definite replacement rejection, invalid request, commit failure including possible commit-before-error, listener failure after commit, unavailable runtime/lost reply, successful receipt ordering and conservative handling of unclassified failures. Verify classification at the actual phase boundaries and preserve sources; do not equate every private PublishChangesError with pre-commit failure. Include NoEffectiveChanges in the policy review: it is currently a rejection, not permission for applications to silently clear pending work.
 
 MaintainRS deliberately implements conservative option A now: every publication API error stops the cycle and requests subsystem restart/full resynchronisation, preserving pending work. The local follow-up maintain-rs-0m8 will adopt whichever upstream contract is agreed; this upstream task is not a blocker for maintain-rs-m5t.8.
-
-Planning estimate: roughly 300-650 source/test/documentation LOC for a bounded public-contract survey plus publication implementation; refine against the current refactor before coding. Split broader API work into self-contained children if the agreed scope approaches 1000 LOC. Follow current AGENTS.md and agree a concrete implementation plan before code changes.
 
 MaintainRS sync-issue consumer requirements, 9 November 2026 (maintain-rs-f4i.1; refines application response examples above):
 MaintainRS will move definitely unpublishable pending work into a local durable sync-issues table and remove it from automatic publication. Its later light reconciliation pass may rescue read-only-group edits before that fallback. Flotsync should classify outcomes; it should not prescribe that pending intent must always remain in the automatic retry queue. Capturing intent as an issue is an application policy.
@@ -33,8 +86,67 @@ Clarify which public classes positively establish whole-request non-commit rejec
 Expose stable machine-readable public labels or class identifiers suitable for recording with issue JSON and later UI interpretation. Preserve diagnostic sources; callers must not need message parsing or private downcasts. Do not prescribe MaintainRS SQL or JSON layout.
 These concerns overlap the existing R01-R06 and acceptance criteria; integrate them into that contract rather than adding a parallel classifier. MaintainRS is authorised to consume currently available classes and leave explicit TODOs where the API remains unclear, even with incomplete interim behaviour. Upstream completion is not a prerequisite for all sync-issue storage work. This does not turn an unknown outcome into a definite rejection.
 """
-status = "open"
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 1
+assignee = "Codex"
+children = [
+    "01a20920-3f70-7e33-9cb5-c589f8625295",
+    "01a20920-3ffe-79f1-aa1d-a2969769aa9f",
+    "01a20920-408c-7ae2-8dab-ceda6a662291",
+    "01a20920-4119-7902-a2f9-6c16dddeb162",
+    "01a20920-41a4-7762-806e-477827cdd7ea",
+    "01a20920-4230-7363-8280-359e74ed3f59",
+    "01a20920-42bb-75f2-915c-258f3556d318",
+    "01a22278-4751-7281-8d69-a7c324b413aa",
+]
 created_at = "2026-10-25T14:39:45.625988Z"
-updated_at = "2026-11-09T13:00:08.619766Z"
+updated_at = "2026-12-23T11:23:57.667559Z"
+closed_at = "2026-12-23T11:23:57.667559Z"
+
+[[links]]
+target = "01a20e62-1e7e-7c51-8dae-449da6db7624"
+label = "P0 follow-up"
+
+[[comments]]
+id = "01a20934-03bb-7e51-8dd1-1537005f59da"
+author = "Codex"
+body = "Implemented the agreed P1–P6 and S1–S7 publication contract. The public error carries stable codes, typed resolution details and retained diagnostic sources. Rustdoc describes the whole-request guarantees, dispatch cancellation and listener handoff. Tests cover commit-before-error, lost reply, listener failure after commit, whole-batch rejection and receipt ordering. The final affected-crate run passed 694 tests after excluding partial_update_batch_retry_narrows_remaining_need, which passed in an earlier full run and subsequently failed UDP socket reservation both inside and outside the sandbox. Pedantic Clippy and the replication rustdoc build completed."
+created_at = "2026-11-23T16:18:53.499778Z"
+
+[[comments]]
+id = "01a20961-1730-7701-9875-3f1cb111de95"
+author = "Codex"
+body = "Implemented and verified review fixes R-001 through R-005. The affected-crate run passed 697 tests with the previously diagnosed socket-reservation catch-up test excluded. Pedantic Clippy and both rustdoc builds completed."
+created_at = "2026-11-23T17:08:07.600897Z"
+
+[[comments]]
+id = "01a20e80-c38a-71f0-95ba-04090d0799f4"
+author = "lkroll"
+body = "Implemented the agreed review cleanup. Publication exposes typed field and group reasons and retains classified store errors at the pre-commit and uncertain-commit boundaries. Internal diagnostics are logged at the boundary. Removed publication reason codes and the actor-only reply-loss hook and test. Retained shutdown coverage and extended the no-op publication test to distinguish empty requests. The affected-crate suite passed with the previously diagnosed UDP socket-reservation test excluded. Focused testing, pedantic Clippy and rustdoc completed. The shared classification design remains open in P0 flotsync-v5i."
+created_at = "2026-11-24T17:00:49.418031Z"
+
+[[comments]]
+id = "01a20e9e-27b7-7571-8e72-823c73ffdc09"
+author = "lkroll"
+body = "Implemented the agreed Snafu selectors. Publication validation uses ensure! and Option context, while pre-commit store access uses typed context that logs the runtime location and retains the store error. The commit boundary still reports an uncertain outcome. All 175 selected runtime tests passed with the previously diagnosed UDP socket-reservation test excluded. Pedantic Clippy completed."
+created_at = "2026-11-24T17:32:55.60786Z"
+
+[[comments]]
+id = "01a20ea8-45e4-7532-b7e7-a1142b41a1f8"
+author = "lkroll"
+body = "Removed stage strings from publication store and row-operation diagnostics. The runtime records a Snafu location at the call site and logs the relevant group or row and source. AGENTS.md now spells out the call-site rule. All 175 selected runtime tests passed outside the sandbox after failures in the sandboxed run. The previously diagnosed UDP socket-reservation test was excluded. Pedantic Clippy completed."
+created_at = "2026-11-24T17:43:58.692979Z"
+
+[[comments]]
+id = "01a20ead-4498-7db0-805e-6b7659c01c57"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-24T17:49:26.040836Z"
+
+[[comments]]
+id = "01a2a2a4-c763-7c22-a51e-9b4b22b510fd"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-23T11:23:57.667559Z"

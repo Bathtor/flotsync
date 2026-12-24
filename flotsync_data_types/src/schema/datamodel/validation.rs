@@ -5,7 +5,6 @@ use super::{
     CounterTypeMismatchSnafu,
     CounterValueRef,
     DataModelValueError,
-    FiniteStateValueNotInSchemaSnafu,
     InvalidSnapshotValueForTypeSnafu,
     NullabilityMismatchSnafu,
     NullableBasicDataType,
@@ -142,18 +141,30 @@ pub fn ensure_finite_state_value(
     states: &NullablePrimitiveValueArray,
     value: &NullablePrimitiveValueRef<'_>,
 ) -> Result<(), DataModelValueError> {
+    finite_state_value_index(value_type, states, value).map(|_| ())
+}
+
+/// Return the declared schema index of a finite-state value.
+///
+/// A missing value or invalid schema returns a validation error.
+pub(crate) fn finite_state_value_index(
+    value_type: NullablePrimitiveType,
+    states: &NullablePrimitiveValueArray,
+    value: &NullablePrimitiveValueRef<'_>,
+) -> Result<usize, DataModelValueError> {
     ensure_nullable_primitive_type(value_type, value.clone())?;
     ensure_primitive_type(value_type.value_type(), states.primitive_type())
         .map_err(|_| DataModelValueError::InvalidFiniteStateSchema)?;
-    if value_type.is_nullable() != states.is_nullable() || !states.is_valid() {
+    if value_type.is_nullable() != states.is_nullable() {
         return Err(DataModelValueError::InvalidFiniteStateSchema);
     }
 
-    ensure!(
-        finite_state_contains(states, value),
-        FiniteStateValueNotInSchemaSnafu
-    );
-    Ok(())
+    let index = match value {
+        NullablePrimitiveValueRef::Value(value) => primitive_state_index(states.values(), value)
+            .map(|index| states.schema_index_of_non_null(index)),
+        NullablePrimitiveValueRef::Null => states.null_index(),
+    };
+    index.ok_or(DataModelValueError::FiniteStateValueNotInSchema)
 }
 
 /// Ensure that a snapshot state value matches the schema data type.
@@ -211,53 +222,41 @@ pub fn ensure_snapshot_history_value_type(
     }
 }
 
-fn finite_state_contains(
-    states: &NullablePrimitiveValueArray,
-    value: &NullablePrimitiveValueRef<'_>,
-) -> bool {
-    match (states, value) {
-        (NullablePrimitiveValueArray::NonNull(states), NullablePrimitiveValueRef::Value(value)) => {
-            finite_state_contains_non_null(states, value)
-        }
-        (
-            NullablePrimitiveValueArray::Nullable { values, .. },
-            NullablePrimitiveValueRef::Value(value),
-        ) => finite_state_contains_non_null(values, value),
-        (NullablePrimitiveValueArray::Nullable { .. }, NullablePrimitiveValueRef::Null) => true,
-        (NullablePrimitiveValueArray::NonNull(_), NullablePrimitiveValueRef::Null) => false,
-    }
-}
-
-fn finite_state_contains_non_null(
+/// Find the value's index in the non-null portion of the ordered states.
+///
+/// Returns `None` if the value is absent or has a different primitive type.
+fn primitive_state_index(
     states: &PrimitiveValueArray,
     value: &PrimitiveValueRef<'_>,
-) -> bool {
+) -> Option<usize> {
     match (states, value) {
         (PrimitiveValueArray::String(values), PrimitiveValueRef::String(value)) => {
-            values.iter().any(|candidate| candidate == value)
+            values.iter().position(|candidate| candidate == value)
         }
         (PrimitiveValueArray::UInt(values), PrimitiveValueRef::UInt(value)) => {
-            values.contains(value)
+            values.iter().position(|candidate| candidate == value)
         }
-        (PrimitiveValueArray::Int(values), PrimitiveValueRef::Int(value)) => values.contains(value),
+        (PrimitiveValueArray::Int(values), PrimitiveValueRef::Int(value)) => {
+            values.iter().position(|candidate| candidate == value)
+        }
         (PrimitiveValueArray::Byte(values), PrimitiveValueRef::Byte(value)) => {
-            values.contains(value)
+            values.iter().position(|candidate| candidate == value)
         }
         (PrimitiveValueArray::Float(values), PrimitiveValueRef::Float(value)) => {
-            values.contains(value)
+            values.iter().position(|candidate| candidate == value)
         }
         (PrimitiveValueArray::Boolean(values), PrimitiveValueRef::Boolean(value)) => {
-            values.contains(value)
+            values.iter().position(|candidate| candidate == value)
         }
         (PrimitiveValueArray::Binary(values), PrimitiveValueRef::Binary(value)) => values
             .iter()
-            .any(|candidate| candidate.as_slice() == *value),
+            .position(|candidate| candidate.as_slice() == *value),
         (PrimitiveValueArray::Date(values), PrimitiveValueRef::Date(value)) => {
-            values.contains(value)
+            values.iter().position(|candidate| candidate == value)
         }
         (PrimitiveValueArray::Timestamp(values), PrimitiveValueRef::Timestamp(value)) => {
-            values.contains(value)
+            values.iter().position(|candidate| candidate == value)
         }
-        _ => false,
+        _ => None,
     }
 }

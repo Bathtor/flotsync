@@ -1,14 +1,7 @@
 use super::{
     catch_up_manager::CatchUpManagerComponent,
     component::ReplicationRuntimeComponent,
-    errors::{
-        ChangeGroupMembershipError,
-        CreateGroupError,
-        GroupInstallError,
-        InboundDeliveryError,
-        PublishChangesError,
-        RuntimeStartupError,
-    },
+    errors::{GroupInstallError, InboundDeliveryError, RuntimeStartupError},
     group_state::{RuntimeGroupStateSnapshot, SharedGroupState},
     handle::{
         ReplicationRuntime,
@@ -50,7 +43,10 @@ use crate::{
         ApplicationReadToken,
         ApplicationSchemas,
         AuthorityScope,
+        ChangeGroupMembershipError,
+        ChangeGroupMembershipFailure,
         ChangeGroupMembershipRequest,
+        CreateGroupFailure,
         CreateGroupRequest,
         DataChangeLineage,
         DatasetId,
@@ -64,6 +60,11 @@ use crate::{
         DatasetRowsQuery,
         DatasetUpdateRecord,
         EncryptedGroupSecurityMaterial,
+        ErrorClass,
+        ErrorClassification,
+        ErrorResolution,
+        ErrorScope,
+        GroupCreationStatus,
         GroupDatasetSchemaRef,
         GroupInvitation,
         GroupInvitationPolicy,
@@ -92,6 +93,7 @@ use crate::{
         MemberKeyTrustRequirement,
         MemberPublicKeyPredicate,
         MemberPublicKeysRecord,
+        MembershipReplacementStatus,
         MigrationId,
         MigrationProposal,
         MigrationProposalResponder,
@@ -107,8 +109,15 @@ use crate::{
         PermissionDenialReason,
         PolicyDecision,
         ProviderExternalSnafu,
+        PublicationFailure,
         PublishChangesRequest,
+        PublishFailure,
+        PublishFieldRejection,
+        PublishGroupFailure,
+        PublishGroupRejection,
         PublishReceipt,
+        PublishRejection,
+        PublishUncertainty,
         RejectionReason,
         ReplicationApi,
         ReplicationConfig,
@@ -143,13 +152,10 @@ use crate::{
         RowMutation,
         RowProviderError,
         STORE_EXTERNAL_UNCLASSIFIED_SNAFU,
+        STORE_UNKNOWN,
         SchemaSource,
         SnapshotRef,
         StoreError,
-        StoreErrorClass,
-        StoreErrorClassification,
-        StoreErrorResolution,
-        StoreErrorScope,
         StoreSecretCryptoVersion,
         StoreSecretKeyId,
         StoreTransactionId,
@@ -184,7 +190,7 @@ use crate::{
         shared::MessageId,
     },
     provision_local_identity,
-    security_store::{SecurityStore, SecurityStoreError},
+    security_store::SecurityStore,
     store::{SqliteTextPageContinuation, SqliteUpdatePageContinuation},
     test_support::{
         SqliteStoreTestOwner,
@@ -207,7 +213,14 @@ use flotsync_core::{
     membership::GroupMembers,
     versions::{PureVersionVector, UpdateId, VersionVector},
 };
-use flotsync_data_types::{Field, RowOperations, RowValues, Schema, TableOperations};
+use flotsync_data_types::{
+    Field,
+    NullableBasicValue,
+    RowOperations,
+    RowValues,
+    Schema,
+    TableOperations,
+};
 use flotsync_io::test_support::{
     ReservedSocketKind,
     ReservedSocketLease,
@@ -223,6 +236,7 @@ use flotsync_security::{
 };
 use flotsync_utils::BoxFuture;
 use futures_util::FutureExt;
+use kompact::prelude::{KFuture, KPromise, promise};
 use snafu::ResultExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -330,6 +344,8 @@ pub(in crate::runtime) struct DatasetRowStateTransitionPageFixture {
 /// One retained-history query observed by the failure-injecting store wrapper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReplicationUpdateLoadRequest {
+    /// Read transaction that served the request.
+    transaction_id: StoreTransactionId,
     /// Group whose update history was queried.
     group_id: GroupId,
     /// History subset requested by the caller.
@@ -363,6 +379,9 @@ enum ReadTransactionFailure {
     AfterNextActivationCommit,
     /// Fail the next read transaction, then disable the injection.
     NextReadTransaction,
+    /// Fail the activation handler's next read. The handler starts opening it in the same poll
+    /// that completes the commit, so concurrent delivery reads on other threads cannot take it.
+    NextActivationRead(std::thread::ThreadId),
 }
 
 /// One injected outcome for an exact update-payload lookup.
@@ -374,23 +393,67 @@ enum ExactUpdateLoadFault {
     Missing,
 }
 
+/// One injected outcome for an exact public-key lookup.
+enum ExactPublicKeyLoadFault {
+    /// Return a store read error with the selected classification.
+    StoreError(ErrorClassification),
+    /// Return a record supplied by the test in place of the requested binding.
+    ReplaceRecord(MemberPublicKeysRecord),
+}
+
+/// Select which successful underlying commit the test store should report as failed.
+#[derive(Clone, Copy)]
+enum CommitReplyFault {
+    /// Fail immediately after the next successful commit.
+    NextCommit(ErrorClassification),
+    /// Fail after a successful commit that writes pending group work.
+    PendingGroupCommit,
+    /// Fail after a successful commit that activates accepted group work.
+    Activation,
+}
+
 /// Shared failure controls consulted by the store and its delegated transactions.
 #[derive(Default)]
 struct FailingStoreControlState {
+    /// This injects an error after staging the next group insert. The insert consumes the
+    /// fault when attempted. It is absent when no insert fault is scheduled.
+    group_insert_failure: Option<ErrorClassification>,
     fail_next_apply_dataset_row_patch: Option<DatasetId>,
     /// Selected exact update lookup and its one-shot injected outcome.
     exact_update_load_fault: Option<(UpdateId, ExactUpdateLoadFault)>,
     fail_next_activate_replication_group: bool,
-    fail_after_next_pending_group_commit: bool,
+    /// Fail the next cleanup after a decision has been removed within its transaction.
+    inactive_group_cleanup_failure: Option<ErrorClassification>,
+    /// A one-shot error to report after a matching underlying commit succeeds.
+    commit_reply_fault: Option<CommitReplyFault>,
+    /// A one-shot failure after staging a binding for the selected fingerprint.
+    key_write_failure: Option<(KeyFingerprint, ErrorClassification)>,
+    /// A one-shot replacement of the outcome of an exact public-key lookup.
+    exact_public_key_load_fault: Option<ExactPublicKeyLoadFault>,
+    /// Supplies a store error classification that the next fingerprint block-list lookup consumes.
+    /// This is absent when no block-list lookup failure is scheduled.
+    fingerprint_block_lookup_failure: Option<ErrorClassification>,
+    /// Counts fingerprint block-list lookup attempts, including failed lookups.
+    fingerprint_block_lookup_count: usize,
     read_transaction_failure: ReadTransactionFailure,
-    fail_next_read_release: bool,
+    /// Holds the injected post-activation read failure until the test releases it.
+    activation_read_failure_release: Option<KFuture<()>>,
+    fail_next_read_release: Option<ErrorClassification>,
+    /// The next read-only lookup of this group takes the failure for its transaction's release.
+    /// This is absent until a test schedules a failure or after a matching lookup takes it.
+    group_read_release_failure: Option<(GroupId, ErrorClassification)>,
     read_release_count: usize,
-    snapshot_scan_failures: VecDeque<StoreErrorClassification>,
-    replication_update_load_failures: VecDeque<StoreErrorClassification>,
-    replication_update_load_count: usize,
+    snapshot_scan_failures: VecDeque<ErrorClassification>,
+    replication_update_load_failures: VecDeque<ErrorClassification>,
+    /// Leave the next snapshot page pending until its caller drops it.
+    suspend_next_snapshot_scan: bool,
+    /// Leave the next update page pending until its caller drops it.
+    suspend_next_replication_update_load: bool,
     replication_update_load_requests: Vec<ReplicationUpdateLoadRequest>,
     /// Optional deterministic replacement for all-groups reads in malformed-store tests.
     loaded_groups_override: Option<Vec<ReplicationGroupRecord>>,
+    /// Report an absent record on the next lookup of this group.
+    hide_next_group_lookup: Option<GroupId>,
 }
 
 /// Test-only store wrapper that can fail selected future writes while
@@ -432,6 +495,11 @@ impl<S> FailingStore<S> {
         Self::lock_control(&self.control).fail_next_apply_dataset_row_patch = Some(dataset_id);
     }
 
+    /// Fail after staging the next group insert so the caller must roll back.
+    fn fail_after_next_group_insert(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).group_insert_failure = Some(classification);
+    }
+
     /// Make the next exact payload lookup for this update report no record.
     fn omit_next_exact_update_load_for(&self, update_id: UpdateId) {
         Self::lock_control(&self.control).exact_update_load_fault =
@@ -445,7 +513,43 @@ impl<S> FailingStore<S> {
     }
 
     fn fail_after_next_pending_group_commit(&self) {
-        Self::lock_control(&self.control).fail_after_next_pending_group_commit = true;
+        Self::lock_control(&self.control).commit_reply_fault =
+            Some(CommitReplyFault::PendingGroupCommit);
+    }
+
+    /// Report an error after the next accepted activation commits.
+    fn fail_after_next_activation_commit(&self) {
+        Self::lock_control(&self.control).commit_reply_fault = Some(CommitReplyFault::Activation);
+    }
+
+    /// Fail the next attempt to remove inactive group material.
+    fn fail_next_inactive_group_cleanup(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).inactive_group_cleanup_failure = Some(classification);
+    }
+
+    /// Report a commit error even though the underlying write completed.
+    fn fail_after_next_commit(&self) {
+        self.fail_after_next_commit_with(STORE_UNKNOWN);
+    }
+
+    /// Report a classified store error after the next commit succeeds.
+    fn fail_after_next_commit_with(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).commit_reply_fault =
+            Some(CommitReplyFault::NextCommit(classification));
+    }
+
+    /// Fail the report or trust write after the selected candidate binding was staged.
+    fn fail_key_write_after_binding(
+        &self,
+        fingerprint: KeyFingerprint,
+        classification: ErrorClassification,
+    ) {
+        Self::lock_control(&self.control).key_write_failure = Some((fingerprint, classification));
+    }
+
+    /// Replace the outcome of the next exact public-key lookup with the supplied fault.
+    fn fault_next_exact_public_key_load(&self, fault: ExactPublicKeyLoadFault) {
+        Self::lock_control(&self.control).exact_public_key_load_fault = Some(fault);
     }
 
     fn fail_next_activate_replication_group(&self) {
@@ -464,28 +568,58 @@ impl<S> FailingStore<S> {
             ReadTransactionFailure::AfterNextActivationCommit;
     }
 
+    /// Hold the next post-activation read failure so the test can inspect concurrent delivery.
+    fn pause_activation_read_failure(&self) -> KPromise<()> {
+        let (release, resume) = promise();
+        let mut control = Self::lock_control(&self.control);
+        control.read_transaction_failure = ReadTransactionFailure::AfterNextActivationCommit;
+        control.activation_read_failure_release = Some(resume);
+        release
+    }
+
     /// Fail the next explicit read-transaction release.
-    fn fail_next_read_release(&self) {
-        Self::lock_control(&self.control).fail_next_read_release = true;
+    fn fail_next_read_release(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).fail_next_read_release = Some(classification);
+    }
+
+    /// Fails release of the next read-only transaction that looks up the specified group.
+    fn fail_next_group_read_release(&self, group_id: GroupId, classification: ErrorClassification) {
+        Self::lock_control(&self.control).group_read_release_failure =
+            Some((group_id, classification));
+    }
+
+    /// Fail the next fingerprint block-list lookup with the selected store classification.
+    fn fail_next_fingerprint_block_lookup(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).fingerprint_block_lookup_failure = Some(classification);
+    }
+
+    /// Returns the number of fingerprint block-list lookups attempted so far.
+    fn fingerprint_block_lookup_count(&self) -> usize {
+        Self::lock_control(&self.control).fingerprint_block_lookup_count
     }
 
     /// Fail the next snapshot scan with the selected store classification.
-    fn fail_next_snapshot_scan(&self, classification: StoreErrorClassification) {
+    fn fail_next_snapshot_scan(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control)
             .snapshot_scan_failures
             .push_back(classification);
     }
 
+    /// Start the next snapshot page attempt without resolving its future.
+    fn suspend_next_snapshot_scan(&self) {
+        Self::lock_control(&self.control).suspend_next_snapshot_scan = true;
+    }
+
+    /// Suspend the next update page load inside incremental preparation.
+    fn suspend_next_replication_update_load(&self) {
+        Self::lock_control(&self.control).suspend_next_replication_update_load = true;
+    }
+
     /// Fail the next replication-update range load with the selected classification.
-    fn fail_next_replication_update_load(&self, classification: StoreErrorClassification) {
+    fn fail_next_replication_update_load(&self, classification: ErrorClassification) {
         Self::lock_control(&self.control)
             .replication_update_load_failures
             .push_back(classification);
-    }
-
-    /// Return how many replication-update range loads passed through this wrapper.
-    fn replication_update_load_count(&self) -> usize {
-        Self::lock_control(&self.control).replication_update_load_count
     }
 
     /// Return every retained-history query observed by this wrapper.
@@ -503,6 +637,11 @@ impl<S> FailingStore<S> {
     /// Return the supplied records from every delegated all-groups read.
     fn override_loaded_groups(&self, groups: Vec<ReplicationGroupRecord>) {
         Self::lock_control(&self.control).loaded_groups_override = Some(groups);
+    }
+
+    /// Hide one stored group from a targeted read while retaining its membership.
+    fn hide_next_group_lookup(&self, group_id: GroupId) {
+        Self::lock_control(&self.control).hide_next_group_lookup = Some(group_id);
     }
 }
 
@@ -525,6 +664,7 @@ where
             Ok(Box::new(FailingStoreTransaction {
                 standalone_transaction_id: StoreTransactionId::new_random(),
                 inner: Some(FailingStoreTransactionInner::Write(inner)),
+                group_read_release_failure: None,
                 control,
                 hide_local_private_keys,
                 provider_scan: None,
@@ -538,17 +678,29 @@ where
     fn begin_read_transaction(
         &self,
     ) -> BoxFuture<'_, Result<Box<dyn ReplicationStoreReadTransaction>, StoreError>> {
-        let should_fail = {
+        let (should_fail, release) = {
             let mut failure = Self::lock_control(&self.control);
-            if failure.read_transaction_failure == ReadTransactionFailure::NextReadTransaction {
+            let should_fail = match failure.read_transaction_failure {
+                ReadTransactionFailure::NextReadTransaction => true,
+                ReadTransactionFailure::NextActivationRead(thread) => {
+                    thread == std::thread::current().id()
+                }
+                _ => false,
+            };
+            if should_fail {
                 failure.read_transaction_failure = ReadTransactionFailure::Disabled;
-                true
+                (true, failure.activation_read_failure_release.take())
             } else {
-                false
+                (false, None)
             }
         };
         if should_fail {
             return async move {
+                if let Some(release) = release {
+                    release
+                        .await
+                        .expect("test should release the provider read");
+                }
                 let source =
                     std::io::Error::other("failing store intentionally failed read transaction");
                 Err::<Box<dyn ReplicationStoreReadTransaction>, _>(source)
@@ -565,6 +717,7 @@ where
             Ok(Box::new(FailingStoreTransaction {
                 standalone_transaction_id: StoreTransactionId::new_random(),
                 inner: Some(FailingStoreTransactionInner::Read(inner)),
+                group_read_release_failure: None,
                 hide_local_private_keys,
                 control,
                 provider_scan: None,
@@ -668,6 +821,8 @@ struct FailingStoreTransaction {
     standalone_transaction_id: StoreTransactionId,
     /// Actual store transaction, absent only in deterministic provider unit tests.
     inner: Option<FailingStoreTransactionInner>,
+    /// A matching group lookup sets this failure for release. It is absent for other transactions.
+    group_read_release_failure: Option<ErrorClassification>,
     /// Whether this transaction emulates an absent local-private key record.
     hide_local_private_keys: bool,
     /// Failure injection shared with the wrapping store.
@@ -681,6 +836,23 @@ struct FailingStoreTransaction {
 }
 
 impl FailingStoreTransaction {
+    /// Consume the configured failure when a write reaches the selected fingerprint.
+    fn take_key_write_failure(&self, fingerprint: KeyFingerprint) -> Option<StoreError> {
+        let mut control = Self::lock_control(&self.control);
+        if let Some((target, classification)) = control.key_write_failure
+            && target == fingerprint
+            && matches!(self.inner, Some(FailingStoreTransactionInner::Write(_)))
+        {
+            control.key_write_failure = None;
+            Some(StoreError::new(
+                classification,
+                std::io::Error::other("injected key write failure"),
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Acquire shared failure-injection state with the transaction's poison invariant.
     fn lock_control(
         control: &Mutex<FailingStoreControlState>,
@@ -719,6 +891,20 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         group_id: &'a GroupId,
     ) -> BoxFuture<'a, Result<Option<ReplicationGroupRecord>, StoreError>> {
+        {
+            let mut control = Self::lock_control(&self.control);
+            if control.hide_next_group_lookup.as_ref() == Some(group_id) {
+                control.hide_next_group_lookup = None;
+                return futures_util::future::ready(Ok(None)).boxed();
+            }
+            if let Some((target, classification)) = control.group_read_release_failure
+                && target == *group_id
+                && matches!(self.inner, Some(FailingStoreTransactionInner::Read(_)))
+            {
+                self.group_read_release_failure = Some(classification);
+                control.group_read_release_failure = None;
+            }
+        }
         self.inner
             .as_mut()
             .expect("failing store transaction must remain open during delegated reads")
@@ -821,6 +1007,19 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         key_id: &'a MemberKeyId,
     ) -> BoxFuture<'a, Result<Option<MemberPublicKeysRecord>, StoreError>> {
+        let fault = Self::lock_control(&self.control)
+            .exact_public_key_load_fault
+            .take();
+        if let Some(fault) = fault {
+            let result = match fault {
+                ExactPublicKeyLoadFault::StoreError(classification) => Err(StoreError::new(
+                    classification,
+                    std::io::Error::other("injected exact public-key load failure"),
+                )),
+                ExactPublicKeyLoadFault::ReplaceRecord(record) => Ok(Some(record)),
+            };
+            return futures_util::future::ready(result).boxed();
+        }
         self.inner
             .as_mut()
             .expect("failing store transaction must remain open during delegated reads")
@@ -872,6 +1071,9 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         fingerprint: &'a KeyFingerprint,
     ) -> BoxFuture<'a, Result<Vec<MemberPublicKeysRecord>, StoreError>> {
+        if let Some(error) = self.take_key_write_failure(*fingerprint) {
+            return futures_util::future::ready(Err(error)).boxed();
+        }
         self.inner
             .as_mut()
             .expect("failing store transaction must remain open during delegated reads")
@@ -906,10 +1108,21 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         &'a mut self,
         fingerprint: &'a KeyFingerprint,
     ) -> BoxFuture<'a, Result<bool, StoreError>> {
-        self.inner
-            .as_mut()
-            .expect("failing store transaction must remain open during delegated reads")
-            .is_key_fingerprint_blocked(fingerprint)
+        let failure = {
+            let mut control = Self::lock_control(&self.control);
+            control.fingerprint_block_lookup_count += 1;
+            control.fingerprint_block_lookup_failure.take()
+        };
+        if let Some(classification) = failure {
+            let source = std::io::Error::other("failing store intentionally failed block lookup");
+            let result = Err(StoreError::new(classification, source));
+            futures_util::future::ready(result).boxed()
+        } else {
+            self.inner
+                .as_mut()
+                .expect("failing store transaction must remain open during delegated reads")
+                .is_key_fingerprint_blocked(fingerprint)
+        }
     }
 
     fn load_dataset_rows_into<'call, 'query: 'call>(
@@ -946,11 +1159,7 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             Some(ExactUpdateLoadFault::Missing) => futures_util::future::ready(Ok(None)).boxed(),
             Some(ExactUpdateLoadFault::StoreError) => {
                 let source = std::io::Error::other("failing store rejected an exact update lookup");
-                futures_util::future::ready(Err(StoreError::new(
-                    StoreErrorClassification::UNKNOWN,
-                    source,
-                )))
-                .boxed()
+                futures_util::future::ready(Err(StoreError::new(STORE_UNKNOWN, source))).boxed()
             }
             None => self
                 .inner
@@ -965,21 +1174,27 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         cursor: &'call mut PageCursor<ReplicationUpdatesQuery<'query>>,
         batch: &'call mut dyn PageBatch<Input = ReplicationUpdatePageInput, Metadata = ()>,
     ) -> BoxFuture<'call, Result<(), PageError>> {
-        let has_injected_failure = {
+        let transaction_id = self.transaction_id();
+        let (suspend, has_injected_failure) = {
             let mut control = Self::lock_control(&self.control);
-            control.replication_update_load_count += 1;
             control
                 .replication_update_load_requests
                 .push(ReplicationUpdateLoadRequest {
+                    transaction_id,
                     group_id: cursor.params().group_id(),
                     filter: cursor.params().filter(),
                     limit: batch.page_limit().into_option(),
                 });
-            !control.replication_update_load_failures.is_empty()
+            (
+                std::mem::take(&mut control.suspend_next_replication_update_load),
+                !control.replication_update_load_failures.is_empty(),
+            )
         };
-        if has_injected_failure {
+        if suspend {
+            std::future::pending().boxed()
+        } else if has_injected_failure {
             let result = execute_injected_sqlite_update_page_failure(
-                self.transaction_id(),
+                transaction_id,
                 cursor,
                 batch,
                 &self.control,
@@ -1011,9 +1226,21 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
     ) -> BoxFuture<'call, Result<(), PageError>> {
         let transaction_id = self.transaction_id();
         if self.provider_scan.is_none() {
-            let has_injected_failure = !Self::lock_control(&self.control)
-                .snapshot_scan_failures
-                .is_empty();
+            let (suspend, has_injected_failure) = {
+                let mut control = Self::lock_control(&self.control);
+                (
+                    std::mem::take(&mut control.suspend_next_snapshot_scan),
+                    !control.snapshot_scan_failures.is_empty(),
+                )
+            };
+            if suspend {
+                return async move {
+                    let _page = cursor
+                        .begin_page::<SqliteTextPageContinuation, _>(transaction_id, batch)?;
+                    std::future::pending().await
+                }
+                .boxed();
+            }
             if has_injected_failure {
                 let result = execute_injected_sqlite_row_scan_failure(
                     transaction_id,
@@ -1147,28 +1374,28 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             inner,
             control,
             provider_scan,
+            group_read_release_failure,
             ..
         } = *self;
         if let Some(provider_scan) = provider_scan {
-            provider_scan
+            let mut state = provider_scan
                 .state
                 .lock()
-                .expect("provider transaction state mutex must not be poisoned")
-                .release_count += 1;
-            return futures_util::future::ready(Ok(())).boxed();
+                .expect("provider transaction state mutex must not be poisoned");
+            state.release_count += 1;
+            return futures_util::future::ready(state.release_error.take().map_or(Ok(()), Err))
+                .boxed();
         }
-        let should_fail = {
+        let release_failure = {
             let mut control = Self::lock_control(&control);
             control.read_release_count += 1;
-            std::mem::take(&mut control.fail_next_read_release)
+            group_read_release_failure.or_else(|| control.fail_next_read_release.take())
         };
-        if should_fail {
+        if let Some(classification) = release_failure {
             let source = std::io::Error::other(
                 "failing store intentionally failed read transaction release",
             );
-            let result = Err::<(), _>(source)
-                .boxed()
-                .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU);
+            let result = Err(StoreError::new(classification, source));
             return futures_util::future::ready(result).boxed();
         }
         inner
@@ -1182,7 +1409,20 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         group: ReplicationGroupRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        self.write_transaction().insert_replication_group(group)
+        let failure = Self::lock_control(&self.control)
+            .group_insert_failure
+            .take();
+        let insert = self.write_transaction().insert_replication_group(group);
+        async move {
+            insert.await?;
+            if let Some(classification) = failure {
+                let source = std::io::Error::other("failing store reported a group insert failure");
+                Err(StoreError::new(classification, source))
+            } else {
+                Ok(())
+            }
+        }
+        .boxed()
     }
 
     fn ensure_replication_group_material(
@@ -1206,9 +1446,13 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
             return async move {
                 let source =
                     std::io::Error::other("failing store intentionally rejected group activation");
-                Err::<(), _>(source)
-                    .boxed()
-                    .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU)
+                Err(StoreError::new(
+                    STORE_UNKNOWN
+                        .with_scope(ErrorScope::Transaction)
+                        .with_class(ErrorClass::ConcurrentAccess)
+                        .with_resolution(ErrorResolution::Retry),
+                    source,
+                ))
             }
             .boxed();
         }
@@ -1235,6 +1479,9 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         record: MemberKeyTrustEvidenceRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
+        if let Some(error) = self.take_key_write_failure(record.key_id.fingerprint) {
+            return futures_util::future::ready(Err(error)).boxed();
+        }
         self.write_transaction()
             .ensure_member_key_trust_evidence(record)
     }
@@ -1357,8 +1604,20 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         group_id: GroupId,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
-        self.write_transaction()
-            .remove_inactive_replication_group_material(group_id)
+        let failure = Self::lock_control(&self.control)
+            .inactive_group_cleanup_failure
+            .take();
+        async move {
+            if let Some(classification) = failure {
+                let source = std::io::Error::other("failing store rejected inactive group cleanup");
+                Err(StoreError::new(classification, source))
+            } else {
+                self.write_transaction()
+                    .remove_inactive_replication_group_material(group_id)
+                    .await
+            }
+        }
+        .boxed()
     }
 
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>> {
@@ -1375,24 +1634,35 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
                 .into_write()
                 .commit()
                 .await?;
-            let should_fail = {
+            let failure = {
                 let mut control = Self::lock_control(&control);
                 if removed_pending_group_activation
                     && control.read_transaction_failure
                         == ReadTransactionFailure::AfterNextActivationCommit
                 {
-                    control.read_transaction_failure = ReadTransactionFailure::NextReadTransaction;
+                    control.read_transaction_failure =
+                        ReadTransactionFailure::NextActivationRead(std::thread::current().id());
                 }
-                wrote_pending_group_work
-                    && std::mem::take(&mut control.fail_after_next_pending_group_commit)
+                let failure = match control.commit_reply_fault {
+                    Some(CommitReplyFault::NextCommit(classification)) => Some(classification),
+                    Some(CommitReplyFault::PendingGroupCommit) if wrote_pending_group_work => {
+                        Some(STORE_UNKNOWN)
+                    }
+                    Some(CommitReplyFault::Activation) if removed_pending_group_activation => {
+                        Some(STORE_UNKNOWN)
+                    }
+                    _ => None,
+                };
+                if failure.is_some() {
+                    control.commit_reply_fault = None;
+                }
+                failure
             };
-            if should_fail {
+            if let Some(classification) = failure {
                 let source = std::io::Error::other(
-                    "failing store intentionally failed after committing pending group work",
+                    "failing store intentionally reported an error after committing",
                 );
-                return Err::<(), _>(source)
-                    .boxed()
-                    .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU);
+                return Err(StoreError::new(classification, source));
             }
             Ok(())
         }
@@ -1411,8 +1681,18 @@ struct CapturedDataChange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedRowChange {
-    Upsert { row_id: RowId, title: String },
-    Delete { row_id: RowId },
+    Upsert {
+        row_id: RowId,
+        title: String,
+    },
+    /// Captures the exact projected value of the single-field register fixtures.
+    Register {
+        row_id: RowId,
+        value: NullableBasicValue,
+    },
+    Delete {
+        row_id: RowId,
+    },
 }
 
 enum CapturedPendingGroupEvent {
@@ -1430,12 +1710,19 @@ impl CapturedRowChange {
     fn capture(change: RowChange) -> Result<Self, ListenerError> {
         match change.change {
             RowChangeKind::Upsert { row_id, row, .. } => {
-                let title = row
-                    .get_field_value::<str>("title")
-                    .boxed()
-                    .context(ListenerExternalSnafu)?
-                    .into_owned();
-                Ok(Self::Upsert { row_id, title })
+                if let Some(value) = row.get_value("v") {
+                    Ok(Self::Register {
+                        row_id,
+                        value: value.into_owned(),
+                    })
+                } else {
+                    let title = row
+                        .get_field_value::<str>("title")
+                        .boxed()
+                        .context(ListenerExternalSnafu)?
+                        .into_owned();
+                    Ok(Self::Upsert { row_id, title })
+                }
             }
             RowChangeKind::Delete { row_id } => Ok(Self::Delete { row_id }),
         }
@@ -1448,6 +1735,10 @@ struct ListenerStubState {
     data_change_batch_sizes: Vec<Vec<usize>>,
     data_change_lineages: Vec<DataChangeLineage>,
     data_change_read_tokens: Vec<GroupReadToken>,
+    /// An optional release which holds the next data-change callback open.
+    next_data_change_release: Option<KFuture<()>>,
+    /// Reject the next data-change callback after observing its rows.
+    reject_next_data_change: bool,
     pending_group_events: Vec<CapturedPendingGroupEvent>,
     migration_proposal_event_sizes: Vec<usize>,
     reject_pending_group_events: bool,
@@ -1469,6 +1760,8 @@ impl Default for ListenerStub {
                 data_change_batch_sizes: Vec::new(),
                 data_change_lineages: Vec::new(),
                 data_change_read_tokens: Vec::new(),
+                next_data_change_release: None,
+                reject_next_data_change: false,
                 pending_group_events: Vec::new(),
                 migration_proposal_event_sizes: Vec::new(),
                 reject_pending_group_events: false,
@@ -1481,6 +1774,26 @@ impl Default for ListenerStub {
 }
 
 impl ListenerStub {
+    /// Record the next data-change handoff and report that it failed.
+    fn reject_next_data_change(&self) {
+        self.state
+            .lock()
+            .expect("listener state mutex must not be poisoned")
+            .reject_next_data_change = true;
+    }
+
+    /// Hold the next data-change callback until the returned promise is fulfilled.
+    fn pause_next_data_change(&self) -> KPromise<()> {
+        let (release, resume) = promise();
+        let mut state = self
+            .state
+            .lock()
+            .expect("listener state mutex must not be poisoned");
+        assert!(state.next_data_change_release.is_none());
+        state.next_data_change_release = Some(resume);
+        release
+    }
+
     fn drain_buffered_events(&self) {
         let mut state = self
             .state
@@ -1613,7 +1926,7 @@ impl ReplicationEventListener for ListenerStub {
                     .await
                     .boxed()
                     .context(ListenerExternalSnafu)?;
-                    {
+                    let (release, should_reject) = {
                         let mut state = self
                             .state
                             .lock()
@@ -1621,12 +1934,26 @@ impl ReplicationEventListener for ListenerStub {
                         state.data_change_batch_sizes.push(batch_sizes);
                         state.data_change_read_tokens.push(read_token);
                         state.data_change_lineages.push(lineage);
-                    }
+                        (
+                            state.next_data_change_release.take(),
+                            std::mem::take(&mut state.reject_next_data_change),
+                        )
+                    };
                     self.buffered_event_tx
                         .send(CapturedDataChange {
                             rows: captured_rows,
                         })
                         .expect("listener event channel must remain open while tests are running");
+                    if let Some(release) = release {
+                        release
+                            .await
+                            .expect("test should release the listener callback");
+                    }
+                    if should_reject {
+                        return Err(ListenerError::Rejected {
+                            message: "data change rejected by test listener".to_owned(),
+                        });
+                    }
                 }
                 ReplicationEvent::GroupInvitation {
                     invitation,
@@ -1933,6 +2260,7 @@ pub(in crate::runtime) fn provider_test_read_transaction(
     let transaction = FailingStoreTransaction {
         standalone_transaction_id: StoreTransactionId::new_random(),
         inner: None,
+        group_read_release_failure: None,
         hide_local_private_keys: false,
         control: Arc::new(Mutex::new(FailingStoreControlState::default())),
         provider_scan: Some(ProviderTestScanBehaviour {
@@ -1966,8 +2294,28 @@ pub(in crate::runtime) struct ProviderTestTransactionState {
     pub(in crate::runtime) transition_requests: Vec<ProviderTestScanRequest>,
     /// Number of explicit release calls.
     pub(in crate::runtime) release_count: usize,
+    /// Failure returned by the next explicit release, if configured.
+    pub(in crate::runtime) release_error: Option<StoreError>,
     /// Number of transaction values dropped.
     pub(in crate::runtime) drop_count: usize,
+}
+
+/// Verify both the provider's recovery advice and the underlying store classification.
+pub(in crate::runtime) fn assert_provider_store_failure(
+    error: &RowProviderError,
+    expected: ErrorClassification,
+    store_classification: ErrorClassification,
+) {
+    use crate::ErrorClassificationSource as _;
+
+    assert_eq!(error.error_classification(), Some(expected));
+    let RowProviderError::Store { source, .. } = error else {
+        panic!("expected a provider store error, got {error:?}");
+    };
+    let store_error = source
+        .downcast_ref::<StoreError>()
+        .expect("provider should retain the store error");
+    assert_eq!(store_error.classification(), store_classification);
 }
 
 /// Build one valid stored update whose causal metadata is checked across a page boundary.
@@ -2144,7 +2492,7 @@ fn injected_update_page_failure_clears_batch_and_invalidates_cursor() {
     let mut control_state = FailingStoreControlState::default();
     control_state
         .replication_update_load_failures
-        .push_back(StoreErrorClassification::UNKNOWN);
+        .push_back(STORE_UNKNOWN);
     let control = Mutex::new(control_state);
     let query =
         ReplicationUpdatesQuery::new(GroupId(Uuid::from_u128(45)), ReplicationUpdateFilter::All);
