@@ -138,6 +138,53 @@ cargo +1.96.0 bench --workspace --no-run --locked
 For focused Rust work, run the relevant package tests first and broaden to the
 workspace checks before review.
 
+### Rehearsing a library release
+
+Run the local dry run with Nushell, Git, tar, Cargo and Buf installed.
+
+```nu
+nu scripts/publish.nu --dry-run
+```
+
+The default dry run copies tracked files with their current working-tree
+edits. New untracked crate files are excluded. Both modes use Cargo metadata
+to order the libraries required by `flotsync_replication`, including optional
+dependencies. The CLI and examples are outside this dependency graph.
+
+The script generates fresh protobuf Rust using the normal development build.
+In the temporary workspace it adds local dependency versions, bundles the
+compiler-channel helper in messages and UDPour, and installs
+`scripts/messages-packaged.rs` as the message build script. Development
+builds continue to regenerate Rust automatically.
+
+The rehearsal extracts every package and uses local Cargo patches so the
+libraries can be tested before their first publication. It compares generated
+files with the archive, checks for unwanted `buffa-build` dependencies and
+builds the libraries without Buf on `PATH`. It runs the library tests and the
+messages public API tests. Socket tests require local network access. The
+script removes temporary files and archives on success or error.
+
+Use `--export-to archives` with the dry run to keep verified `.crate` files
+in a new folder. Linux CI passes these archives and the two files in
+`scripts/release-consumer/` to a separate job. That job has no repository
+checkout or shared build cache. It checks that Buf is absent, verifies the
+source of each FlotSync dependency and runs a standalone application that
+round-trips a protobuf message and opens an empty SQLite replication store.
+
+### Publishing and resuming
+
+Only use `nu scripts/publish.nu --publish` when the entire release is approved.
+It requires a clean working tree and credentials for crates.io. It rehearses
+the committed revision locally, checks the registry for existing versions,
+then runs Cargo's registry dry run and upload for each missing crate in
+dependency order. A failure stops the sequence. Earlier uploads remain public.
+
+To resume, rerun the same command from the same revision with the same
+toolchain. The script skips an existing version only when its registry
+checksum matches the individually rebuilt archive. A yanked version or a
+checksum mismatch stops the release for review. The default local dry run
+does not check registry state or credentials.
+
 ### Codex Web on Ubuntu
 
 The repository includes a bootstrap script for reproducing the Linux CI-style

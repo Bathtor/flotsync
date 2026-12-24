@@ -34,7 +34,8 @@ jobs:
                   url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf
                   "https://github.com/"
 
-            - name: Install discovery dependencies
+            - &discovery-deps
+              name: Install discovery dependencies
               run: |
                   sudo apt-get update
                   sudo apt-get install -y clang libavahi-compat-libdnssd-dev
@@ -45,7 +46,8 @@ jobs:
                   toolchain: ${{ env.RUST_STYLE_TOOLCHAIN }}
                   components: clippy, rustfmt
 
-            - name: Install Buf
+            - &install-buf
+              name: Install Buf
               uses: bufbuild/buf-setup-action@v1
               with:
                   version: 1.67.0
@@ -93,10 +95,7 @@ jobs:
                   url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf
                   "https://github.com/"
 
-            - name: Install discovery dependencies
-              run: |
-                  sudo apt-get update
-                  sudo apt-get install -y clang libavahi-compat-libdnssd-dev
+            - *discovery-deps
 
             - name: Install Rust test toolchain
               uses: dtolnay/rust-toolchain@master
@@ -109,11 +108,7 @@ jobs:
               with:
                   version: "0.117.0"
 
-            - name: Install Buf
-              uses: bufbuild/buf-setup-action@v1
-              with:
-                  version: 1.67.0
-                  github_token: ${{ secrets.GITHUB_TOKEN }}
+            - *install-buf
 
             - name: Cache Rust build artifacts
               uses: Swatinem/rust-cache@v2
@@ -138,14 +133,56 @@ jobs:
             RUST_TEST_TOOLCHAIN: "1.96.0"
         steps: *linux-test-steps
 
+    linux-packages:
+        runs-on: ubuntu-latest
+        # The release rehearsal builds the workspace and the extracted archives separately.
+        env:
+            CARGO_INCREMENTAL: "0"
+            CARGO_PROFILE_DEV_DEBUG: "0"
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+            - *discovery-deps
+            - uses: dtolnay/rust-toolchain@nightly
+            - &install-nu
+              uses: hustcer/setup-nu@v3.29
+              with:
+                  version: "0.117.0"
+            - *install-buf
+            - name: Verify the library archives
+              run: nu scripts/publish.nu --dry-run --export-to archives
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: linux-release-consumer
+                  path: |
+                      archives/*.crate
+                      scripts/release-consumer/check.nu
+                      scripts/release-consumer/main.rs
+                  if-no-files-found: error
+                  retention-days: 1
+
+    linux-consumer:
+        needs: linux-packages
+        runs-on: ubuntu-latest
+        # Keep this runner free of the repository, Buf and shared build caches.
+        steps:
+            - uses: dtolnay/rust-toolchain@stable
+            - *install-nu
+            - uses: actions/download-artifact@v8
+              with:
+                  name: linux-release-consumer
+            - name: Run a standalone application against the packaged libraries
+              run: nu scripts/release-consumer/check.nu archives
+
     linux-tests:
         name: linux-tests
-        needs: [linux-tests-nightly, linux-tests-msrv]
+        needs: [linux-tests-nightly, linux-tests-msrv, linux-consumer]
         if: ${{ always() }}
         runs-on: ubuntu-latest
         steps:
-            - name: Require both Linux test jobs to pass
-              if: needs.linux-tests-nightly.result != 'success' || needs.linux-tests-msrv.result != 'success'
+            - name: Require Linux tests and the downstream build to pass
+              if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
               run: |
-                  echo "::error::Nightly and MSRV Linux tests must both pass."
+                  echo "::error::Nightly, MSRV and downstream consumer checks must all pass."
                   exit 1

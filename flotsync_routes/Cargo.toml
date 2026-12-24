@@ -3,6 +3,9 @@ name = "flotsync_routes"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+description = "Route establishment and transport management for FlotSync"
+license.workspace = true
+repository.workspace = true
 
 [features]
 test-support = ["flotsync_io/test-support"]
