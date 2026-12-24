@@ -1,7 +1,7 @@
 use crate::{
     ContextMemberRole,
     LocalMemberKeys,
-    error::{ContextMemberMismatchSnafu, Result},
+    error::{ContextMemberMismatchSnafu, RandomnessSnafu, Result},
     hpke::{
         HPKE_ENCAPSULATED_KEY_LENGTH,
         HpkeCiphertext,
@@ -22,7 +22,8 @@ use crate::{
     util::{append_len_prefixed, append_member_identity},
 };
 use bytes::{BufMut, Bytes, BytesMut};
-use hpke::rand_core::{CryptoRng, OsRng, RngCore, TryRngCore};
+use rand::rngs::{StdRng, SysRng};
+use rand_core::{CryptoRng, SeedableRng};
 use snafu::prelude::*;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -107,7 +108,7 @@ pub fn seal_reliable_payload<R>(
     rng: &mut R,
 ) -> Result<SealedHPKEPayload>
 where
-    R: CryptoRng + RngCore,
+    R: CryptoRng,
 {
     context.ensure_sender_matches_key(sender_keys.member_id())?;
     context.ensure_recipient_matches_key(recipient_keys.member_id())?;
@@ -135,21 +136,16 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`crate::SecurityError`] if HPKE sealing or signature creation fails.
-///
-/// # Panics
-///
-/// Panics if the operating system random source fails. The underlying HPKE API
-/// accepts an infallible [`RngCore`], so this helper uses `rand_core`'s direct
-/// `OsRng` adapter. Tests or specialised callers that need explicit RNG control
-/// should call [`seal_reliable_payload`] instead.
+/// Returns [`crate::SecurityError`] if the operating system random source,
+/// HPKE sealing or signature creation fails.
 pub fn seal_reliable_payload_with_os_rng(
     sender_keys: &LocalMemberKeys,
     recipient_keys: &PublicMemberKeys,
     context: ReliablePayloadContext<'_>,
     plaintext: &[u8],
 ) -> Result<SealedHPKEPayload> {
-    let mut rng = OsRng.unwrap_err();
+    // HPKE requires an infallible generator. Seeding it fallibly lets us return OS errors.
+    let mut rng = StdRng::try_from_rng(&mut SysRng).context(RandomnessSnafu)?;
     seal_reliable_payload(sender_keys, recipient_keys, context, plaintext, &mut rng)
 }
 

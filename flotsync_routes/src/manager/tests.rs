@@ -30,7 +30,7 @@ use flotsync_utils::{
     kompact_testing::{PortTestingExt, PortTestingRefExt},
 };
 use futures_util::FutureExt;
-use rand::{RngCore, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{
     cell::Cell,
     fmt::{self, Display},

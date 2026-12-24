@@ -3,13 +3,12 @@ use crate::{
     util::append_len_prefixed,
 };
 use chacha20poly1305::{
-    Key,
     KeyInit,
     XChaCha20Poly1305,
-    XNonce,
     aead::{Aead, Payload},
 };
-use rand_core::{OsRng, TryRngCore};
+use rand::rngs::SysRng;
+use rand_core::TryRng;
 use snafu::prelude::*;
 use std::{error::Error, fmt, str::FromStr};
 use uuid::Uuid;
@@ -65,7 +64,7 @@ impl StoreSecretKey {
         let mut key = Self {
             bytes: [0u8; STORE_SECRET_KEY_LENGTH],
         };
-        OsRng
+        SysRng
             .try_fill_bytes(&mut key.bytes)
             .context(RandomnessSnafu)?;
         Ok(key)
@@ -73,7 +72,7 @@ impl StoreSecretKey {
 
     /// Return the secret key bytes for security-crate record encoding and AEAD setup.
     #[must_use]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8; STORE_SECRET_KEY_LENGTH] {
         &self.bytes
     }
 }
@@ -131,7 +130,7 @@ pub fn seal_store_secret(
     plaintext: &[u8],
 ) -> Result<StoreSecretCiphertext> {
     let mut nonce = [0u8; STORE_SECRET_NONCE_LENGTH];
-    OsRng.try_fill_bytes(&mut nonce).context(RandomnessSnafu)?;
+    SysRng.try_fill_bytes(&mut nonce).context(RandomnessSnafu)?;
     let ciphertext = seal_store_secret_with_nonce(key, context, plaintext, nonce)?;
     Ok(StoreSecretCiphertext { nonce, ciphertext })
 }
@@ -147,11 +146,11 @@ pub fn open_store_secret(
     context: StoreSecretContext<'_>,
     sealed: &StoreSecretCiphertext,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let aad = store_secret_aad(context);
     cipher
         .decrypt(
-            XNonce::from_slice(&sealed.nonce),
+            (&sealed.nonce).into(),
             Payload {
                 msg: &sealed.ciphertext,
                 aad: &aad,
@@ -189,11 +188,11 @@ fn seal_store_secret_with_nonce(
     plaintext: &[u8],
     nonce: [u8; STORE_SECRET_NONCE_LENGTH],
 ) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let aad = store_secret_aad(context);
     cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: &aad,

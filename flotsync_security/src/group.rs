@@ -15,13 +15,12 @@ use crate::{
 use bytes::{BufMut, Bytes};
 use chacha20poly1305::{
     ChaCha20Poly1305,
-    Key,
     KeyInit,
-    Nonce,
     aead::{Aead, Payload},
 };
 use flotsync_core::member::IdentifierLike;
-use rand_core::{OsRng, TryRngCore};
+use rand::rngs::SysRng;
+use rand_core::TryRng;
 use sha2::{Digest, Sha256};
 use snafu::prelude::*;
 use std::fmt;
@@ -110,12 +109,12 @@ pub fn seal_group_message(
     public_header: &[u8],
     plaintext: &[u8],
 ) -> Result<Bytes> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&group_key.bytes));
+    let cipher = ChaCha20Poly1305::new((&group_key.bytes).into());
     let nonce = group_nonce(context);
     let aad = group_aad(context, public_header);
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: &aad,
@@ -137,12 +136,12 @@ pub fn open_group_message(
     public_header: &[u8],
     ciphertext: &[u8],
 ) -> Result<Bytes> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&group_key.bytes));
+    let cipher = ChaCha20Poly1305::new((&group_key.bytes).into());
     let nonce = group_nonce(context);
     let aad = group_aad(context, public_header);
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: ciphertext,
                 aad: &aad,
@@ -243,7 +242,7 @@ impl GroupKey {
     /// source fails.
     pub fn generate() -> Result<Self> {
         let mut bytes = Zeroizing::new([0u8; GROUP_KEY_LENGTH]);
-        OsRng
+        SysRng
             .try_fill_bytes(bytes.as_mut())
             .context(RandomnessSnafu)?;
         Ok(Self { bytes: *bytes })

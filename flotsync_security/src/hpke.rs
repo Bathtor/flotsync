@@ -57,21 +57,22 @@ pub fn hpke_seal<R>(
     rng: &mut R,
 ) -> Result<HpkeCiphertext>
 where
-    R: hpke::rand_core::CryptoRng + hpke::rand_core::RngCore,
+    R: rand_core::CryptoRng,
 {
     context.ensure_recipient_matches_key(recipient.member_id())?;
     let recipient_public_key = recipient.hpke_public_key.to_hpke_public_key()?;
     let info = context.info_bytes();
     let aad = context.aad_bytes();
-    let (encapsulated_key, ciphertext) = hpke::single_shot_seal::<HpkeAead, HpkeKdf, HpkeKem, R>(
-        &OpModeS::Base,
-        &recipient_public_key,
-        &info,
-        plaintext,
-        &aad,
-        rng,
-    )
-    .context(HpkeSealSnafu)?;
+    let (encapsulated_key, ciphertext) =
+        hpke::single_shot_seal_with_rng::<HpkeAead, HpkeKdf, HpkeKem>(
+            &OpModeS::Base,
+            &recipient_public_key,
+            &info,
+            plaintext,
+            &aad,
+            rng,
+        )
+        .context(HpkeSealSnafu)?;
 
     Ok(HpkeCiphertext {
         encapsulated_key: fixed_array(encapsulated_key.to_bytes().as_slice()),

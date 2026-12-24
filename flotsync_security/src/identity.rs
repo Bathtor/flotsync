@@ -28,7 +28,8 @@ use flotsync_messages::{
     security as security_proto,
 };
 use hpke::{Deserializable, Kem, Serializable};
-use rand_core::{OsRng, TryRngCore};
+use rand::rngs::SysRng;
+use rand_core::TryRng;
 use snafu::prelude::*;
 use std::fmt;
 use zeroize::Zeroizing;
@@ -41,7 +42,7 @@ use zeroize::Zeroizing;
 /// fails.
 pub fn generate_member_key_bundles(member_id: MemberIdentity) -> Result<GeneratedMemberKeyBundles> {
     let mut seed = Zeroizing::new([0u8; MEMBER_KEY_SEED_LENGTH]);
-    OsRng
+    SysRng
         .try_fill_bytes(seed.as_mut())
         .context(RandomnessSnafu)?;
     Ok(generate_member_key_bundles_from_seed(member_id, &seed))
@@ -70,6 +71,9 @@ pub fn public_member_keys_from_public_bundle(
 }
 
 /// Encode local private keys as canonical protobuf private key bundle bytes.
+///
+/// The X25519 private key is encoded as a clamped scalar. Decoding also accepts
+/// unclamped bytes and derives the same key from them.
 #[must_use]
 pub fn encode_local_private_key_bundle(
     local_keys: &LocalMemberKeys,

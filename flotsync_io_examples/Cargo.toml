@@ -22,7 +22,6 @@ slog = "2"
 slog-scope = "4"
 slog-stdlog = "4"
 slog-term = "2"
-sha2 = "0.10"
 snafu = { workspace = true }
 uuid = { workspace = true }
 

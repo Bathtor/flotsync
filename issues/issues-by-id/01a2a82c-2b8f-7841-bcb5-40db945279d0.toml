@@ -1,10 +1,25 @@
 id = "01a2a82c-2b8f-7841-bcb5-40db945279d0"
 ref = "flotsync-mwi.4"
 title = "Update cryptography and randomness dependencies"
-body = "Move rand to 0.10.5, rand_core and rand_chacha to 0.10.1, sha2 to 0.11.3, chacha20poly1305 to 0.11.0, ed25519-dalek to 3.0.0 and hpke to 0.15.3 together. Adopt SysRng, Rng and TryRng with fallible OS randomness and reproducible test RNGs. Use HPKE alloc, x25519 and chacha without defaults and explicit RNG APIs. Adapt digest, signature, AEAD and byte-array integration. Preserve algorithms and protocols. Test identity derivation, X25519 private key serialisation changes, signatures and encrypted message interoperability against fixtures. Estimate 150–350 LOC."
-status = "open"
+body = "Move rand to 0.10.5, rand_core and rand_chacha to 0.10.1, sha2 to 0.11.3, chacha20poly1305 to 0.11.0, ed25519-dalek to 3.0.0 and hpke to 0.15.3 together. Adopt SysRng, Rng and TryRng with fallible OS randomness and reproducible test RNGs. Use HPKE alloc, x25519 and chacha without defaults and explicit RNG APIs. Adapt digest, signature, AEAD and byte-array integration. Preserve algorithms and protocols. Check current key bundle serialisation, signatures and encrypted message round trips. Cover both deterministic and OS-seeded reliable payload sealing. Historical compatibility fixtures are out of scope while the crate is unpublished. Estimate 150–350 LOC."
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 3
+assignee = "Sol"
 parent = "01a2a82b-bb1a-7521-8d68-d61583f1550a"
 created_at = "2026-12-24T13:09:56.75134Z"
-updated_at = "2026-12-24T13:09:56.8083Z"
+updated_at = "2026-12-24T14:02:25.05763Z"
+closed_at = "2026-12-24T14:02:25.05763Z"
+
+[[comments]]
+id = "01a2a85a-f560-70e3-999e-d7fb442e75e7"
+author = "lkroll"
+body = "Review agreed to remove the pre-upgrade fixtures and restore the seeded round trip alongside the OS randomness test. Keep sha2 at 0.11 to match Dalek and HPKE."
+created_at = "2026-12-24T14:01:03.072562Z"
+
+[[comments]]
+id = "01a2a85c-35a1-7a12-ab35-410f82893b0b"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-24T14:02:25.05763Z"

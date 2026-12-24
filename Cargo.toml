@@ -36,6 +36,7 @@ futures-util = "0.3"
 hashbrown = "0.17.2"
 iddqd = { version = "0.5.4", default-features = false, features = ["allocator-api2"] }
 indoc = "2"
+sha2 = "0.11"
 smallvec = "1"
 snafu = "0.9"
 itertools = "0.16.0"
