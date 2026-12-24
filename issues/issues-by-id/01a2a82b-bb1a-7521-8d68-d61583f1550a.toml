@@ -2,7 +2,8 @@ id = "01a2a82b-bb1a-7521-8d68-d61583f1550a"
 ref = "flotsync-mwi"
 title = "Refresh workspace dependencies and CI tooling"
 body = "Update direct dependencies and replace discontinued tooling while keeping Rust 1.96 and current protocol behaviour. Review in five independent increments, starting with CI, then utilities, platform integrations, cryptography and the async runtime. Check public dependency exports, feature combinations, affected tests and pedantic Clippy for Rust changes. Allow Cargo to resolve transitive dependencies. Estimate 440–1,210 LOC excluding generated lockfile changes."
-status = "in-progress"
+status = "closed"
+status_reason = "completed"
 type = "epic"
 priority = 1
 children = [
@@ -13,4 +14,11 @@ children = [
     "01a2a82c-2bdf-71b1-af25-637b5103e9ce",
 ]
 created_at = "2026-12-24T13:09:27.962098Z"
-updated_at = "2026-12-24T13:44:21.10543Z"
+updated_at = "2026-12-24T14:11:27.08015Z"
+closed_at = "2026-12-24T14:11:27.08015Z"
+
+[[comments]]
+id = "01a2a864-7ae8-7d02-b8fe-0a287cb9aab4"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-24T14:11:27.08015Z"

@@ -1,6 +1,6 @@
 //! Shared utility helpers used across Flotsync crates.
 //!
-//! The `async-timeouts` feature enables future timeouts backed by async-std.
+//! The `async-timeouts` feature enables future timeouts backed by Smol.
 //! The `kompact-runtime` feature enables Kompact configuration, state machines,
 //! testing helpers, claimable promises, and handler-error extensions.
 
@@ -8,8 +8,6 @@
 use kompact::prelude::{HandlerError, HandlerResultExt as _};
 #[cfg(feature = "kompact-runtime")]
 use snafu::{FromString, OptionExt as SnafuOptionExt, ResultExt as SnafuResultExt};
-#[cfg(feature = "async-timeouts")]
-use std::time::Duration;
 use std::{convert::Infallible, error::Error, fmt, future::Future, marker::PhantomData, pin::Pin};
 
 #[cfg(feature = "kompact-runtime")]
@@ -26,9 +24,9 @@ pub mod kompact_testing;
 pub mod projected_hash_map;
 mod projected_index_hash_map;
 pub mod testing;
-
 #[cfg(feature = "async-timeouts")]
-pub use async_std::future::TimeoutError;
+mod timeouts;
+
 #[cfg(feature = "kompact-runtime")]
 pub use claimable_promise::KClaimablePromise;
 pub use eager_future::{BoxEagerFuture, EagerFuture, FutureResult};
@@ -44,6 +42,9 @@ pub use projected_hash_map::{
     ProjectedHashMapRefMut,
     ProjectedIndexHashMap,
 };
+
+#[cfg(feature = "async-timeouts")]
+pub use timeouts::{FutureTimeoutExt, TimeoutError};
 
 /// Heap-allocated, `Send` future used by dyn-friendly async APIs.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -67,45 +68,6 @@ pub type NonOwningPhantomData<T> = PhantomData<fn() -> T>;
 pub fn coerce_infallible<T>(infallible: Infallible) -> T {
     match infallible {}
 }
-
-/// Stable timeout extension for futures.
-///
-/// Available with the `async-timeouts` feature.
-///
-/// This mirrors async-std's unstable `FutureExt::timeout` method shape while
-/// delegating to its stable free function.
-#[cfg(feature = "async-timeouts")]
-pub trait FutureTimeoutExt: Future + Sized {
-    /// Return a future that completes with this future's output or a timeout.
-    #[must_use]
-    fn timeout(
-        self,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<Self::Output, TimeoutError>> {
-        async_std::future::timeout(timeout, self)
-    }
-
-    /// Return a future that completes with this fallible future's result or a timeout error.
-    ///
-    /// The timeout error is converted into the future's own error type, which
-    /// keeps callers from having to unpack nested timeout and operation errors.
-    #[must_use]
-    fn timeout_fold_err<T, E>(self, timeout: Duration) -> impl Future<Output = Result<T, E>>
-    where
-        Self: Future<Output = Result<T, E>>,
-        E: From<TimeoutError>,
-    {
-        async move {
-            match async_std::future::timeout(timeout, self).await {
-                Ok(result) => result,
-                Err(error) => Err(E::from(error)),
-            }
-        }
-    }
-}
-
-#[cfg(feature = "async-timeouts")]
-impl<F> FutureTimeoutExt for F where F: Future {}
 
 /// Snafu `Whatever` context helpers that immediately classify handler errors.
 #[cfg(feature = "kompact-runtime")]

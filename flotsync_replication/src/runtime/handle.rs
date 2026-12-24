@@ -76,7 +76,6 @@ use crate::{
     delivery::security::DeliverySecurity,
     security_store::SecurityStore,
 };
-use async_std::task;
 #[cfg(any(test, feature = "test-support"))]
 use flotsync_core::MemberIdentity;
 #[cfg(any(test, feature = "test-support"))]
@@ -1264,14 +1263,16 @@ impl ReplicationRuntime {
             unreachable!("existing shutdown attempts are joined before replacing the lifecycle");
         };
         let RunningRuntime { mut host, .. } = *runtime;
-        // Dropping the join handle detaches the task. Kompact needs the blocking pool
-        // to finish scheduler shutdown, so drive the future on the async executor.
-        drop(task::spawn(async move {
+        // The shutdown task must finish even if every observer is dropped.
+        // Run it on the async executor so Kompact can use the blocking pool
+        // to finish scheduler shutdown.
+        smol::spawn(async move {
             let result = host.shutdown().await.map_err(Arc::new);
             drop(host);
             // The reply may be discarded once every handle and waiter has been dropped.
             let _ = promise.fulfil(result);
-        }));
+        })
+        .detach();
         completion
     }
 }

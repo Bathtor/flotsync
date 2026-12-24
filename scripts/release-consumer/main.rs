@@ -14,9 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let decoded = SyncedVersionVector::decode_from_slice(&bytes)?;
     assert_eq!(decoded.group_version, version.group_version);
 
-    let store = async_std::task::block_on(SqliteReplicationStoreProvisioner::in_memory())?;
-    let identity = async_std::task::block_on(store.local_member_identity())?;
+    let store = smol::block_on(SqliteReplicationStoreProvisioner::in_memory())?;
+    let identity = smol::block_on(store.local_member_identity())?;
     assert!(identity.is_none());
-    async_std::task::block_on(store.close())?;
+    smol::block_on(store.close())?;
     Ok(())
 }

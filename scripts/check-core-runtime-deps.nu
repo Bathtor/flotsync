@@ -4,7 +4,7 @@ let tree = do --capture-errors {
 }
 
 let runtime_deps = $tree
-    | parse --regex '(?m)^(?<name>async-std|kompact) '
+    | parse --regex '(?m)^(?<name>async-std|kompact|smol) '
     | get name
     | uniq
 

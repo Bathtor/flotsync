@@ -37,7 +37,7 @@ def create-project [archives: path, application: path] {
     let version = (open ($patches.flotsync_replication.path | path join Cargo.toml) | get package.version)
     {
         package: {name: 'release-consumer', version: '0.1.0', edition: '2024', publish: false}
-        dependencies: {flotsync_replication: $"=($version)", async-std: '1'}
+        dependencies: {flotsync_replication: $"=($version)", smol: "2"}
         patch: {crates-io: $patches}
     } | to toml | save Cargo.toml
     $patches

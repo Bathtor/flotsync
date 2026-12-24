@@ -25,7 +25,6 @@ repository = "https://github.com/Bathtor/flotsync"
 [workspace.dependencies]
 ahash = "0.8"
 arc-swap = "1"
-async-std = "1"
 base64 = "0.23.1"
 bitflags = "2"
 blocking = "1"
@@ -38,6 +37,7 @@ iddqd = { version = "0.5.4", default-features = false, features = ["allocator-ap
 indoc = "2"
 sha2 = "0.11"
 smallvec = "1"
+smol = "2"
 snafu = "0.9"
 itertools = "0.16.0"
 jiff = "1"
@@ -50,5 +50,5 @@ self_cell = "1.3"
 uuid = "1"
 kompact = "0.12"
 log = "0.4"
-sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-async-std"] }
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-smol"] }
 trybuild = "1"
