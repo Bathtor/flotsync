@@ -1,0 +1,50 @@
+# Releasing the FlotSync libraries
+
+Run these commands from the root of a clean checkout. You need Nushell, Git,
+Rust, Cargo, tar and the native build dependencies. Tests need local socket
+access. Only rehearsal and preparation require Buf.
+
+## 1. Rehearse locally
+
+`nu scripts/publish.nu --dry-run`
+
+On success, all ten packaged libraries build and their tests pass.
+Nothing is pushed or published.
+
+## 2. Prepare the release
+
+Run this on `main` at the tip of `origin/main` with permission to push `release`.
+
+`nu scripts/publish.nu --prepare`
+
+On success, `origin/release` points to the verified candidate. This step uploads
+nothing to crates.io.
+
+If preparation reports an incomplete previous release, finish publishing that
+release before preparing another one.
+
+## 3. Check CI
+
+Wait for `release-rehearsal` to pass on the prepared `release` commit. A green
+`linux-consumer` job confirms that a standalone application builds and runs
+against the packages without Buf or a repository checkout.
+
+## 4. Publish or resume
+
+You need release approval, crates.io credentials and permission to push tags to `origin`.
+
+`nu scripts/publish.nu --publish`
+
+This publishes from `origin/release` even if `main` has moved. On success, all
+ten versions are available on crates.io and the prepared commit is tagged
+`v<flotsync_replication version>` on `origin`.
+
+**If interrupted**, earlier uploads stay public. Rerun `--publish` with the same
+Cargo toolchain. Matching versions are skipped. If a version is yanked or its
+checksum differs, investigate the registry entry before retrying.
+
+## Optional inspection
+
+Check out the prepared commit and run `nu scripts/publish.nu --verify` to
+repeat verification without Buf. Add `--export-to archives` to `--verify` or
+`--dry-run` to keep the verified `.crate` files. The folder must not exist yet.

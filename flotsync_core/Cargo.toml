@@ -3,6 +3,9 @@ name = "flotsync_core"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+description = "Identifiers, version vectors and ordering primitives for FlotSync"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 flotsync_utils = { path = "../flotsync_utils", default-features = false }

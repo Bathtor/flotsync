@@ -3,6 +3,9 @@ name = "flotsync_io"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+description = "Network I/O and Kompact socket integration for FlotSync"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["test-support"]

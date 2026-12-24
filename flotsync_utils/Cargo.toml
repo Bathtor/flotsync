@@ -3,6 +3,9 @@ name = "flotsync_utils"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+description = "Shared utilities and test support for FlotSync"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = []

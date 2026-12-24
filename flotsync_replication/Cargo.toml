@@ -3,6 +3,9 @@ name = "flotsync_replication"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
+description = "Application API and runtime for FlotSync replication"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["local-secret-manager"]

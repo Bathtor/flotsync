@@ -1,0 +1,356 @@
+# Manage the Git revisions and isolated worktree used by the release command.
+
+const main_ref = 'refs/heads/main'
+const release_ref = 'refs/heads/release'
+
+# Run Git without rewriting the caller's index during read-only operations.
+def git-result [args: list<string>]: nothing -> record {
+    with-env {GIT_NO_LAZY_FETCH: '1'} {
+        ^git --no-optional-locks --no-replace-objects ...$args | complete
+    }
+}
+
+# Report the Git command and its failure, or return its output unchanged.
+def git-output [args: list<string>, --options: list<string> = []]: nothing -> string {
+    let result = (git-result ($options | append $args))
+    if $result.exit_code != 0 {
+        let operation = if $args.0 == 'worktree' { $args | first 2 | str join ' ' } else { $args.0 }
+        error make {msg: $"git ($operation) failed: ($result.stderr | str trim)"}
+    }
+    $result.stdout
+}
+
+# Reject tracked, untracked and submodule changes so the release uses committed inputs.
+def require-clean [] {
+    let status = (git-output [status --porcelain=v1 --untracked-files=all --ignore-submodules=none])
+    if ($status | is-not-empty) {
+        error make {msg: $"Release commands require a clean checkout. Changes:\n($status)"}
+    }
+}
+
+# Return the commit at a local ref, or null if the ref is missing.
+def local-commit [ref: string] {
+    let result = (git-result [rev-parse --verify --quiet $"($ref)^{commit}"])
+    match $result.exit_code {
+        0 => { $result.stdout | str trim }
+        1 => { null }
+        _ => { error make {msg: $"Cannot resolve ($ref): ($result.stderr | str trim)"} }
+    }
+}
+
+# Return the object at a remote ref, peeling annotated tags to their targets.
+# Null means origin has no matching ref. Connection errors stop the release.
+def remote-object [ref: string] {
+    let peeled = $"($ref)^{}"
+    let result = (git-result [ls-remote --exit-code origin $ref $peeled])
+    match $result.exit_code {
+        0 => {
+            let rows = ($result.stdout | lines | split column "\t" object ref)
+            let target = ($rows | where ref == $peeled | get -o 0.object)
+            $target | default ($rows | where ref == $ref | get 0.object)
+        }
+        2 => { null }
+        _ => { error make {msg: $"Cannot resolve origin's ($ref): ($result.stderr | str trim)"} }
+    }
+}
+
+# Make an advertised commit available locally without changing refs or FETCH_HEAD.
+def fetch-commit [revision: string] {
+    if (local-commit $revision) == null {
+        git-output [fetch --no-tags --no-recurse-submodules --no-write-fetch-head --refmap= origin $revision]
+            | ignore
+    }
+}
+
+# Require revision to include ancestor in its history. Distinguish a missing
+# ancestry relationship from a Git error while checking it.
+def require-ancestor [ancestor: string, revision: string] {
+    let result = (git-result [merge-base --is-ancestor $ancestor $revision])
+    match $result.exit_code {
+        0 => {}
+        1 => { error make {msg: $"($ancestor) must be an ancestor of ($revision)."} }
+        _ => { error make {msg: $"Cannot check release ancestry: ($result.stderr | str trim)"} }
+    }
+}
+
+def candidate-message [source: string]: nothing -> string {
+    $"Prepare FlotSync release\n\nFlotSync-Release-Source: ($source)"
+}
+
+# Identify a candidate by its source marker and ordered parents. A previous release
+# is absent for the first candidate. Full history is required to read both parents.
+def candidate-info [revision: string]: nothing -> record {
+    let parents = (git-output [show --no-patch --format=%P $revision] | str trim
+        | split row ' ' | where {|parent| $parent != '' })
+    let message = (git-output [show --no-patch --format=%B $revision] | str trim)
+    let source = ($parents | last | default '')
+    if ($parents | length) not-in [1 2] or $message != (candidate-message $source) {
+        error make {msg: $"($revision) is not a prepared FlotSync release. A full Git history is required."}
+    }
+    let previous = if ($parents | length) == 2 { $parents | first }
+    { source: $source, previous: $previous }
+}
+
+# Check that the release was exported from main and that its first parent, if
+# present, is a prepared release from the same source history.
+def candidate-on-main [revision: string, main: string]: nothing -> record {
+    let info = (candidate-info $revision)
+    require-ancestor $info.source $main
+    if $info.previous != null {
+        let previous = (candidate-info $info.previous)
+        require-ancestor $previous.source $info.source
+    }
+    $info
+}
+
+# Resolve the release's version directly from its committed manifest.
+def release-version [revision: string]: nothing -> string {
+    git-output [show $"($revision):flotsync_replication/Cargo.toml"] | from toml | get package.version
+}
+
+# Select the committed release source or the candidate that the caller will verify.
+def release-start [mode: string, head: string]: nothing -> record {
+    match $mode {
+        'dry-run' => {
+            let previous = (local-commit refs/remotes/origin/release)
+            if $previous != null {
+                candidate-on-main $previous $head | ignore
+            }
+            { source: $head, previous: $previous, revision: $head }
+        }
+        'prepare' => {
+            let branch = (git-result [symbolic-ref --quiet HEAD])
+            if $branch.exit_code != 0 or ($branch.stdout | str trim) != $main_ref {
+                error make {msg: 'Preparing a release requires the local main branch.'}
+            }
+            if $head != (remote-object $main_ref) {
+                error make {msg: 'The local main branch must match the tip of origin/main.'}
+            }
+            let previous = (remote-object $release_ref)
+            if $previous != null {
+                fetch-commit $previous
+                candidate-on-main $previous $head | ignore
+                let version = (release-version $previous)
+                if (remote-object $"refs/tags/v($version)") != $previous {
+                    error make {msg: $"Origin's release ($previous) is incomplete. Finish publishing v($version) before preparing another release."}
+                }
+            }
+            { source: $head, previous: $previous, revision: $head }
+        }
+        'publish' => {
+            let revision = (remote-object $release_ref)
+            let main = (remote-object $main_ref)
+            if $revision == null or $main == null {
+                error make {msg: 'Publishing requires prepared origin/release and origin/main branches.'}
+            }
+            fetch-commit $revision
+            fetch-commit $main
+            candidate-on-main $revision $main | insert revision $revision
+        }
+        'verify' => {
+            let main = (local-commit refs/remotes/origin/main | default (local-commit $main_ref))
+            if $main == null {
+                error make {msg: 'Verification requires a local origin/main or main ref.'}
+            }
+            candidate-on-main $head $main | insert revision $head
+        }
+        _ => { error make {msg: $"Unknown release mode ($mode)."} }
+    }
+}
+
+# Remove only this invocation's worktree, including failed transformations.
+def remove-worktree [worktree: path] {
+    let registrations = (git-output [worktree list --porcelain -z] | split row (char nul))
+    if $"worktree ($worktree)" in $registrations {
+        git-output [worktree remove --force $worktree] | ignore
+    }
+}
+
+# Call action from a temporary detached worktree. The context gives the source
+# commit, previous release commit (if any), starting revision, and scratch paths.
+# The caller's branch and index stay untouched. Action output and errors propagate.
+export def with-release-worktree [mode: string, action: closure] {
+    # Git environment overrides could direct later commands to the caller's index
+    # even after changing into the detached worktree.
+    for name in [GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR] {
+        if $name in $env {
+            error make {msg: $"Unset ($name) before running release commands."}
+        }
+    }
+    cd (git-output [rev-parse --show-toplevel] | str trim)
+    require-clean
+    let head = (git-output [rev-parse --verify HEAD] | str trim)
+    let start = (release-start $mode $head)
+    let temp = (mktemp -d -t flotsync-release.XXXXXXXX | path expand)
+    let worktree = ($temp | path join workspace)
+    let context = ($start | merge {mode: $mode, temp: $temp, worktree: $worktree})
+    let outcome = (try {
+        git-output --options [-c core.hooksPath=/dev/null] [worktree add --detach $worktree $context.revision] | ignore
+        let output = (do {
+            cd $worktree
+            do $action $context
+        })
+        {output: $output}
+    } catch {|failure| {failure: $failure} })
+
+    # The action's working directory was scoped to its closure. Remove the
+    # registration successfully before deleting the temporary tree.
+    try {
+        remove-worktree $worktree
+        rm --recursive --permanent $temp
+    } catch {|cleanup|
+        let message = $"Could not clean the temporary release files at ($temp)."
+        let help = "Check 'git worktree list' from the repository. If the workspace is still listed, use 'git worktree remove --force' for that path before deleting the remaining temporary files."
+        if $outcome.failure? == null {
+            $cleanup | error make {msg: $message, help: $help}
+        }
+        print --stderr $"($message) ($cleanup.msg)\n($help)"
+    }
+    if $outcome.failure? != null {
+        error make $outcome.failure.raw
+    }
+    $outcome.output
+}
+
+# Reject operations outside the action's worktree or when its HEAD names a branch.
+def require-worktree [context: record] {
+    if $env.PWD != $context.worktree or (git-result [symbolic-ref --quiet HEAD]).exit_code != 1 {
+        error make {msg: 'This operation requires the temporary detached release worktree.'}
+    }
+}
+
+# Read tracked changes and new files separately so ignored build files stay out
+# of the commit and a renamed or deleted path still has to pass the allowlist.
+def candidate-paths [packages: list<string>]: nothing -> list<string> {
+    if (git-output [diff --cached --name-only -z] | is-not-empty) {
+        error make {msg: 'The release transformation must leave staging to commit-candidate.'}
+    }
+    let tracked = (git-output [diff --name-only --no-renames -z HEAD] | split row (char nul))
+    let new = (git-output [ls-files --others --exclude-standard -z] | split row (char nul))
+    let paths = ($tracked | append $new | where {|file| $file != '' } | uniq)
+    let crate_files = ($packages | each {|name| [$"($name)/Cargo.toml" $"($name)/LICENSE.txt"] } | flatten)
+    let allowed = ([
+        Cargo.lock
+        flotsync_messages/build.rs
+        flotsync_messages/flotsync_build_support.rs
+        flotsync_udpour/build.rs
+        flotsync_udpour/flotsync_build_support.rs
+    ] | append $crate_files)
+    for file in $paths {
+        if $file not-in $allowed and $file !~ '^flotsync_messages/generated/[^/]+\.rs$' {
+            error make {msg: $"Unexpected change during release transformation: ($file)"}
+        }
+        if ($file | path type) != 'file' {
+            error make {msg: $"The release transformation must leave a regular file at ($file)."}
+        }
+    }
+    $paths
+}
+
+# Use configured Git identity when available. Fresh CI checkouts may have none.
+def write-commit [args: list<string>]: nothing -> string {
+    let author = (git-result [var GIT_AUTHOR_IDENT])
+    let committer = (git-result [var GIT_COMMITTER_IDENT])
+    let commit = if $author.exit_code == 0 and $committer.exit_code == 0 {
+        git-output $args
+    } else {
+        with-env {
+            GIT_AUTHOR_NAME: 'FlotSync Release'
+            GIT_AUTHOR_EMAIL: 'release@example.invalid'
+            GIT_COMMITTER_NAME: 'FlotSync Release'
+            GIT_COMMITTER_EMAIL: 'release@example.invalid'
+        } {
+            git-output $args
+        }
+    }
+    $commit | str trim
+}
+
+# Commit transformed release files with the previous release as the first parent
+# and the main source last. Leave the worktree clean at the returned revision so
+# Cargo can record the candidate SHA inside each package. Context.packages must
+# contain the published crate names from the validated release plan.
+export def commit-candidate [context: record]: nothing -> string {
+    require-worktree $context
+    if $context.mode not-in ['dry-run' 'prepare'] or (local-commit HEAD) != $context.source {
+        error make {msg: 'A candidate must be created from the selected main source.'}
+    }
+    let paths = (candidate-paths $context.packages)
+    if ($paths | is-empty) {
+        error make {msg: 'The release transformation produced no changes.'}
+    }
+    git-output --options [--literal-pathspecs] [add -- ...$paths] | ignore
+    let tree = (git-output [write-tree] | str trim)
+    let previous = if $context.previous == null { [] } else { [-p $context.previous] }
+    let candidate = (write-commit [
+        commit-tree $tree --no-gpg-sign ...$previous -p $context.source -m (candidate-message $context.source)
+    ])
+    git-output [reset --soft $candidate] | ignore
+    require-clean
+    $candidate
+}
+
+# Resolve the version tag and reject a conflict in either the caller's local tags
+# or origin before publication can upload any archives.
+def release-tag [revision: string, version: string]: nothing -> record {
+    if $version != (release-version $revision) {
+        error make {msg: 'The release tag must match the committed flotsync_replication version.'}
+    }
+    let ref = $"refs/tags/v($version)"
+    git-output [check-ref-format $ref] | ignore
+    let local = (git-result [show-ref --verify --quiet $ref])
+    if $local.exit_code not-in [0 1] {
+        error make {msg: $"Cannot inspect the local tag v($version): ($local.stderr | str trim)"}
+    }
+    if $local.exit_code == 0 and (local-commit $ref) != $revision {
+        error make {msg: $"The local tag v($version) already identifies another object."}
+    }
+    let remote = (remote-object $ref)
+    if $remote != null and $remote != $revision {
+        error make {msg: $"Origin's tag v($version) already identifies another object."}
+    }
+    { ref: $ref, exists: ($remote != null) }
+}
+
+# Advance origin/release after the caller has verified the clean candidate.
+# Recheck the branch tips immediately before a normal fast-forward push.
+export def promote-candidate [context: record, candidate: string, version: string] {
+    require-worktree $context
+    require-clean
+    let info = (candidate-info $candidate)
+    if $context.mode != 'prepare' or (local-commit HEAD) != $candidate or $info.source != $context.source or $info.previous != $context.previous {
+        error make {msg: 'Promotion requires the candidate produced during this preparation.'}
+    }
+    release-tag $candidate $version | ignore
+    if (remote-object $main_ref) != $context.source or (remote-object $release_ref) != $context.previous {
+        error make {msg: 'Origin changed during preparation. Start again from the current main and release tips.'}
+    }
+    git-output [push --no-follow-tags origin $"($candidate):($release_ref)"] | ignore
+}
+
+# Require that origin still advertises this candidate before publishing or tagging.
+def require-publish-context [context: record] {
+    require-worktree $context
+    if $context.mode != 'publish' or (local-commit HEAD) != $context.revision {
+        error make {msg: 'Publication requires the prepared release revision.'}
+    }
+    if (remote-object $release_ref) != $context.revision {
+        error make {msg: 'Origin changed during publication. Start again from the current release tip.'}
+    }
+}
+
+# Check whether the candidate can use its version tag before any crates are uploaded.
+export def check-release-tag [context: record, version: string] {
+    require-publish-context $context
+    release-tag $context.revision $version | ignore
+}
+
+# Tag the prepared revision on origin only after the caller reports success.
+# An existing tag pointing to the same commit also completes this operation.
+export def tag-release [context: record, version: string] {
+    require-publish-context $context
+    let tag = (release-tag $context.revision $version)
+    if not $tag.exists {
+        git-output [push --no-follow-tags origin $"($context.revision):($tag.ref)"] | ignore
+    }
+}

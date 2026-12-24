@@ -6,16 +6,11 @@ Goal
 
 Allow applications consuming published FlotSync crates to build without installing the buf CLI or regenerating protobuf Rust code.
 
-Preferred direction
+Agreed option B
 
-Option A: ship generated Rust source in the published flotsync_messages crate. Generate it explicitly during release preparation; the maintainer usually releases from their laptop, so this need not depend on a CI publishing workflow. This is the preferred direction, pending concrete implementation-plan alignment.
+Keep automatic Buf and Buffa generation in normal development. A Nushell release command prepares a temporary workspace from the release revision, builds with a fresh target and collects generated Rust using Cargo JSON output. Package the generated files with a build script that copies them to OUT_DIR and preserves compiler channel configuration. Exclude buffa-build, Buf and external schemas from consumer builds. Keep the existing public API.
 
-Scope
-
-P01. Separate protobuf generation from consumer builds while preserving the existing public generated-type re-exports and unrelated Rust-channel configuration.
-P02. Include all required generated Rust files in the crate package and remove the published build dependency on buf, buffa-build, and protobuf inputs outside the crate directory.
-P03. Provide a repeatable local generation and release-preparation command, retaining the existing Buffa generator settings.
-P04. Decide during planning whether generated files are committed or generated only for packaging; release-time generation is sufficient for the stated consumer requirement. Define how stale generated output is detected.
+Default to a dry run. Verify packaged contents and builds with unpublished workspace dependencies locally, clean temporary files on success and errors, and document the laptop workflow. Live publishing requires explicit opt-in and is not part of this run. Release orchestration covers all libraries required by flotsync_replication. Actual publication and maintain-rs integration approval remain with flotsync-k0v.
 
 Acceptance criteria
 
@@ -24,12 +19,35 @@ A02. Published consumers do not compile or run buffa-build for this generation s
 A03. Generated public APIs and protobuf behaviour remain covered by the existing relevant tests, with additional coverage only where the change requires it.
 A04. Document and verify the laptop release workflow, including generation before packaging and inspection of packaged contents.
 
-Planning
-
-Inspect the current generation and release setup, estimate handwritten LOC by sub-part, and align the concrete plan before implementation. Generated output size should be reported separately. Split into smaller self-contained tasks if the handwritten implementation is likely to exceed 1000 LOC."""
-status = "open"
+P01. Keep explicit ordered publish and ignored lists, validate exact workspace membership and dependency order against prepared Cargo metadata. Include descriptions, licence, repository and versions for all ten libraries. Bundle private compiler helpers for messages and UDPour.
+P02. Require a clean checkout. Use temporary detached worktrees with targeted cleanup on success and failure. Dry-run (default) and --prepare share generation, transformation, lockfile update, commit creation and verification. Export main into a candidate with the previous release as first parent and source revision second, or only the source for the first release. Only --prepare advances and pushes release after verification. Guard against overwriting incomplete releases.
+P03. Use --publish only for a verified prepared release, with no regeneration or source edits. Check source ancestry, existing checksums and yanks, publish missing versions sequentially with per-crate registry dry runs and stop on error. Tag the prepared revision after success. Resume from that revision even if main advances. Print ordered crate versions and outcomes on success, failure and resumption.
+P04. Use normal Cargo package verification without an offline workaround. Verify exact generated filenames, packaged dependencies and library and message API tests in isolation. Keep local rehearsal and registry checks distinct. Cover validation errors, cleanup and simulated publication without live registry writes.
+P05. Export verified archives on request. Linux rehearses main pushes, verifies prepared release pushes and published tags without Buf, and passes archives to a checkout-free standalone consumer with no Buf or shared cache. Preserve downstream provenance checks, SQLite and protobuf tests. No rehearsal on PRs.
+P06. Split Nushell scripts into named documented helpers, including dependency checks and lookup-registry-entry. Keep a short checklist in root RELEASING.md with no README link. Cover rehearsal, preparation, downstream CI and publication with prerequisites and outcomes. Explain recovery from incomplete releases, interrupted uploads, yanks and checksum conflicts. Leave optional verification and export at the end. Omit implementation and CI fixture details. Preserve development builds. No changes to the caller’s branch, index or files. No live release during implementation."""
+status = "in-progress"
+status_reason = "in review"
 type = "task"
 priority = 3
+assignee = "Codex"
 parent = "01a10696-f564-7c42-80c9-4fe0acf4f1dc"
 created_at = "2026-10-06T10:03:45.123603Z"
-updated_at = "2026-10-06T10:03:48.426211Z"
+updated_at = "2026-12-24T12:44:29.785658Z"
+
+[[comments]]
+id = "01a2a757-f809-7a33-b058-0b315a695602"
+author = "Codex"
+body = "Review R01 expanded the message-only rehearsal to a dependency-ordered release of the replication libraries. Include publication metadata and safe resumption. No uploads during implementation."
+created_at = "2026-12-24T09:18:09.929376Z"
+
+[[comments]]
+id = "01a2a7f3-80dc-7641-bc9d-15bdadc812e0"
+author = "Codex"
+body = "PR 50 review replaces dynamic sorting with explicit lists and introduces script-managed release commits to preserve clean Cargo revision metadata. A shared detached worktree prepares the same candidate in dry-run and preparation modes. Publication consumes that revision."
+created_at = "2026-12-24T12:08:03.036254Z"
+
+[[comments]]
+id = "01a2a7f6-4d00-70e3-bae9-650c44b50117"
+author = "Codex"
+body = "If Cargo reports no hash listed for a local dependency while verifying a workspace package, check for --offline or CARGO_NET_OFFLINE first. A minimal two-library workspace with one versioned path dependency reproduced this offline on Cargo 1.96.0, 1.100.1 and 1.102.0-nightly. Normal online verification passed on stable and nightly. Use normal verification with registry access."
+created_at = "2026-12-24T12:11:06.368876Z"
