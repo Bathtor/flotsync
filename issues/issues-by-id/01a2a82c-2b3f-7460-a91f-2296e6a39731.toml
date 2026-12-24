@@ -1,0 +1,10 @@
+id = "01a2a82c-2b3f-7460-a91f-2296e6a39731"
+ref = "flotsync-mwi.3"
+title = "Update protobuf, networking and Android storage"
+body = "Upgrade buffa and buffa-build together to 0.9.2. Preserve descriptor generation, borrowed views, Bytes fields and proto conversion traits. Verify wire fixtures and round trips. Upgrade netdev to 0.48.1, socket2 to 0.6.7 and windows-sys to 0.101.0. Check interface enumeration, socket options and WinSock across desktop and mobile targets. Use the socket broker for new tests. Upgrade android-native-keyring-store to 2.0.0 and check Store initialisation and context requirements. Estimate 90–350 LOC."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a2a82b-bb1a-7521-8d68-d61583f1550a"
+created_at = "2026-12-24T13:09:56.671431Z"
+updated_at = "2026-12-24T13:09:56.729063Z"

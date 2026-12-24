@@ -1,0 +1,10 @@
+id = "01a2a82c-2b8f-7841-bcb5-40db945279d0"
+ref = "flotsync-mwi.4"
+title = "Update cryptography and randomness dependencies"
+body = "Move rand to 0.10.5, rand_core and rand_chacha to 0.10.1, sha2 to 0.11.3, chacha20poly1305 to 0.11.0, ed25519-dalek to 3.0.0 and hpke to 0.15.3 together. Adopt SysRng, Rng and TryRng with fallible OS randomness and reproducible test RNGs. Use HPKE alloc, x25519 and chacha without defaults and explicit RNG APIs. Adapt digest, signature, AEAD and byte-array integration. Preserve algorithms and protocols. Test identity derivation, X25519 private key serialisation changes, signatures and encrypted message interoperability against fixtures. Estimate 150–350 LOC."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a2a82b-bb1a-7521-8d68-d61583f1550a"
+created_at = "2026-12-24T13:09:56.75134Z"
+updated_at = "2026-12-24T13:09:56.8083Z"

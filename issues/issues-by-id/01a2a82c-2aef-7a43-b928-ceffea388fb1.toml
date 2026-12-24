@@ -1,0 +1,10 @@
+id = "01a2a82c-2aef-7a43-b928-ceffea388fb1"
+ref = "flotsync-mwi.2"
+title = "Update collections, utilities and text differencing"
+body = "Upgrade base64 to 0.23.1, hashbrown to 0.17.2, iddqd to 0.5.4, itertools to 0.16.0 and roaring to 0.12.0. Consolidate Core and Discovery itertools declarations and preserve allocator settings. Check bitmap serialisation and replication. Upgrade similar separately within this change to 3.3.0, preserving algorithm selection. Exercise repeated substrings, ambiguous edits, Unicode graphemes and replacements. Check edit sequence effects and public exports. Estimate 50–180 LOC."
+status = "open"
+type = "task"
+priority = 3
+parent = "01a2a82b-bb1a-7521-8d68-d61583f1550a"
+created_at = "2026-12-24T13:09:56.59141Z"
+updated_at = "2026-12-24T13:09:56.649961Z"
