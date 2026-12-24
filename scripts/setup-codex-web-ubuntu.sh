@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly BUF_VERSION="1.67.0"
+readonly BUF_VERSION="1.76.0"
 readonly RUST_TOOLCHAIN="nightly-2026-04-11"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

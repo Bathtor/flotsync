@@ -1,5 +1,5 @@
 #!/usr/bin/env amm
-import $ivy.`org.yaml:snakeyaml:2.4`
+import $ivy.`org.yaml:snakeyaml:2.7`
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
