@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let bytes = version.encode_to_vec();
-    let decoded = SyncedVersionVector::decode(bytes.as_slice())?;
+    let decoded = SyncedVersionVector::decode_from_slice(&bytes)?;
     assert_eq!(decoded.group_version, version.group_version);
 
     let store = async_std::task::block_on(SqliteReplicationStoreProvisioner::in_memory())?;
