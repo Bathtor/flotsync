@@ -165,7 +165,8 @@ messages public API tests. Socket tests require local network access. The
 script removes temporary files and archives on success or error.
 
 Use `--export-to archives` with the dry run to keep verified `.crate` files
-in a new folder. Linux CI passes these archives and the two files in
+in a new folder. The Linux release rehearsal runs only on pushes to `main`
+and when a GitHub release is published. It passes these archives and the two files in
 `scripts/release-consumer/` to a separate job. That job has no repository
 checkout or shared build cache. It checks that Buf is absent, verifies the
 source of each FlotSync dependency and runs a standalone application that

@@ -1,0 +1,64 @@
+name: release-rehearsal
+
+on:
+    push:
+        branches: [main]
+    release:
+        types: [published]
+
+permissions:
+    contents: read
+
+jobs:
+    linux-packages:
+        runs-on: ubuntu-latest
+        # The release rehearsal builds the workspace and the extracted archives separately.
+        env:
+            CARGO_INCREMENTAL: "0"
+            CARGO_PROFILE_DEV_DEBUG: "0"
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+            - name: Install discovery dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y clang libavahi-compat-libdnssd-dev
+            - uses: dtolnay/rust-toolchain@nightly
+            - &install-nu
+              uses: hustcer/setup-nu@v3.29
+              with:
+                  version: "0.117.0"
+            - name: Install Buf
+              uses: bufbuild/buf-setup-action@v1
+              with:
+                  version: 1.67.0
+                  github_token: ${{ secrets.GITHUB_TOKEN }}
+            - name: Verify the library archives
+              run: nu scripts/publish.nu --dry-run --export-to archives
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: linux-release-consumer
+                  path: |
+                      archives/*.crate
+                      scripts/release-consumer/check.nu
+                      scripts/release-consumer/main.rs
+                  if-no-files-found: error
+                  retention-days: 1
+
+    linux-consumer:
+        needs: linux-packages
+        runs-on: ubuntu-latest
+        # Keep this runner free of the repository, Buf and shared build caches.
+        steps:
+            - name: Install D-Bus development files for the default Linux keyring backend
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libdbus-1-dev pkg-config
+            - uses: dtolnay/rust-toolchain@stable
+            - *install-nu
+            - uses: actions/download-artifact@v8
+              with:
+                  name: linux-release-consumer
+            - name: Run a standalone application against the packaged libraries
+              run: nu scripts/release-consumer/check.nu archives
