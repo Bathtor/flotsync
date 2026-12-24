@@ -1,0 +1,9 @@
+id = "01a2a84a-6775-76b3-b9e2-1f3ee5ee094b"
+ref = "flotsync-7jw"
+title = "Evaluate inline Buffa message fields"
+body = "Buffa 0.9 stores non-recursive singular message fields inline by default. Flotsync currently selects Box because required-field helpers accept MessageField<T> with boxed storage. Compare the current setting with inline storage and selective boxing of large or rarely populated fields. Measure allocations, parent message sizes and encode/decode costs for representative delivery envelopes and data snapshots. Identify changes needed in the proto conversion traits, schema and operation codecs, and security identity helpers, including support for ProtoBox<T>. Check recursive fields, borrowed views, Bytes mappings and round trips. The crate is unpublished, so changing generated Rust types is acceptable. Recommend a representation and scope any implementation separately. Estimate 80–180 LOC for measurement and prototype changes."
+status = "open"
+type = "task"
+priority = 1
+created_at = "2026-12-24T13:42:58.165435Z"
+updated_at = "2026-12-24T13:42:58.165435Z"

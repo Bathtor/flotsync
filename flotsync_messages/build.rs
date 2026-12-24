@@ -29,6 +29,10 @@ fn main() {
     buffa_build::Config::new()
         .files(&proto_files)
         .descriptor_set(&descriptor_set)
+        // Buffa 0.9 inlines non-recursive singular message fields by default.
+        // Our required-field helpers expect boxed MessageField<T> values.
+        // Evaluate inline storage in flotsync-7jw.
+        .box_type(buffa_build::PointerRepr::Box)
         // Keep this list narrow: only add protobuf bytes fields whose
         // handwritten Rust transport/domain representation already uses
         // `bytes::Bytes`, so generated types avoid `Bytes <-> Vec`
