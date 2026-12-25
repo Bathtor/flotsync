@@ -472,7 +472,7 @@ fn record_page_call(page_calls: &mut usize) {
 
 /// Return whether the records exercise distinct structured and textual member ordering.
 fn has_member_identity_order_mismatch(records: &[MemberPublicKeysRecord]) -> bool {
-    records.iter().tuple_combinations().any(|(left, right)| {
+    records.iter().array_combinations().any(|[left, right]| {
         let structured_order = left.key_id.member_id.cmp(&right.key_id.member_id);
         let left_text = left.key_id.member_id.to_string();
         let right_text = right.key_id.member_id.to_string();

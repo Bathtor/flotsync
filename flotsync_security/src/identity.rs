@@ -16,7 +16,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 pub use flotsync_core::MemberIdentity;
 use flotsync_messages::{
-    buffa::{EnumValue, MessageField, MessageFieldView, UnknownFieldsView, ViewEncode as _},
+    buffa::{
+        EnumValue,
+        MessageField,
+        MessageFieldView,
+        ProtoBox,
+        UnknownFieldsView,
+        ViewEncode as _,
+    },
     proto::{
         DecodeProto,
         DecodeProtoView,
@@ -28,7 +35,8 @@ use flotsync_messages::{
     security as security_proto,
 };
 use hpke::{Deserializable, Kem, Serializable};
-use rand_core::{OsRng, TryRngCore};
+use rand::rngs::SysRng;
+use rand_core::TryRng;
 use snafu::prelude::*;
 use std::fmt;
 use zeroize::Zeroizing;
@@ -41,7 +49,7 @@ use zeroize::Zeroizing;
 /// fails.
 pub fn generate_member_key_bundles(member_id: MemberIdentity) -> Result<GeneratedMemberKeyBundles> {
     let mut seed = Zeroizing::new([0u8; MEMBER_KEY_SEED_LENGTH]);
-    OsRng
+    SysRng
         .try_fill_bytes(seed.as_mut())
         .context(RandomnessSnafu)?;
     Ok(generate_member_key_bundles_from_seed(member_id, &seed))
@@ -70,6 +78,9 @@ pub fn public_member_keys_from_public_bundle(
 }
 
 /// Encode local private keys as canonical protobuf private key bundle bytes.
+///
+/// The X25519 private key is encoded as a clamped scalar. Decoding also accepts
+/// unclamped bytes and derives the same key from them.
 #[must_use]
 pub fn encode_local_private_key_bundle(
     local_keys: &LocalMemberKeys,
@@ -647,8 +658,8 @@ fn validate_bundle_version(format_version: u32) -> Result<()> {
 }
 
 /// Extract a required key bundle message field.
-fn take_required_field<T: Default>(
-    field: &mut MessageField<T>,
+fn take_required_field<T: Default, P: ProtoBox<T>>(
+    field: &mut MessageField<T, P>,
     field_name: &'static str,
 ) -> Result<T> {
     field

@@ -119,6 +119,12 @@ impl LoadedLocalStoreSecret {
 /// Returns [`LocalStoreSecretError::Missing`] if the slot has not been
 /// initialised, or another [`LocalStoreSecretError`] when local secret storage
 /// cannot be accessed or the stored record is malformed.
+///
+/// # Panics
+///
+/// On Android, this function panics if no default keyring store is installed
+/// and the application or its framework has yet to initialise the Android
+/// context via `ndk_context`.
 pub fn load_local_store_secret(
     application_id: &ApplicationId,
     profile: &LocalStoreSecretProfile,
@@ -139,6 +145,12 @@ pub fn load_local_store_secret(
 ///
 /// Returns [`LocalStoreSecretError`] if local secret storage cannot be accessed,
 /// key generation fails, or the stored/generated record cannot be read back.
+///
+/// # Panics
+///
+/// On Android, this function panics if no default keyring store is installed
+/// and the application or its framework has yet to initialise the Android
+/// context via `ndk_context`.
 pub fn load_or_create_local_store_secret(
     application_id: &ApplicationId,
     profile: &LocalStoreSecretProfile,

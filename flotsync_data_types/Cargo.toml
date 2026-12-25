@@ -15,7 +15,7 @@ test-support = []
 ahash = { workspace = true }
 flotsync_utils = { path = "../flotsync_utils" }
 itertools = { workspace = true }
-similar = { version = "2.7", features = ["unicode"] }
+similar = { version = "3.3.0", features = ["unicode"] }
 unicode-segmentation = "1"
 snafu = { workspace = true }
 jiff = { workspace = true }

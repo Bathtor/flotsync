@@ -291,6 +291,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn diff_and_apply_ambiguous_repeated_substrings() {
+        for (from, to, inserted) in [("abababab", "babababa", "b"), ("babababa", "abababab", "a")] {
+            let changes = diff(from, to);
+            assert_eq!(
+                changes,
+                [
+                    TextChange::Insert {
+                        at: 0,
+                        value: inserted.to_owned(),
+                    },
+                    TextChange::Delete { at: 7, len: 1 },
+                ]
+            );
+            assert_eq!(apply_text_diff(from, &changes), to);
+        }
+    }
+
+    #[test]
+    fn diff_replaces_one_extended_grapheme() {
+        let from = "👩‍💻e\u{301}👩‍💻";
+        let to = "👩‍💻👍🏽👩‍💻";
+        let changes = diff(from, to);
+        assert_eq!(
+            changes,
+            [
+                TextChange::Delete { at: 1, len: 1 },
+                TextChange::Insert {
+                    at: 2,
+                    value: "👍🏽".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(apply_text_diff(from, &changes), to);
+    }
+
+    #[test]
     fn diff_and_apply_distant_changes() {
         // Do some changes across groups.
         for perm in SMALL_CHANGE_TEST_GROUPS.iter().enumerate().permutations(2) {
@@ -381,7 +417,7 @@ mod debug_helpers {
     use std::fmt::Write as _;
 
     #[allow(clippy::print_stderr, reason = "This is designed for debug printing.")]
-    pub fn print_diff_changes<'a>(diff: &TextDiff<'a, 'a, '_, str>) {
+    pub fn print_diff_changes(diff: &TextDiff<'_, '_, str>) {
         let mut diff_str = String::new();
         for entry in diff.iter_all_changes() {
             match entry.tag() {

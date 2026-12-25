@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    buffa::MessageField,
+    buffa::{MessageField, ProtoBox},
     datamodel as proto,
     snapshots::datamodel::{
         ProtoSchemaSnapshotDecoder,
@@ -57,7 +57,7 @@ pub enum OperationCodecError {
 trait RequiredMessageFieldExt<T> {
     fn take_required(&mut self, message: &'static str, field: &'static str) -> OperationResult<T>;
 }
-impl<T: Default> RequiredMessageFieldExt<T> for MessageField<T> {
+impl<T: Default, P: ProtoBox<T>> RequiredMessageFieldExt<T> for MessageField<T, P> {
     fn take_required(&mut self, message: &'static str, field: &'static str) -> OperationResult<T> {
         self.take()
             .context(MissingFieldSnafu { message, field })

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-buffa = "0.8"
+buffa = "0.9"
 bytes = { workspace = true }
 flotsync_core = { path = "../flotsync_core" }
 flotsync_data_types = { path = "../flotsync_data_types" }
@@ -21,7 +21,7 @@ snafu = { workspace = true }
 uuid = { workspace = true }
 
 [build-dependencies]
-buffa-build = "0.8"
+buffa-build = "0.9"
 flotsync_build_support = { path = "../flotsync_build_support" }
 
 [dev-dependencies]

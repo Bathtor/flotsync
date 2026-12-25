@@ -1,0 +1,24 @@
+id = "01a2a84a-6775-76b3-b9e2-1f3ee5ee094b"
+ref = "flotsync-7jw"
+title = "Evaluate inline Buffa message fields"
+body = "Buffa 0.9 stores non-recursive singular message fields inline by default. Use inline storage with one exception. Box BootstrapMemberKey.public_key_bundle because groups above the configured limit omit the bundle for every member. Keep finite_state_value_type, default_value, group_setup and initial_snapshot inline. Generalise required-field helpers over ProtoBox. Compare the current setting with inline storage and selective boxing of large or rarely populated fields. Measure allocations, parent message sizes and encode/decode costs for representative delivery envelopes and data snapshots. Identify changes needed in the proto conversion traits, schema and operation codecs, and security identity helpers, including support for ProtoBox<T>. Check recursive fields, borrowed views, Bytes mappings and round trips. The crate is unpublished, so changing generated Rust types is acceptable. Implement the switch in the worktree and adapt helpers or use sites as appropriate. Compare the three builds on identical inputs and report measured trade-offs before choosing whether to land it. Estimate 80–180 LOC for the prototype and 100–200 LOC for the measurement harness."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 1
+assignee = "Sol"
+created_at = "2026-12-24T13:42:58.165435Z"
+updated_at = "2026-12-25T08:59:14.87704Z"
+closed_at = "2026-12-25T08:59:14.87704Z"
+
+[[comments]]
+id = "01a2a86a-70e8-7b53-8f5e-bc8c29f0b902"
+author = "lkroll"
+body = "Implemented default inline storage for all 82 singular message fields. Generalised required-field extraction over ProtoBox in five Rust files including the generator. No edits to message construction or protobuf schemas. Workspace tests passed (1,202 passed, two ignored). Release microbenchmarks on Apple Silicon with Rust 1.96, six orders of three layouts and 11 batches per run. Each triplet is boxed / inline / only envelope headers boxed. Group envelope (1 KiB ciphertext) parent bytes 40/224/112, owned decode allocations 9/6/7, decode ns 250/178/192, encode ns 53/51/53. Reliable envelope parent bytes 40/288/136, allocations 13/9/10, decode ns 299/233/247, encode ns 62/65/62. LatestValueWinsOperation went from 56 to 184 bytes, five allocations to one, 113 to 56 ns per decode. A 256-row counter snapshot had the same layout and allocation count across builds. Verified identical encoded fixtures, borrowed views and Bytes mapping. No recursive singular fields exist in current schemas. Prefer inline for owned decoding. Consider selective boxing if profiling identifies pressure from larger parent values. No end-to-end throughput claim."
+created_at = "2026-12-24T14:17:57.736923Z"
+
+[[comments]]
+id = "01a2ac6d-023d-7920-99db-73dd09e80903"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-25T08:59:14.87704Z"

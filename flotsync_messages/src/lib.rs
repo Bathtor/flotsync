@@ -5,8 +5,10 @@ pub use buffa;
 pub use uuid::Uuid;
 
 pub mod codecs;
-/// Dependencies exposed by the schema and data-model codecs.
+/// This module re-exports dependencies exposed by the generated messages and codecs.
 pub mod deps {
+    pub use buffa;
+    pub use bytes;
     pub use flotsync_data_types;
 }
 pub mod proto;

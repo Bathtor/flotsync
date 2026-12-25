@@ -24,7 +24,7 @@ futures-util = { workspace = true }
 kompact = { workspace = true }
 log = "0.4"
 mio = { version = "1", features = ["net", "os-poll"] }
-socket2 = {version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 slog = "2"
 slog-async = { version = "2", optional = true }
 slog-scope = { version = "4", optional = true }
@@ -37,7 +37,7 @@ uuid = { workspace = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 
 [[test]]
 name = "kompact_tcp"

@@ -1,7 +1,7 @@
 use crate::{group::GroupCipherSuite, identity::KeyRole};
 use flotsync_core::MemberIdentity;
 use flotsync_messages::security as security_proto;
-use rand_core::OsError;
+use rand::rngs::SysError;
 use snafu::prelude::*;
 use std::fmt;
 
@@ -13,7 +13,7 @@ pub type Result<T> = std::result::Result<T, SecurityError>;
 #[snafu(visibility(pub(crate)))]
 pub enum SecurityError {
     #[snafu(display("Failed to obtain operating system randomness: {source}"))]
-    Randomness { source: OsError },
+    Randomness { source: SysError },
     #[snafu(display("Failed to decode key bundle protobuf: {source}"))]
     DecodeKeyBundle {
         source: flotsync_messages::buffa::DecodeError,

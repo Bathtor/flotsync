@@ -1,12 +1,19 @@
 //! Cryptographic building blocks for authenticated encrypted replication frames.
 
-/// Whole-crate re-exports for dependencies exposed by the security API.
+/// This module re-exports dependencies exposed by the security API.
 ///
 /// With `local-secret-manager` enabled, use `deps::keyring_core::Error` to match
 /// the typed source errors in [`crate::LocalStoreSecretError`].
 pub mod deps {
+    pub use base64;
+    pub use ed25519_dalek;
+    pub use hpke;
     #[cfg(feature = "local-secret-manager")]
     pub use keyring_core;
+    pub use rand;
+    #[cfg(feature = "test-support")]
+    pub use rand_chacha;
+    pub use rand_core;
 }
 
 pub use error::{ContextMemberRole, Result, SecurityError};

@@ -1,5 +1,5 @@
 use crate::{
-    buffa::{EnumValue, MessageField},
+    buffa::{EnumValue, MessageField, ProtoBox},
     codecs::datamodel::{
         CodecError,
         decode_date as decode_datamodel_date,
@@ -37,7 +37,7 @@ type SchemaResult<T> = Result<T, SchemaCodecError>;
 trait RequiredMessageFieldExt<T> {
     fn take_required(&mut self, message: &'static str, field: &'static str) -> SchemaResult<T>;
 }
-impl<T: Default> RequiredMessageFieldExt<T> for MessageField<T> {
+impl<T: Default, P: ProtoBox<T>> RequiredMessageFieldExt<T> for MessageField<T, P> {
     fn take_required(&mut self, message: &'static str, field: &'static str) -> SchemaResult<T> {
         self.take().context(MissingFieldSnafu { message, field })
     }

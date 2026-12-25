@@ -29,6 +29,12 @@ fn main() {
     buffa_build::Config::new()
         .files(&proto_files)
         .descriptor_set(&descriptor_set)
+        // Groups above the configured size limit omit every public key bundle.
+        // Avoid reserving space for an absent bundle in each member entry.
+        .box_type_in(
+            buffa_build::PointerRepr::Box,
+            &[".flotsync.replication.v1.BootstrapMemberKey.public_key_bundle"],
+        )
         // Keep this list narrow: only add protobuf bytes fields whose
         // handwritten Rust transport/domain representation already uses
         // `bytes::Bytes`, so generated types avoid `Bytes <-> Vec`

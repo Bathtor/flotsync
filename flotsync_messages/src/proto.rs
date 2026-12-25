@@ -1,6 +1,6 @@
 //! Shared traits for converting between runtime types and generated protobuf messages.
 
-use crate::buffa::{self, Message as _, MessageField};
+use crate::buffa::{self, Message as _, MessageField, ProtoBox};
 use std::sync::Arc;
 
 /// Decode failure at a protobuf byte or buffer boundary.
@@ -139,7 +139,7 @@ pub trait RequiredProtoField<T> {
         E: MissingRequiredProto;
 }
 
-impl<T: Default> RequiredProtoField<T> for MessageField<T> {
+impl<T: Default, P: ProtoBox<T>> RequiredProtoField<T> for MessageField<T, P> {
     fn take_required_proto_field<E>(&mut self, context: E::Context) -> Result<T, E>
     where
         E: MissingRequiredProto,
@@ -193,8 +193,8 @@ pub trait DecodeProto: Sized {
     ///
     /// Returns [`Self::Error`] when the field is absent or the field payload
     /// cannot satisfy this runtime type's invariants.
-    fn decode_required_proto_field(
-        field: &mut MessageField<Self::Proto>,
+    fn decode_required_proto_field<P: ProtoBox<Self::Proto>>(
+        field: &mut MessageField<Self::Proto, P>,
         context: <Self::Error as MissingRequiredProto>::Context,
     ) -> Result<Self, Self::Error>
     where
@@ -371,8 +371,8 @@ pub trait DecodeProtoWith<Context>: Sized {
     /// Returns [`Self::Error`] when the field is absent, when the context is
     /// incompatible with the message, or when the decoded value cannot satisfy
     /// this runtime type's invariants.
-    fn decode_required_proto_field_with(
-        field: &mut MessageField<Self::Proto>,
+    fn decode_required_proto_field_with<P: ProtoBox<Self::Proto>>(
+        field: &mut MessageField<Self::Proto, P>,
         missing_context: <Self::Error as MissingRequiredProto>::Context,
         decode_context: Context,
     ) -> Result<Self, Self::Error>

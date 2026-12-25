@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 flotsync_utils = { path = "../flotsync_utils", default-features = false }
-itertools = "0.14"
+itertools = { workspace = true }
 regex = "1"
 snafu = { workspace = true }
 uuid = { version = "1", features = ["v4"] }

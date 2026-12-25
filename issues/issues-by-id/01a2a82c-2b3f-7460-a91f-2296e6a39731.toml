@@ -1,0 +1,29 @@
+id = "01a2a82c-2b3f-7460-a91f-2296e6a39731"
+ref = "flotsync-mwi.3"
+title = "Update protobuf, networking and Android storage"
+body = "Upgrade buffa and buffa-build together to 0.9, netdev to 0.48, socket2 to 0.6, windows-sys to 0.101 and android-native-keyring-store to 2. Keep the resolved releases in Cargo.lock. Preserve descriptor generation, borrowed views, Bytes fields and proto conversion traits. Keep boxed message fields for the current conversion helpers pending the P1 evaluation in flotsync-7jw. Use existing round-trip and codec coverage without adding a public API fixture for the unpublished crate. Provide dependency re-exports for the affected public APIs. Check interface enumeration, socket options and WinSock across desktop and mobile targets. Use the socket broker for new tests. Verify Android Store initialisation and document the context requirement. Estimate 90–350 LOC."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Sol"
+parent = "01a2a82b-bb1a-7521-8d68-d61583f1550a"
+created_at = "2026-12-24T13:09:56.671431Z"
+updated_at = "2026-12-24T13:45:13.768942Z"
+closed_at = "2026-12-24T13:45:13.768942Z"
+
+[[links]]
+target = "01a2a84a-6775-76b3-b9e2-1f3ee5ee094b"
+label = "follow-up"
+
+[[comments]]
+id = "01a2a84a-9ea9-73e2-995a-7f9ed997037a"
+author = "lkroll"
+body = "Review agreed to remove the new SealedPSKPayload fixture, evaluate inline message fields separately in flotsync-7jw (P1), and simplify the six dependency requirements without changing the lockfile."
+created_at = "2026-12-24T13:43:12.297021Z"
+
+[[comments]]
+id = "01a2a84c-7928-76a0-a50d-3a3c9f409750"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-24T13:45:13.768942Z"

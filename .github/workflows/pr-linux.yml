@@ -26,7 +26,7 @@ jobs:
 
         steps:
             - name: Check out repository
-              uses: actions/checkout@v6
+              uses: actions/checkout@v7
 
             - name: Configure GitHub auth for git dependencies
               run: >
@@ -46,13 +46,14 @@ jobs:
                   components: clippy, rustfmt
 
             - name: Install Buf
-              uses: bufbuild/buf-setup-action@v1
+              uses: bufbuild/buf-action@v1
               with:
-                  version: 1.67.0
+                  version: 1.76.0
+                  setup_only: true
                   github_token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache Coursier artifacts
-              uses: coursier/cache-action@v8
+              uses: coursier/cache-action@v9
 
             - name: Install Ammonite
               uses: coursier/setup-action@v3
@@ -85,7 +86,7 @@ jobs:
 
         steps: &linux-test-steps
             - name: Check out repository
-              uses: actions/checkout@v6
+              uses: actions/checkout@v7
 
             - name: Configure GitHub auth for git dependencies
               run: >
@@ -105,14 +106,15 @@ jobs:
 
             - name: Install Nushell
               if: github.job == 'linux-tests-msrv'
-              uses: hustcer/setup-nu@v3.29
+              uses: hustcer/setup-nu@v3.30
               with:
-                  version: "0.117.0"
+                  version: "0.118.0"
 
             - name: Install Buf
-              uses: bufbuild/buf-setup-action@v1
+              uses: bufbuild/buf-action@v1
               with:
-                  version: 1.67.0
+                  version: 1.76.0
+                  setup_only: true
                   github_token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache Rust build artifacts

@@ -14,6 +14,10 @@ pub mod config_keys {
         version = "0.1.0"
     }
 }
+/// This module re-exports dependencies exposed by the network I/O API.
+pub mod deps {
+    pub use socket2;
+}
 pub mod driver;
 pub mod errors;
 pub mod framing;
