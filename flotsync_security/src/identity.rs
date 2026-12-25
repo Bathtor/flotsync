@@ -16,7 +16,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 pub use flotsync_core::MemberIdentity;
 use flotsync_messages::{
-    buffa::{EnumValue, MessageField, MessageFieldView, UnknownFieldsView, ViewEncode as _},
+    buffa::{
+        EnumValue,
+        MessageField,
+        MessageFieldView,
+        ProtoBox,
+        UnknownFieldsView,
+        ViewEncode as _,
+    },
     proto::{
         DecodeProto,
         DecodeProtoView,
@@ -651,8 +658,8 @@ fn validate_bundle_version(format_version: u32) -> Result<()> {
 }
 
 /// Extract a required key bundle message field.
-fn take_required_field<T: Default>(
-    field: &mut MessageField<T>,
+fn take_required_field<T: Default, P: ProtoBox<T>>(
+    field: &mut MessageField<T, P>,
     field_name: &'static str,
 ) -> Result<T> {
     field
