@@ -4,7 +4,10 @@ use super::*;
 use bytes::Bytes;
 use futures_util::TryStreamExt as _;
 use jiff::Timestamp;
-use sqlx::sqlite::SqliteRow;
+use sqlx::{
+    query::Query,
+    sqlite::{SqliteArguments, SqliteRow},
+};
 use std::time::SystemTime;
 
 /// Fill one metadata page without reading any encoded envelope blobs.
@@ -69,8 +72,7 @@ pub(super) async fn store_reliable_delivery_work(
     connection: &mut SqliteStoreConnection,
     work: &StoredReliableDeliveryWork,
 ) -> Result<(), StoreError> {
-    let first_submitted_at = encode_submission_timestamp(work.metadata.first_submitted_at)?;
-    sqlx::query(
+    let query = bind_work_query_fields(
         "
 INSERT INTO reliable_delivery_work (
     message_id,
@@ -83,14 +85,93 @@ ON CONFLICT(message_id) DO UPDATE SET
     first_submitted_at = excluded.first_submitted_at,
     encoded_envelope = excluded.encoded_envelope
 ",
+        work,
+    )?;
+    query.execute(&mut *connection).await.context(SqlxSnafu)?;
+    Ok(())
+}
+
+/// Stage an envelope or accept an identical retry in one statement.
+pub(super) async fn stage_reliable_delivery_work(
+    connection: &mut SqliteStoreConnection,
+    batch: ReliableDeliveryBatchId,
+    work: &StoredReliableDeliveryWork,
+) -> Result<(), StoreError> {
+    // Omit an identical row. A changed row attempts an insert and fails its key constraint.
+    let query = bind_work_query_fields(
+        "
+INSERT INTO staged_reliable_delivery_work (
+    message_id, recipient, first_submitted_at, encoded_envelope, batch_id
+)
+SELECT ?1, ?2, ?3, ?4, ?5
+WHERE NOT EXISTS (
+    SELECT 1 FROM staged_reliable_delivery_work
+    WHERE batch_id = ?5 AND message_id = ?1
+      AND recipient = ?2 AND first_submitted_at = ?3 AND encoded_envelope = ?4
+)
+",
+        work,
+    )?;
+    query
+        .bind(batch.0)
+        .execute(&mut *connection)
+        .await
+        .context(SqlxSnafu)?;
+    Ok(())
+}
+
+/// Copy and remove a complete batch inside a write transaction.
+///
+/// The caller must commit only if both statements succeed and match the expected count.
+pub(super) async fn promote_reliable_delivery_batch(
+    transaction: &mut SqliteStoreTransaction,
+    batch: ReliableDeliveryBatchId,
+    expected_count: u64,
+) -> Result<(), StoreError> {
+    ensure!(
+        expected_count > 0,
+        EmptyReliableDeliveryBatchSnafu { batch }
+    );
+    let inserted = sqlx::query(
+        "
+INSERT INTO reliable_delivery_work (
+    message_id, recipient, first_submitted_at, encoded_envelope
+)
+SELECT message_id, recipient, first_submitted_at, encoded_envelope
+FROM staged_reliable_delivery_work
+WHERE batch_id = ?1
+",
     )
-    .bind(work.metadata.message_id.0.to_string())
-    .bind(work.metadata.recipient.to_string())
-    .bind(first_submitted_at)
-    .bind(work.encoded_envelope.as_ref())
-    .execute(&mut *connection)
+    .bind(batch.0)
+    .execute(&mut **transaction)
     .await
     .context(SqlxSnafu)?;
+    validate_publication_count(batch, expected_count, inserted.rows_affected())?;
+    let deleted = discard_reliable_delivery_batch(transaction, batch).await?;
+    validate_publication_count(batch, expected_count, deleted)
+}
+
+/// Delete one batch's unpublished rows and return the number deleted.
+pub(super) async fn discard_reliable_delivery_batch(
+    connection: &mut SqliteStoreConnection,
+    batch: ReliableDeliveryBatchId,
+) -> Result<u64, StoreError> {
+    let deleted = sqlx::query("DELETE FROM staged_reliable_delivery_work WHERE batch_id = ?1")
+        .bind(batch.0)
+        .execute(&mut *connection)
+        .await
+        .context(SqlxSnafu)?;
+    Ok(deleted.rows_affected())
+}
+
+/// Delete all unpublished rows.
+pub(super) async fn discard_all_unpublished_reliable_delivery_work(
+    connection: &mut SqliteStoreConnection,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM staged_reliable_delivery_work")
+        .execute(&mut *connection)
+        .await
+        .context(SqlxSnafu)?;
     Ok(())
 }
 
@@ -110,6 +191,37 @@ WHERE message_id = ?1
     .await
     .context(SqlxSnafu)?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Require a publication statement to affect exactly the confirmed number of rows.
+#[track_caller]
+fn validate_publication_count(
+    batch: ReliableDeliveryBatchId,
+    expected: u64,
+    actual: u64,
+) -> Result<(), StoreError> {
+    ensure!(
+        actual == expected,
+        ReliableDeliveryBatchCountSnafu {
+            batch,
+            expected,
+            actual,
+        }
+    );
+    Ok(())
+}
+
+/// Bind the four fields shared by live and staged work queries.
+fn bind_work_query_fields(
+    statement: &'static str,
+    work: &StoredReliableDeliveryWork,
+) -> Result<Query<'static, Sqlite, SqliteArguments>, SqliteStoreError> {
+    let first_submitted_at = encode_submission_timestamp(work.metadata.first_submitted_at)?;
+    Ok(sqlx::query(statement)
+        .bind(work.metadata.message_id.0.to_string())
+        .bind(work.metadata.recipient.to_string())
+        .bind(first_submitted_at)
+        .bind(work.encoded_envelope.as_ref()))
 }
 
 /// Decode the small scheduling projection shared by metadata and full-row loads.

@@ -1,0 +1,14 @@
+id = "01a2ad1b-ba0e-7b12-8779-b69f220d79da"
+ref = "flotsync-p13.3"
+title = "Introduce the distributing group lifecycle"
+body = """
+T3 of flotsync-p13. Persist and project Distributing. Allow reads, block writes and local replacement, ignore incoming changes without advancing versions, withhold acknowledgement for deferred proposals. Preserve original setup inputs and reconstruct without regenerating keys. Test round trips, catch-up and transition to Open.
+
+T3. Replication lifecycle, persisted setup inputs and replay construction, 450–700 LOC. Independent of T1/T2."""
+status = "open"
+type = "task"
+priority = 2
+blocks = ["01a2ad1b-ba45-71b3-bfc0-d477df403037"]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.198843Z"
+updated_at = "2026-12-25T12:31:38.730865Z"

@@ -1,0 +1,17 @@
+id = "01a2ad1b-bab1-7561-9b56-f36c12ad4563"
+ref = "flotsync-p13.6"
+title = "Verify group distribution recovery across runtime restarts"
+body = """
+T6 of flotsync-p13. Exercise the interruption matrix in parent sections K and L with deterministic barriers and SQLite reopen. Include partial staging, promotion, lost confirmation, peer cleanup before local completion, restart of both activation paths, repeated dispatch and ordinary retries. Verify ignored updates are recoverable.
+
+T6. Cross-component interruption and restart matrix, 300–500 LOC. Depends on T4/T5. Include focused tests in each earlier slice."""
+status = "open"
+type = "task"
+priority = 2
+blocked_by = [
+    "01a2ad1b-ba45-71b3-bfc0-d477df403037",
+    "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a",
+]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.361626Z"
+updated_at = "2026-12-25T12:31:38.890839Z"

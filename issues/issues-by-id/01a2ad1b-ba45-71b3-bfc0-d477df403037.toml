@@ -1,0 +1,21 @@
+id = "01a2ad1b-ba45-71b3-bfc0-d477df403037"
+ref = "flotsync-p13.4"
+title = "Reliably distribute group creation invitations"
+body = """
+T4 of flotsync-p13. Stage one invitation at a time before local commit. Commit Distributing and recovery data together. Publish once, then open and clear work atomically before notifying. Handle no recipients, failure checkpoints and restart with the original identity. Build shared distribution recovery for T5.
+
+T4. Creation, shared distribution recovery, API and listener handling, 400–650 LOC. Depends on T2/T3."""
+status = "open"
+type = "task"
+priority = 2
+blocked_by = [
+    "01a2ad1b-b9d9-7172-87e5-94deb3ad58b0",
+    "01a2ad1b-ba0e-7b12-8779-b69f220d79da",
+]
+blocks = [
+    "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a",
+    "01a2ad1b-bab1-7561-9b56-f36c12ad4563",
+]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.253138Z"
+updated_at = "2026-12-25T12:31:38.782912Z"

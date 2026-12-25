@@ -1,0 +1,15 @@
+id = "01a2ad1b-b9d9-7172-87e5-94deb3ad58b0"
+ref = "flotsync-p13.2"
+title = "Stage individual reliable messages and publish the batch on the delivery port"
+body = """
+T2 of flotsync-p13. Provide a staging handle and accept one message per Stage request. Seal and persist each independently before replying. Bound memory, including queued requests. Only Publish releases all staged work together. Confirm persistence independently of routes and peer replies. Cover failure, discard, abandoned and stale handles, startup cleanup, ordinary Submit, post-commit scheduling and retry.
+
+T2. Individual Stage requests, batch Publish, scheduling and confirmation, 350–550 LOC. Depends on T1."""
+status = "open"
+type = "task"
+priority = 2
+blocked_by = ["01a2ad1b-b9a3-74c3-8e71-a294e493ecaf"]
+blocks = ["01a2ad1b-ba45-71b3-bfc0-d477df403037"]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.145404Z"
+updated_at = "2026-12-25T12:31:38.678377Z"

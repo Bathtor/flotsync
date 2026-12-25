@@ -608,6 +608,392 @@ fn reliable_delivery_store_round_trips_metadata_and_encoded_envelopes() {
     assert_empty_delivery_metadata_page(store.as_ref());
 }
 
+#[test]
+fn reliable_delivery_stage_retries_are_idempotent_and_preserve_the_original_work() {
+    let store = in_memory_store(local_member());
+    wait_for_store_future(async {
+        let batch = ReliableDeliveryBatchId(0);
+        let first = reliable_delivery_work(711);
+        store
+            .stage_reliable_delivery_work(batch, first.clone())
+            .await
+            .unwrap();
+        store
+            .stage_reliable_delivery_work(batch, first.clone())
+            .await
+            .unwrap();
+
+        let mut changed_envelope = first.clone();
+        changed_envelope.encoded_envelope = Bytes::from_static(b"different envelope");
+        let mut changed_recipient = first.clone();
+        changed_recipient.metadata.recipient = third_member();
+        let mut changed_timestamp = first.clone();
+        changed_timestamp.metadata.first_submitted_at += Duration::from_nanos(1);
+        for changed in [changed_envelope, changed_recipient, changed_timestamp] {
+            let error = store
+                .stage_reliable_delivery_work(batch, changed)
+                .await
+                .unwrap_err();
+            assert_eq!(error.classification().class, ErrorClass::ConflictingState);
+        }
+
+        store
+            .publish_reliable_delivery_batch(batch, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(first.metadata.message_id)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+    });
+}
+
+#[test]
+fn reliable_delivery_staging_is_invisible_and_publishes_only_the_requested_batch() {
+    let store = in_memory_store(local_member());
+    let batch = ReliableDeliveryBatchId(0);
+    let other_batch = ReliableDeliveryBatchId(1);
+    let first = reliable_delivery_work(711);
+    let second = reliable_delivery_work(712);
+    let other = reliable_delivery_work(713);
+    wait_for_store_future(async {
+        store
+            .stage_reliable_delivery_work(batch, first.clone())
+            .await
+            .unwrap();
+        store
+            .stage_reliable_delivery_work(other_batch, other.clone())
+            .await
+            .unwrap();
+        store
+            .stage_reliable_delivery_work(batch, second.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(first.metadata.message_id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            !store
+                .remove_reliable_delivery_work(first.metadata.message_id)
+                .await
+                .unwrap()
+        );
+    });
+    assert_empty_delivery_metadata_page(store.as_ref());
+
+    wait_for_store_future(async {
+        store
+            .publish_reliable_delivery_batch(batch, 2)
+            .await
+            .unwrap();
+        let mut metadata = store.load_reliable_delivery_work_metadata().await.unwrap();
+        metadata.sort_by_key(|item| item.message_id);
+        assert_eq!(
+            metadata,
+            vec![first.metadata.clone(), second.metadata.clone()]
+        );
+        for work in [first, second] {
+            assert_eq!(
+                store
+                    .load_reliable_delivery_work(work.metadata.message_id)
+                    .await
+                    .unwrap(),
+                Some(work)
+            );
+        }
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(other.metadata.message_id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_matches!(
+            store.publish_reliable_delivery_batch(batch, 2).await,
+            Err(ReliableDeliveryPublishError::NotCommitted { .. })
+        );
+        assert_eq!(
+            store.discard_reliable_delivery_batch(batch).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .discard_reliable_delivery_batch(other_batch)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .discard_reliable_delivery_batch(other_batch)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .load_reliable_delivery_work_metadata()
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    });
+}
+
+#[test]
+fn reliable_delivery_publication_requires_a_matching_positive_count() {
+    let store = in_memory_store(local_member());
+    wait_for_store_future(async {
+        let batch = ReliableDeliveryBatchId(0);
+        for id in [716, 717] {
+            store
+                .stage_reliable_delivery_work(batch, reliable_delivery_work(id))
+                .await
+                .unwrap();
+        }
+        for (requested_batch, count) in [
+            (batch, 0),
+            (batch, 1),
+            (batch, 3),
+            (ReliableDeliveryBatchId(1), 1),
+        ] {
+            assert_matches!(
+                store
+                    .publish_reliable_delivery_batch(requested_batch, count)
+                    .await,
+                Err(ReliableDeliveryPublishError::NotCommitted { .. })
+            );
+        }
+        let metadata = store.load_reliable_delivery_work_metadata().await.unwrap();
+        assert_eq!(metadata, []);
+        assert_eq!(
+            store.discard_reliable_delivery_batch(batch).await.unwrap(),
+            2
+        );
+    });
+}
+
+#[test]
+fn reliable_delivery_publication_rolls_back_after_collision_and_incomplete_delete() {
+    let store = in_memory_store(local_member());
+    wait_for_store_future(async {
+        let batch = ReliableDeliveryBatchId(0);
+        let first = reliable_delivery_work(721);
+        let second = reliable_delivery_work(722);
+        let mut live = second.clone();
+        live.encoded_envelope = Bytes::from_static(b"live envelope");
+        store
+            .store_reliable_delivery_work(live.clone())
+            .await
+            .unwrap();
+        store
+            .stage_reliable_delivery_work(batch, first.clone())
+            .await
+            .unwrap();
+        store
+            .stage_reliable_delivery_work(batch, second.clone())
+            .await
+            .unwrap();
+        assert_matches!(
+            store.publish_reliable_delivery_batch(batch, 2).await,
+            Err(ReliableDeliveryPublishError::NotCommitted { .. })
+        );
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(first.metadata.message_id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(second.metadata.message_id)
+                .await
+                .unwrap(),
+            Some(live)
+        );
+        assert!(
+            store
+                .remove_reliable_delivery_work(second.metadata.message_id)
+                .await
+                .unwrap()
+        );
+
+        sqlx::query(
+            "CREATE TRIGGER skip_last_staged_delete BEFORE DELETE ON staged_reliable_delivery_work
+             WHEN OLD.message_id = (SELECT MAX(message_id) FROM staged_reliable_delivery_work)
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(store.pool.connections.as_ref())
+        .await
+        .unwrap();
+        assert_matches!(
+            store.publish_reliable_delivery_batch(batch, 2).await,
+            Err(ReliableDeliveryPublishError::NotCommitted { .. })
+        );
+        let metadata = store.load_reliable_delivery_work_metadata().await.unwrap();
+        assert_eq!(metadata, []);
+        sqlx::query("DROP TRIGGER skip_last_staged_delete")
+            .execute(store.pool.connections.as_ref())
+            .await
+            .unwrap();
+        // A sole owner gets the full count when the failed publication did not commit.
+        assert_eq!(
+            store.discard_reliable_delivery_batch(batch).await.unwrap(),
+            2
+        );
+    });
+}
+
+#[test]
+fn reliable_delivery_failed_commit_reports_uncertainty_and_preserves_staged_work() {
+    let store = in_memory_store(local_member());
+    wait_for_store_future(async {
+        let batch = ReliableDeliveryBatchId(0);
+        let work = reliable_delivery_work(725);
+        let message_id = work.metadata.message_id;
+        store
+            .stage_reliable_delivery_work(batch, work)
+            .await
+            .unwrap();
+
+        let pool = store.pool.connections.as_ref();
+        sqlx::query(
+            "CREATE TABLE publication_commit_check (
+                message_id TEXT REFERENCES reliable_delivery_work(message_id)
+                    DEFERRABLE INITIALLY DEFERRED
+             )",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_publication_commit AFTER INSERT ON reliable_delivery_work
+             BEGIN INSERT INTO publication_commit_check VALUES ('missing-message'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let error = store
+            .publish_reliable_delivery_batch(batch, 1)
+            .await
+            .unwrap_err();
+        assert_matches!(
+            error,
+            ReliableDeliveryPublishError::CommitUncertain { source, .. }
+                if source.classification().class == ErrorClass::ConflictingState
+        );
+        assert_eq!(
+            store.load_reliable_delivery_work(message_id).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.discard_reliable_delivery_batch(batch).await.unwrap(),
+            1
+        );
+    });
+}
+
+#[test]
+fn reliable_delivery_startup_cleanup_discards_staged_work_on_file_reopen() {
+    let path = std::env::temp_dir().join(format!(
+        "flotsync-delivery-cleanup-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    wait_for_store_future(async {
+        let provisioner = SqliteReplicationStoreProvisioner::create_file(&path)
+            .await
+            .unwrap();
+        provision_local_identity(
+            &provisioner,
+            local_member(),
+            &test_replication_security_secrets(),
+        )
+        .await
+        .unwrap();
+        let store = provisioner.into_replication_store().await.unwrap();
+        let published = reliable_delivery_work(731);
+        let staged = reliable_delivery_work(732);
+        let published_batch = ReliableDeliveryBatchId(0);
+        let staged_batch = ReliableDeliveryBatchId(1);
+        store
+            .stage_reliable_delivery_work(published_batch, published.clone())
+            .await
+            .unwrap();
+        store
+            .stage_reliable_delivery_work(staged_batch, staged.clone())
+            .await
+            .unwrap();
+
+        // Complete the commit and discard its reply to model a lost commit response.
+        drop(
+            store
+                .publish_reliable_delivery_batch(published_batch, 1)
+                .await,
+        );
+        assert_eq!(
+            store
+                .discard_reliable_delivery_batch(published_batch)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(published.metadata.message_id)
+                .await
+                .unwrap(),
+            Some(published.clone())
+        );
+        store.close().await.unwrap();
+
+        let provisioner = SqliteReplicationStoreProvisioner::open_file(&path)
+            .await
+            .unwrap();
+        let store = provisioner.into_replication_store().await.unwrap();
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(staged.metadata.message_id)
+                .await
+                .unwrap(),
+            None
+        );
+        store
+            .discard_all_unpublished_reliable_delivery_work()
+            .await
+            .unwrap();
+        store
+            .discard_all_unpublished_reliable_delivery_work()
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .discard_reliable_delivery_batch(staged_batch)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .load_reliable_delivery_work(published.metadata.message_id)
+                .await
+                .unwrap(),
+            Some(published)
+        );
+        store.close().await.unwrap();
+    });
+    std::fs::remove_file(path).expect("test database should be removed");
+}
+
 /// Check that an empty read session exhausts the cursor in one fill.
 fn assert_empty_delivery_metadata_page(store: &SqliteReplicationStore) {
     let mut empty_session = wait_for_store_future(store.begin_read_session())
@@ -738,7 +1124,7 @@ fn failed_reliable_delivery_metadata_page_clears_output_and_releases_on_drop() {
     );
 }
 
-/// Build one stored sender-work record for metadata page tests.
+/// Build one sender-work record for store tests.
 fn reliable_delivery_work(message_id: u128) -> StoredReliableDeliveryWork {
     StoredReliableDeliveryWork {
         metadata: StoredReliableDeliveryWorkMetadata {

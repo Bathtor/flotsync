@@ -1,0 +1,15 @@
+id = "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a"
+ref = "flotsync-p13.5"
+title = "Reliably distribute membership replacements"
+body = """
+T5 of flotsync-p13. Stage each continuing-member proposal and added-member invitation before local acceptance. Preserve existing predecessor and activation checkpoints. Resume locally initiated pending activation, publish after successor installation and reuse T4 completion. Never fan out remotely accepted work. Test scopes, incoming proposals and listener ordering.
+
+T5. Membership replacement, local activation recovery and incoming proposal handling, 450–700 LOC. Depends on T4."""
+status = "open"
+type = "task"
+priority = 2
+blocked_by = ["01a2ad1b-ba45-71b3-bfc0-d477df403037"]
+blocks = ["01a2ad1b-bab1-7561-9b56-f36c12ad4563"]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.308407Z"
+updated_at = "2026-12-25T12:31:38.836515Z"

@@ -2,14 +2,81 @@ id = "01a2a216-e511-74d3-9944-a130ae23b173"
 ref = "flotsync-p13"
 title = "Confirm reliable delivery persistence and recover partially submitted group setup"
 body = """
-Reliable delivery persists individual messages before transport, but callers cannot tell which submissions have been persisted. After a crash or shutdown, only some recipient messages may be available for retry. This affects group creation and membership replacement, including proposals for continuing members and invitations for new members.
+## Objective and agreed order
 
-Define persistence confirmation separately from peer acknowledgement. Decide how to ensure atomic persistence across recipients or record sufficient per-recipient progress to safely retry missing submissions. Account for failure before the first submission, after a subset persists, after all persist but before confirmation, and between group commit and delivery handoff. Cover restart, duplicate avoidance and existing delivery retries. Once that contract is in place, address reinitiating outstanding setup on restart, including locally resumed pending activation. Verify with deterministic interruption tests. See flotsync-b6lc, flotsync-hb4 and flotsync-5du."""
-status = "open"
+Recover locally initiated group creation and membership replacement across shutdown, crash and lost replies. Reliable delivery owns sealing, staging, publication and transport retries. Replication owns the group lifecycle and enough original setup data to repeat distribution. The components communicate by typed messages and never inspect each other's storage. See flotsync-b6lc, flotsync-hb4 and flotsync-5du.
+
+Stage all remote submissions → commit the local group as Distributing → publish → commit Open and clear pending distribution together. The group is already active at the first group commit. The final transaction only completes local distribution bookkeeping and enables writes. Published confirms persistent responsibility for every submission. It says nothing about transmission, peer acknowledgement, listener decisions or eventual acceptance.
+
+At-least-once submission is deliberate. After an ambiguous outcome, repeat the entire original logical dispatch. Do not rerun creation or membership selection. No distributed commit, per-recipient replication progress, transaction outcome queries, or permanent submission history. Keep ordinary single-recipient Submit for unrelated callers.
+
+## Delivery protocol
+
+A. Obtain an opaque staging handle. Stage exactly one ordinary reliable submission per request and confirm it after sealing and storing that envelope. The runtime walks recipients incrementally, reuses shared payload buffers and waits for each confirmation before submitting the next. Neither side collects a batch of submissions or sealed envelopes in memory. All individual confirmations together authorise the caller to commit locally. Only Publish releases the whole batch. Stage never schedules transport. On rejection discard partial work and report the failure before any local change. No remote recipients means no delivery work and no reason to delay Open.
+
+B. Publish consumes the handle. Only published envelopes enter ordinary reliable work, with their original per-attempt IDs, timestamps and sealed bytes. Acknowledge after persistence, independently of routes, transport slots and peer replies. Preserve existing exact-byte retries, acknowledgement cleanup, scheduler bounds and startup loading. Never overwrite unrelated live work on ID collision. Reconcile a store commit with uncertain outcome before retrying promotion or scheduling, including a crash after promotion but before live registration. Repeated or stale handle use must never publish another batch.
+
+C. Allow discard before publication. Clean up on explicit cancellation, failed staging, lost stage reply, abandoned handle and restart. Invalidate handles across component lifetimes. Dropping an application observer must leave accepted work running. Never expire a batch silently while its caller can still publish. No open database transaction or borrowed connection across an actor round trip. Avoid deadlock with Kompact block_on by using direct promise replies or a resumable state machine, including shutdown. Keep one wait independent of peer availability.
+
+## Replication lifecycle and recovery
+
+D. Add Distributing, distinct from ReadOnly, which identifies a predecessor with an accepted successor and final versions. Persist and project the state consistently across store, runtime, API, summaries, catch-up, broadcast and listener views. Reads are allowed. Reject local writes and local membership changes until Open. Ignore incoming changes to the distributing group until Open. Defer incoming replacement proposals by withholding processing acknowledgement. Completion must only transition the matching pending group and must never reopen a closed group.
+
+E. Persist a replication-owned description of the original setup in the same transaction that first makes local recovery obligatory. Keep the original ordered identities and member key references, bootstrap bundle selection, encrypted group secret, schema, resolved name, optional message and creation or replacement identity. For replacements preserve the predecessor cut, original initial snapshot and continuing/added classification or equivalent immutable inputs. Reuse existing material and pending records where possible. Do not persist a plaintext group key or raw setup payload containing one. Do not call fresh setup generation on resume, reselect members, or derive initial rows from the current successor. Validate missing or inconsistent state explicitly.
+
+F. Creation prepares the invitation with an empty initial snapshot and stages it for every remote member. Commit the new group and distribution data atomically, install its live state, publish, then atomically open it and clear distribution data. Refresh live state. Pre-commit rejection leaves no group. On uncertain commit reconcile from storage before acting. A failed installation after commit must leave a recoverable group.
+
+G. Replacement stages delivery before the existing local acceptance transaction makes the predecessor read-only. Continuing members get predecessor-scoped proposals, added members get successor-scoped invitations with replacement context. Exclude self and removed members. Record local origin and replay inputs with accepted pending activation. Preserve the existing two local checkpoints. The activation transaction closes the predecessor, installs the successor as Distributing and transfers responsibility from pending activation to pending distribution atomically. Publish only after confirmed activation and installation. Open as for creation. A resumed locally initiated activation must stage again before activating. Remotely accepted proposals and invitations must never cause outgoing fan-out.
+
+H. On startup distinguish locally pending activation, active Distributing groups, and Open groups. Resume each once per attempt, avoiding a double scan of newly resumed work. Re-stage from original inputs when the handle is gone. Allow fresh reliable message IDs for a fresh attempt. Once Published is known, retry a failed final local commit without republishing while that knowledge is available. If outcome is lost, consult local state and repeat only outstanding distributions. Existing published work continues ordinary retries independently. Handle transient errors while running with bounded retry/backoff and one attempt per group. Avoid blocking unrelated work, listener initialisation or shutdown indefinitely.
+
+I. Preserve eager API behaviour and actionable creation/replacement checkpoints. Distinguish failure before local change, uncertain commit, accepted pending activation, active but distributing, uncertain opening and open with listener failure. Include known IDs and recovery advice, including lost replies. Do not advise creating or replacing again after local commitment. Preserve listener ordering relative to publication and existing read-token, provider and restart reconciliation guarantees. A listener failure must not undo publication or restart completed distribution. Update public docs, error classifications and affected callers/tests.
+
+## Agreed design details
+
+J1. Prefer a delivery-owned SQLite staging table excluded from startup retry scans, with cleanup of abandoned unpublished batches and a single transactional promotion to ordinary work. This bounds memory and avoids partial publication without requiring it for correctness. Stage is disposable across restart. Compare with incremental promotion if transaction size or backend complexity is excessive.
+
+J2. Prefer keeping the original replacement snapshot until Open, reusing the accepted proposal data where practical. Reconstruction from the closed predecessor is an optimisation only after proving the exact cut, row correspondence and original metadata can always be reproduced. Preserve the original bundle choice even when configuration changes.
+
+J3. Open before the normal introduction/replacement listener callback and successful API reply. Ignore incoming changes while Distributing. Serialise the normal opening and listener callback before processing further updates. Verify restart reconciliation, including a crash before notification. Check that missed best-effort broadcasts are recovered by catch-up. Do not advance local versions for ignored updates.
+
+J4. Defer incoming proposals for a Distributing predecessor until Open. Drop the processed handle without completing it so reliable delivery can retry. Keep publication confirmations and peer acknowledgements for outbound work flowing.
+
+J5. Accept possible repeated listener prompts or reconsideration of a previously rejected invitation on resubmission. Verify active invitation and accepted replacement replays preserve group identity and avoid duplicate activation. No exactly-once listener guarantee. Document permanent post-commit distribution failures as unresolved, including changes in key availability after restart. Leave the group visibly pending and report the failure. No automatic rollback, silent success or new remediation policy in this task.
+
+## Deterministic validation
+
+K. Interrupt before and during staging, after FullyStaged, before and after each local commit, after replacement acceptance before activation, after activation before Publish, during promotion, after persistence before scheduling or confirmation, after Published before Open, and after Open before listener completion. Include definite rollback, ambiguous commit, lost replies, shutdown and real SQLite reopen. Assert no pre-publication sends, no lost obligations, no abandoned staging leaks, no writes while distributing and no fresh submissions after Open.
+
+L. Cover empty, single and mixed recipient sets, unavailable routes, retryable store errors, initial permanent sealing refusal, concurrent ordinary traffic and bounded large snapshots. Exercise acknowledgement and deletion before sender restart, repeated restart, original setup identity and scopes, listener failures, remote updates during distribution, incoming proposals and remotely accepted activation. Verify persistence confirmation with peers offline. Use deterministic barriers and the socket broker where applicable.
+
+## Agreed review-sized split
+
+Estimates include tests and documentation. Each slice is tracked as a child issue.
+
+T1. flotsync-p13.1 — Delivery storage, batch lifecycle and atomic promotion, 350–550 LOC.
+T2. flotsync-p13.2 — Individual Stage requests, batch Publish, scheduling and confirmation, 350–550 LOC. Depends on T1.
+T3. flotsync-p13.3 — Replication lifecycle, persisted setup inputs and replay construction, 450–700 LOC. Independent of T1/T2.
+T4. flotsync-p13.4 — Creation, shared distribution recovery, API and listener handling, 400–650 LOC. Depends on T2/T3.
+T5. flotsync-p13.5 — Membership replacement, local activation recovery and incoming proposal handling, 450–700 LOC. Depends on T4.
+T6. flotsync-p13.6 — Cross-component interruption and restart matrix, 300–500 LOC. Depends on T4/T5. Include focused tests in each earlier slice.
+
+Total estimate is 2,300–3,650 LOC. Agree the detailed plan for each child before implementation."""
+status = "in-progress"
+status_reason = "plan agreed"
 type = "task"
 priority = 2
+assignee = "codex"
+children = [
+    "01a2ad1b-b9a3-74c3-8e71-a294e493ecaf",
+    "01a2ad1b-b9d9-7172-87e5-94deb3ad58b0",
+    "01a2ad1b-ba0e-7b12-8779-b69f220d79da",
+    "01a2ad1b-ba45-71b3-bfc0-d477df403037",
+    "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a",
+    "01a2ad1b-bab1-7561-9b56-f36c12ad4563",
+]
 created_at = "2026-12-23T08:48:59.153599Z"
-updated_at = "2026-12-23T08:49:15.949196Z"
+updated_at = "2026-12-25T12:31:38.994371Z"
 
 [[links]]
 target = "01a20920-3ffe-79f1-aa1d-a2969769aa9f"

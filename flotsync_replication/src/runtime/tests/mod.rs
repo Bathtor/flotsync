@@ -182,6 +182,8 @@ use crate::{
     },
     delivery::{
         contracts::{
+            ReliableDeliveryBatchId,
+            ReliableDeliveryPublishError,
             ReliableDeliveryReadSession,
             ReliableDeliveryStore,
             StoredReliableDeliveryWork,
@@ -853,6 +855,36 @@ where
         message_id: MessageId,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         self.inner.remove_reliable_delivery_work(message_id)
+    }
+
+    fn stage_reliable_delivery_work(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        work: StoredReliableDeliveryWork,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner.stage_reliable_delivery_work(batch, work)
+    }
+
+    fn publish_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        expected_count: u64,
+    ) -> BoxFuture<'_, Result<(), ReliableDeliveryPublishError>> {
+        self.inner
+            .publish_reliable_delivery_batch(batch, expected_count)
+    }
+
+    fn discard_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        self.inner.discard_reliable_delivery_batch(batch)
+    }
+
+    fn discard_all_unpublished_reliable_delivery_work(
+        &self,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner.discard_all_unpublished_reliable_delivery_work()
     }
 }
 

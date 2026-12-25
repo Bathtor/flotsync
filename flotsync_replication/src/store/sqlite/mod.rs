@@ -74,6 +74,10 @@ use crate::{
         },
     },
     delivery::contracts::{
+        CommitUncertainSnafu,
+        NotCommittedSnafu,
+        ReliableDeliveryBatchId,
+        ReliableDeliveryPublishError,
         ReliableDeliveryReadSession,
         ReliableDeliveryStore,
         StoredReliableDeliveryWork,
@@ -400,12 +404,7 @@ impl ReliableDeliveryStore for SqliteReplicationStore {
     ) -> BoxFuture<'_, Result<Option<StoredReliableDeliveryWork>, StoreError>> {
         let pool = &self.pool;
         async move {
-            pool.ensure_open()?;
-            let mut connection = pool
-                .connections
-                .acquire()
-                .await
-                .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+            let mut connection = pool.acquire_connection().await?;
             load_reliable_delivery_work(&mut connection, message_id).await
         }
         .boxed()
@@ -417,12 +416,7 @@ impl ReliableDeliveryStore for SqliteReplicationStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let pool = &self.pool;
         async move {
-            pool.ensure_open()?;
-            let mut connection = pool
-                .connections
-                .acquire()
-                .await
-                .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+            let mut connection = pool.acquire_connection().await?;
             store_reliable_delivery_work(&mut connection, &work).await
         }
         .boxed()
@@ -434,13 +428,74 @@ impl ReliableDeliveryStore for SqliteReplicationStore {
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         let pool = &self.pool;
         async move {
-            pool.ensure_open()?;
-            let mut connection = pool
-                .connections
-                .acquire()
-                .await
-                .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+            let mut connection = pool.acquire_connection().await?;
             remove_reliable_delivery_work(&mut connection, message_id).await
+        }
+        .boxed()
+    }
+
+    fn stage_reliable_delivery_work(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        work: StoredReliableDeliveryWork,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            let mut connection = self.pool.acquire_connection().await?;
+            reliable_delivery::stage_reliable_delivery_work(&mut connection, batch, &work).await
+        }
+        .boxed()
+    }
+
+    fn publish_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        expected_count: u64,
+    ) -> BoxFuture<'_, Result<(), ReliableDeliveryPublishError>> {
+        async move {
+            self.pool.ensure_open().context(NotCommittedSnafu)?;
+            let mut transaction = self
+                .pool
+                .connections
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .context(SQLX_BEGIN_TRANSACTION_SNAFU)
+                .map_err(StoreError::from)
+                .context(NotCommittedSnafu)?;
+            // Dropping the transaction on error makes SQLx queue a rollback.
+            reliable_delivery::promote_reliable_delivery_batch(
+                &mut transaction,
+                batch,
+                expected_count,
+            )
+            .await
+            .context(NotCommittedSnafu)?;
+            transaction
+                .commit()
+                .await
+                .context(SQLX_COMMIT_TRANSACTION_SNAFU)
+                .map_err(StoreError::from)
+                .context(CommitUncertainSnafu)
+        }
+        .boxed()
+    }
+
+    fn discard_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        async move {
+            let mut connection = self.pool.acquire_connection().await?;
+            reliable_delivery::discard_reliable_delivery_batch(&mut connection, batch).await
+        }
+        .boxed()
+    }
+
+    fn discard_all_unpublished_reliable_delivery_work(
+        &self,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            let mut connection = self.pool.acquire_connection().await?;
+            reliable_delivery::discard_all_unpublished_reliable_delivery_work(&mut connection).await
         }
         .boxed()
     }
@@ -575,6 +630,17 @@ impl SqliteStorePool {
     fn ensure_open(&self) -> Result<(), StoreError> {
         ensure!(self.state() == SqliteStoreState::Open, ClosedSnafu);
         Ok(())
+    }
+
+    /// Acquire a connection for an operation on an open store.
+    async fn acquire_connection(&self) -> Result<sqlx::pool::PoolConnection<Sqlite>, StoreError> {
+        self.ensure_open()?;
+        let connection = self
+            .connections
+            .acquire()
+            .await
+            .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+        Ok(connection)
     }
 
     /// Load and decode the state value written only by this type.
@@ -1284,6 +1350,16 @@ CREATE TABLE IF NOT EXISTS reliable_delivery_work (
     recipient TEXT NOT NULL,
     first_submitted_at TEXT NOT NULL,
     encoded_envelope BLOB NOT NULL
+);
+",
+    "
+CREATE TABLE IF NOT EXISTS staged_reliable_delivery_work (
+    batch_id INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    first_submitted_at TEXT NOT NULL,
+    encoded_envelope BLOB NOT NULL,
+    PRIMARY KEY (batch_id, message_id)
 );
 ",
     "
