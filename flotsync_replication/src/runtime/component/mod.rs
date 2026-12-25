@@ -3582,13 +3582,13 @@ impl ReplicationRuntimeComponent {
         }))
     }
 
+    /// Completes the peer summary read before admitting another runtime operation.
     fn handle_observed_summary(&mut self, summary: Summary) -> HandlerResult {
-        // Summary catch-up is advisory: it reads a store snapshot and sends
-        // catch-up notifications, but it does not mutate runtime component
-        // state. Running it asynchronously can at worst produce stale
-        // best-effort ranges, which the catch-up manager de-duplicates against
-        // later availability observations.
-        self.spawn_local(move |async_self| async move {
+        // A blocking update suspends this component's spawned tasks. If a
+        // spawned summary read holds SQLite locks that the update needs, the
+        // update waits for a read that cannot resume. Complete the read in the
+        // blocking turn so its transaction ends before an update can start.
+        Handled::block_on(self, async move |async_self| {
             let store = async_self.store.clone();
             let local_member = async_self.local_member.clone();
             if let Some(observation) = Self::inspect_summary_catch_up(store, local_member, summary)
@@ -3604,8 +3604,7 @@ impl ReplicationRuntimeComponent {
                 // The summary refers to a group this runtime no longer hosts.
             }
             Handled::OK
-        });
-        Handled::OK
+        })
     }
 
     /// Create a local group, initiate its invitations and await its introduction to the listener.

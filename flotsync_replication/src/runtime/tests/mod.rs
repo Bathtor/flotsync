@@ -236,7 +236,7 @@ use flotsync_security::{
 };
 use flotsync_utils::BoxFuture;
 use futures_util::FutureExt;
-use kompact::prelude::{KFuture, KPromise, promise};
+use kompact::prelude::{Fulfillable as _, KFuture, KPromise, promise};
 use snafu::ResultExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -354,6 +354,45 @@ pub(super) struct ReplicationUpdateLoadRequest {
     pub(super) limit: Option<NonZeroUsize>,
 }
 
+/// This pause lets the test hold a read operation at a defined boundary.
+struct PendingTestCompletion {
+    /// Signals that the operation has reached the controlled boundary.
+    entered: mpsc::Sender<()>,
+    /// The operation awaits this outside control mutexes until the test releases the gate.
+    release: KFuture<()>,
+}
+
+/// This gate releases the operation even if a test assertion unwinds.
+struct TestCompletionGate {
+    /// Signals that the operation has reached its completion boundary.
+    entered: mpsc::Receiver<()>,
+    /// Holds the release promise until cleanup takes it to resume the operation.
+    release: Option<KPromise<()>>,
+}
+
+impl TestCompletionGate {
+    /// Wait for the operation to reach the pause, with the usual test timeout.
+    fn wait_until_entered(&self) {
+        self.entered
+            .recv_timeout(TEST_WAIT_TIMEOUT)
+            .expect("operation should reach its gated completion boundary");
+    }
+
+    /// Allow the paused operation to complete before awaiting its result or shutdown.
+    fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for TestCompletionGate {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            // A failed operation may already have dropped the receiver; cleanup must not panic.
+            let _released = release.fulfil(());
+        }
+    }
+}
+
 struct RuntimeFixture<S> {
     local_member: MemberIdentity,
     runtime: Arc<ReplicationRuntime>,
@@ -412,6 +451,31 @@ enum CommitReplyFault {
     Activation,
 }
 
+/// Tracks when a read-only update-ID scan is paused and writes must be rejected.
+#[derive(Default)]
+enum UpdateIdReadPause {
+    /// All reads and writes proceed normally.
+    #[default]
+    Disabled,
+    /// The next read-only update-ID scan owns this completion pause.
+    Waiting(PendingTestCompletion),
+    /// A scan holds its transaction at the pause. Overlapping writes report a test fault.
+    Paused,
+}
+
+/// Clears an active update-ID scan pause when the wait completes or is cancelled.
+struct UpdateIdReadPauseGuard<'a> {
+    /// Holds the store controls for the duration of the active pause.
+    control: &'a Mutex<FailingStoreControlState>,
+}
+
+impl Drop for UpdateIdReadPauseGuard<'_> {
+    fn drop(&mut self) {
+        FailingStoreTransaction::lock_control(self.control).update_id_read_pause =
+            UpdateIdReadPause::Disabled;
+    }
+}
+
 /// Shared failure controls consulted by the store and its delegated transactions.
 #[derive(Default)]
 struct FailingStoreControlState {
@@ -454,6 +518,8 @@ struct FailingStoreControlState {
     loaded_groups_override: Option<Vec<ReplicationGroupRecord>>,
     /// Report an absent record on the next lookup of this group.
     hide_next_group_lookup: Option<GroupId>,
+    /// Records a scheduled or active read-only update-ID scan pause.
+    update_id_read_pause: UpdateIdReadPause,
 }
 
 /// Test-only store wrapper that can fail selected future writes while
@@ -481,6 +547,25 @@ impl<S> FailingStore<S> {
             inner,
             hide_local_private_keys: false,
             control: Arc::new(Mutex::new(FailingStoreControlState::default())),
+        }
+    }
+
+    /// Pauses the next read-only update-ID scan and rejects writes while it waits.
+    fn gate_next_update_id_read(&self) -> TestCompletionGate {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_future) = promise();
+        let mut control = Self::lock_control(&self.control);
+        assert!(matches!(
+            control.update_id_read_pause,
+            UpdateIdReadPause::Disabled
+        ));
+        control.update_id_read_pause = UpdateIdReadPause::Waiting(PendingTestCompletion {
+            entered: entered_tx,
+            release: release_future,
+        });
+        TestCompletionGate {
+            entered,
+            release: Some(release),
         }
     }
 
@@ -660,6 +745,16 @@ where
         let control = self.control.clone();
         let hide_local_private_keys = self.hide_local_private_keys;
         async move {
+            let read_paused = matches!(
+                Self::lock_control(&control).update_id_read_pause,
+                UpdateIdReadPause::Paused
+            );
+            if read_paused {
+                let source = std::io::Error::other("write attempted while summary read is paused");
+                return Err::<Box<dyn ReplicationStoreTransaction>, _>(source)
+                    .boxed()
+                    .context(STORE_EXTERNAL_UNCLASSIFIED_SNAFU);
+            }
             let inner = inner.begin_transaction().await?;
             Ok(Box::new(FailingStoreTransaction {
                 standalone_transaction_id: StoreTransactionId::new_random(),
@@ -1213,10 +1308,39 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
         cursor: &'call mut PageCursor<ReplicationUpdatesQuery<'query>>,
         batch: &'call mut dyn PageBatch<Input = OwnedPageBatchInput<UpdateId>, Metadata = ()>,
     ) -> BoxFuture<'call, Result<(), PageError>> {
-        self.inner
-            .as_mut()
-            .expect("failing store transaction must remain open during delegated reads")
-            .load_replication_update_ids_into(cursor, batch)
+        async move {
+            let pause = if matches!(self.inner, Some(FailingStoreTransactionInner::Read(_))) {
+                let mut control = Self::lock_control(&self.control);
+                match std::mem::replace(
+                    &mut control.update_id_read_pause,
+                    UpdateIdReadPause::Paused,
+                ) {
+                    UpdateIdReadPause::Waiting(pause) => Some(pause),
+                    state => {
+                        control.update_id_read_pause = state;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(pause) = pause {
+                let _guard = UpdateIdReadPauseGuard {
+                    control: &self.control,
+                };
+                let _entered = pause.entered.send(());
+                pause
+                    .release
+                    .await
+                    .expect("test should release the read pause");
+            }
+            self.inner
+                .as_mut()
+                .expect("failing store transaction must remain open during delegated reads")
+                .load_replication_update_ids_into(cursor, batch)
+                .await
+        }
+        .boxed()
     }
 
     fn scan_dataset_rows_into<'call, 'query: 'call>(
@@ -2485,6 +2609,36 @@ fn pending_dependencies_load_once_before_causal_scheduling() {
         read_versions: VersionVector::initial(member_count).with_version_at(1, 2),
     };
     assert_scheduled_mismatch_diagnostics(&store, group_id, &scheduled, &actual_read_versions);
+}
+
+#[test]
+fn cancelled_update_id_read_clears_active_pause() {
+    let sqlite_owner = sqlite_store(bob_member());
+    let store = FailingStore::new(sqlite_owner.clone());
+    let mut transaction =
+        wait_for_test_reply(store.begin_read_transaction()).expect("read should start");
+    let gate = store.gate_next_update_id_read();
+    let query =
+        ReplicationUpdatesQuery::new(GroupId(Uuid::from_u128(45)), ReplicationUpdateFilter::All);
+    let mut cursor = PageCursor::new(query);
+    let mut batch =
+        crate::api::VecPageBatch::<UpdateId, (), OwnedPageBatchInput<UpdateId>, _>::unlimited_with(
+            Ok::<_, flotsync_utils::BoxError>,
+        );
+
+    drop(transaction.load_replication_update_ids_into(&mut cursor, &mut batch));
+    assert!(matches!(
+        FailingStore::<SqliteReplicationStore>::lock_control(&store.control).update_id_read_pause,
+        UpdateIdReadPause::Waiting(_)
+    ));
+    let mut scan = transaction.load_replication_update_ids_into(&mut cursor, &mut batch);
+    let mut context = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+    assert!(scan.as_mut().poll(&mut context).is_pending());
+    gate.wait_until_entered();
+    drop(scan);
+    wait_for_test_reply(transaction.release()).expect("read should release");
+    let write = wait_for_test_reply(store.begin_transaction()).expect("write should start");
+    wait_for_test_reply(write.commit()).expect("write should commit");
 }
 
 #[test]
