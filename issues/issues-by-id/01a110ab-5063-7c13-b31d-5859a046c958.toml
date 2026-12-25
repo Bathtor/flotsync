@@ -25,14 +25,15 @@ P03. Use --publish only for a verified prepared release, with no regeneration or
 P04. Use normal Cargo package verification without an offline workaround. Verify exact generated filenames, packaged dependencies and library and message API tests in isolation. Keep local rehearsal and registry checks distinct. Cover validation errors, cleanup and simulated publication without live registry writes.
 P05. Export verified archives on request. Linux rehearses main pushes, verifies prepared release pushes and published tags without Buf, and passes archives to a checkout-free standalone consumer with no Buf or shared cache. Preserve downstream provenance checks, SQLite and protobuf tests. No rehearsal on PRs.
 P06. Split Nushell scripts into named documented helpers, including dependency checks and lookup-registry-entry. Keep a short checklist in root RELEASING.md with no README link. Cover rehearsal, preparation, downstream CI and publication with prerequisites and outcomes. Explain recovery from incomplete releases, interrupted uploads, yanks and checksum conflicts. Leave optional verification and export at the end. Omit implementation and CI fixture details. Preserve development builds. No changes to the caller’s branch, index or files. No live release during implementation."""
-status = "in-progress"
-status_reason = "in review"
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 3
 assignee = "Codex"
 parent = "01a10696-f564-7c42-80c9-4fe0acf4f1dc"
 created_at = "2026-10-06T10:03:45.123603Z"
-updated_at = "2026-12-24T12:44:29.785658Z"
+updated_at = "2026-12-25T09:47:24.677893Z"
+closed_at = "2026-12-25T09:47:24.677893Z"
 
 [[comments]]
 id = "01a2a757-f809-7a33-b058-0b315a695602"
@@ -51,3 +52,9 @@ id = "01a2a7f6-4d00-70e3-bae9-650c44b50117"
 author = "Codex"
 body = "If Cargo reports no hash listed for a local dependency while verifying a workspace package, check for --offline or CARGO_NET_OFFLINE first. A minimal two-library workspace with one versioned path dependency reproduced this offline on Cargo 1.96.0, 1.100.1 and 1.102.0-nightly. Normal online verification passed on stable and nightly. Use normal verification with registry access."
 created_at = "2026-12-24T12:11:06.368876Z"
+
+[[comments]]
+id = "01a2ac99-1a85-7463-856c-d4ad492a8785"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-25T09:47:24.677893Z"
