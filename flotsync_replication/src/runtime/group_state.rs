@@ -198,13 +198,18 @@ impl SharedGroupState {
 
     /// Load the application-facing view current at this instant.
     pub(super) fn application_snapshot(&self) -> Arc<dyn ReplicationGroupSnapshot> {
+        self.runtime_snapshot()
+    }
+
+    /// Load one snapshot for runtime operations that need both membership and lifecycle.
+    pub(super) fn runtime_snapshot(&self) -> Arc<RuntimeGroupStateSnapshot> {
         self.current.load_full()
     }
 }
 
 impl SharedGroupMemberships for SharedGroupState {
     fn snapshot(&self) -> Arc<dyn GroupMemberships> {
-        self.current.load_full()
+        self.runtime_snapshot()
     }
 }
 

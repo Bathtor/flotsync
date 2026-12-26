@@ -145,10 +145,20 @@ pub(super) struct ValidatedInboundGroupSetup {
 pub(super) enum MigrationProposalArrival {
     /// The old group is open and may collect this undecided candidate.
     Candidate,
+    /// The old group is distributing and the proposal must be retried after it opens.
+    DeferredWhileDistributing,
     /// The proposal exactly replays the already accepted successor and cut.
     AcceptedReplay,
     /// A different direction was accepted, so this proposal is terminally processed and rejected.
     RejectedConflict,
+}
+
+/// Tells reliable delivery whether the runtime finished processing pending-group work.
+pub(super) enum PendingGroupDeliveryOutcome {
+    /// The delivery can be acknowledged because processing finished.
+    Processed,
+    /// The delivery must be retried because the predecessor is still distributing.
+    DeferredWhileDistributing,
 }
 
 /// Changes prepared by processing a pending group decision.

@@ -11,11 +11,22 @@ use crate::{
         GroupMigrationPolicy,
         security::PermittedKeySelectionFailure,
     },
+    codecs::messages::{MigrationProposalMessage, RuntimeMessage},
+    delivery::{
+        contracts::{ReliableDeliveryPort, ReliableDeliveryPortIndication},
+        reliable_delivery::{
+            ReliableDeliveryDeliver,
+            ReliableMessageEnvelope,
+            ReliableMessageHeader,
+        },
+        shared::{MessageId, PlaintextPayload, ReliableMessageScope},
+    },
     runtime::ReplicationRuntimeMessage,
 };
 use flotsync_core::membership::GroupMembersError;
-use flotsync_utils::FutureResult;
-use kompact::prelude::{ActorRefFactory, Fulfillable};
+use flotsync_messages::proto::EncodeProto as _;
+use flotsync_utils::{FutureResult, KClaimablePromise};
+use kompact::prelude::{ActorRefFactory, CoreContainer as _, Fulfillable, LockingRequireRef as _};
 use std::collections::HashMap;
 
 const CREATE_GROUP_CLASSIFICATION: ErrorClassification =
@@ -2276,6 +2287,93 @@ fn active_group_invitation_replay_refreshes_metadata_without_reopening_decision(
             .group_name(),
         Some("")
     );
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+}
+
+#[test]
+fn reliable_migration_proposal_can_retry_after_distributing_predecessor_opens() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    let alice = alice_member();
+    let bob = bob_member();
+    let old_group_id = GroupId(Uuid::from_u128(60_125));
+    let new_group_id = GroupId(Uuid::from_u128(60_126));
+    let members = GroupMembers::from_ordered_members([alice.clone(), bob.clone()])
+        .expect("members should build");
+    let store = sqlite_store(bob.clone());
+    provision_test_security(store.as_ref(), &bob, [alice.clone()]);
+    persist_group_membership_for_member(store.as_ref(), old_group_id, members.ordered_members(), 1);
+    persist_group_lifecycle(
+        store.as_ref(),
+        &old_group_id,
+        ReplicationGroupLifecycle::Distributing,
+    );
+    let listener = Arc::new(ListenerStub::default());
+    let runtime = load_runtime(runtime_builder(
+        app_bob_id(),
+        store.clone(),
+        listener.clone(),
+    ));
+    let proposal = MigrationProposal {
+        migration_id: MigrationId {
+            old_group_id,
+            new_group_id,
+        },
+        final_versions: load_persisted_group(store.as_ref(), old_group_id).version_vector,
+        proposed_members: members.ordered_members(),
+        group_schema: GroupSchema::default(),
+        initial_snapshot: InitialSnapshot::Empty,
+        group_name: None,
+        message: None,
+    };
+    let setup = prepare_group_setup_for_members(new_group_id, &alice, &members);
+    let message = RuntimeMessage::MigrationProposal(
+        MigrationProposalMessage::try_new(proposal, setup).expect("proposal should encode"),
+    );
+    let envelope = ReliableMessageEnvelope {
+        header: ReliableMessageHeader {
+            sender: alice,
+            recipient: bob,
+            message_id: MessageId(Uuid::new_v4()),
+            scope: ReliableMessageScope::Group {
+                group_id: old_group_id,
+            },
+        },
+        payload: PlaintextPayload {
+            bytes: message.encode_proto_to_bytes(),
+        },
+    };
+    let component = runtime.runtime_component_for_test();
+    let inbound = component.required_ref();
+    let deliver = || {
+        let (processed, future) = KClaimablePromise::create_pair();
+        component.system().trigger_i::<ReliableDeliveryPort>(
+            ReliableDeliveryPortIndication::Deliver(ReliableDeliveryDeliver {
+                envelope: envelope.clone(),
+                processed,
+            }),
+            &inbound,
+        );
+        future
+    };
+    assert!(
+        wait_for_test_reply(deliver()).is_err(),
+        "distributing predecessor should drop the processed handle"
+    );
+    assert_eq!(load_pending_group_decisions(store.as_ref()), []);
+    assert_eq!(load_pending_group_activations(store.as_ref()), []);
+    assert!(listener.take_pending_group_events().is_empty());
+    assert_eq!(load_persisted_groups(store.as_ref()).len(), 1);
+
+    persist_group_lifecycle(
+        store.as_ref(),
+        &old_group_id,
+        ReplicationGroupLifecycle::Open,
+    );
+    runtime
+        .install_group_for_test(old_group_id, members)
+        .expect("runtime should publish the open state");
+    wait_for_test_reply(deliver()).expect("the same proposal should be acknowledged after opening");
+    assert_live_group_lifecycle(&runtime, new_group_id, &ReplicationGroupLifecycle::Open);
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
 }
 

@@ -2093,6 +2093,69 @@ fn sqlite_store_roundtrips_replication_group_lifecycle() {
 }
 
 #[test]
+fn sqlite_rejects_migration_fields_on_distributing_group() {
+    let store = in_memory_store(local_member());
+    let group_id = GroupId(Uuid::from_u128(110));
+    let mut group = sample_group(group_id);
+    group.lifecycle = ReplicationGroupLifecycle::Distributing;
+    wait_for_store_future(async {
+        let mut transaction = store.begin_transaction().await.unwrap();
+        transaction
+            .insert_replication_group(group.clone())
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let mut connection = store.pool.connections.acquire().await.unwrap();
+        let successor_group_id = GroupId(Uuid::from_u128(111));
+        let final_versions = encode_stored_version_vector(&group.version_vector);
+        let update = |successor, versions| {
+            sqlx::query("UPDATE replication_groups SET successor_group_id = ?1, final_versions = ?2 WHERE group_id = ?3")
+                .bind(successor)
+                .bind(versions)
+                .bind(group_id.to_string())
+        };
+        for (successor, versions) in [
+            (Some(successor_group_id.to_string()), None),
+            (None, Some(final_versions.clone())),
+            (Some(successor_group_id.to_string()), Some(final_versions)),
+        ] {
+            let error = update(successor, versions)
+                .execute(&mut *connection)
+                .await
+                .unwrap_err();
+            assert_matches!(error, sqlx::Error::Database(error) if error.kind() == sqlx::error::ErrorKind::CheckViolation);
+        }
+
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        update(Some(successor_group_id.to_string()), None)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+
+        let mut transaction = store.begin_read_transaction().await.unwrap();
+        let error = transaction
+            .load_replication_group(&group_id)
+            .await
+            .unwrap_err();
+        assert_sqlite_store_error(&error, |error| {
+            matches!(error, SqliteStoreError::InvalidStoredObject { object: "replication group lifecycle", source }
+                if matches!(source.downcast_ref::<StoredGroupLifecycleError>(),
+                    Some(StoredGroupLifecycleError::UnexpectedMigrationData { raw }) if raw == GROUP_LIFECYCLE_DISTRIBUTING_SQL))
+        });
+        transaction.release().await.unwrap();
+    });
+}
+
+#[test]
 fn sqlite_store_refreshes_compatible_group_metadata() {
     let store = in_memory_store(local_member());
     let group_id = GroupId(Uuid::from_u128(101));
@@ -2491,6 +2554,9 @@ fn sqlite_store_loads_only_writable_group_versions_without_ordering() {
     let read_only_group_id = GroupId(Uuid::from_u128(10_011));
     let writable_group_id = GroupId(Uuid::from_u128(10_012));
     let successor_group_id = GroupId(Uuid::from_u128(10_013));
+    let distributing_group_id = GroupId(Uuid::from_u128(10_014));
+    let mut distributing_group = sample_group(distributing_group_id);
+    distributing_group.lifecycle = ReplicationGroupLifecycle::Distributing;
     let read_only_group = sample_group(read_only_group_id);
     let final_versions = read_only_group.version_vector.clone();
     let mut writable_group = sample_group(writable_group_id);
@@ -2503,6 +2569,8 @@ fn sqlite_store_loads_only_writable_group_versions_without_ordering() {
         .expect("read-only group should store while open");
     wait_for_store_future(transaction.insert_replication_group(writable_group))
         .expect("writable group should store");
+    wait_for_store_future(transaction.insert_replication_group(distributing_group.clone()))
+        .expect("distributing group should store");
     wait_for_store_future(transaction.update_replication_group_lifecycle(
         &read_only_group_id,
         ReplicationGroupLifecycle::ReadOnly {
@@ -2515,6 +2583,11 @@ fn sqlite_store_loads_only_writable_group_versions_without_ordering() {
 
     let mut transaction =
         wait_for_store_future(store.begin_read_transaction()).expect("transaction should start");
+    assert_eq!(
+        wait_for_store_future(transaction.load_replication_group(&distributing_group_id))
+            .expect("distributing group should load"),
+        Some(distributing_group),
+    );
     let group_versions =
         wait_for_store_future(transaction.load_writable_replication_group_versions())
             .expect("writable group versions should load")

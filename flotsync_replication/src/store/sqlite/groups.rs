@@ -170,7 +170,8 @@ WHERE active.lifecycle = ",
     for (index, row) in rows.into_iter().enumerate() {
         let successor_group_id = row.get::<Option<String>, _>("successor_group_id");
         let final_versions = row.get::<Option<Vec<u8>>, _>("final_versions");
-        validate_open_group_lifecycle_fields(
+        validate_absent_group_migration_fields(
+            GROUP_LIFECYCLE_OPEN_SQL,
             successor_group_id.as_deref(),
             final_versions.as_deref(),
         )

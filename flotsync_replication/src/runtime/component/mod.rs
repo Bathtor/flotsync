@@ -43,7 +43,7 @@ use super::{
         group_setup_error,
         inbound,
     },
-    group_state::SharedGroupState,
+    group_state::{RuntimeGroupStateSnapshot, SharedGroupState},
     in_memory::{
         LoadedGroupMeta,
         PendingUpdateSet,
@@ -63,7 +63,7 @@ use super::{
     summary_request_manager::{SummaryRequestManagerMessage, validate_summary_membership},
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::test_support::{test_group_key, test_public_member_keys};
+use crate::test_support::{test_group_key, test_group_member_keys};
 use crate::{
     MAX_VERSION_VALUE,
     api::{
@@ -121,6 +121,8 @@ use crate::{
         ReplicationGroupLifecycle,
         ReplicationGroupMaterialRecord,
         ReplicationGroupRecord,
+        ReplicationGroupSnapshot,
+        ReplicationGroupView,
         ReplicationStore,
         ReplicationStoreReadTransaction,
         ReplicationStoreTransaction,
@@ -235,6 +237,7 @@ use group_work::{
     MigrationProposalArrival,
     PendingGroupActivationOutcome,
     PendingGroupDecisionOutcome,
+    PendingGroupDeliveryOutcome,
     PreparedCreatedGroup,
     PreparedGroupSetup,
     PreparedMembershipDispatch,
@@ -751,7 +754,7 @@ impl ReplicationRuntimeComponent {
         Ok(ranges)
     }
 
-    /// Clamp producer ranges to the immutable replay cut of a non-open group.
+    /// Clamp producer ranges to the immutable replay cut if the group has accepted a successor.
     fn bound_update_ranges(
         lifecycle: &ReplicationGroupLifecycle,
         ranges: Vec<UpdateRangeMessage>,
@@ -1164,6 +1167,27 @@ impl ReplicationRuntimeComponent {
             });
     }
 
+    /// Publish committed group state and tell the summary manager which groups just opened.
+    fn publish_group_state(&self, next_group_state: RuntimeGroupStateSnapshot) {
+        let previous = self.group_memberships.application_snapshot();
+        let opened_groups = previous
+            .groups()
+            .filter(|group| matches!(group.lifecycle(), ReplicationGroupLifecycle::Distributing))
+            .map(ReplicationGroupView::group_id)
+            .filter(|group_id| {
+                next_group_state.group(group_id).is_some_and(|group| {
+                    matches!(group.lifecycle(), ReplicationGroupLifecycle::Open)
+                })
+            })
+            .collect_vec();
+        // The summary manager reads the published lifecycle before submitting requests.
+        self.group_memberships.replace(next_group_state);
+        for group_id in opened_groups {
+            self.summary_request_manager
+                .tell(SummaryRequestManagerMessage::GroupOpened { group_id });
+        }
+    }
+
     async fn load_summary_versions_from_store(
         store: Arc<dyn ReplicationStore>,
         group_id: GroupId,
@@ -1251,7 +1275,7 @@ impl ReplicationRuntimeComponent {
             .commit()
             .await
             .context(CommitGroupSnafu { group_id })?;
-        self.group_memberships.replace(next_group_state);
+        self.publish_group_state(next_group_state);
         Ok(persisted_group)
     }
 
@@ -1521,7 +1545,7 @@ impl ReplicationRuntimeComponent {
             .commit()
             .await
             .context(DecisionContext::new(key, CommitStatus::Uncertain))?;
-        self.group_memberships.replace(next_group_state);
+        self.publish_group_state(next_group_state);
         if let PendingGroupDecisionOutcome::Activation(activation) = &outcome
             && let PendingGroupActivationRecord::MigrationProposal(proposal) = activation.as_ref()
         {
@@ -1926,7 +1950,7 @@ impl ReplicationRuntimeComponent {
             .commit()
             .await
             .with_context(|_| MembershipStoreContext::staging_commit(prepared.migration_id))?;
-        self.group_memberships.replace(next_group_state);
+        self.publish_group_state(next_group_state);
         self.notify_catch_up_finalised(
             prepared.migration_id.old_group_id,
             prepared.final_versions.clone(),
@@ -2031,7 +2055,7 @@ impl ReplicationRuntimeComponent {
             .commit()
             .await
             .context(activation::CommitSnafu { group_id })?;
-        self.group_memberships.replace(next_group_state);
+        self.publish_group_state(next_group_state);
         Ok(CommittedPendingGroupActivation {
             key,
             group_schema,
@@ -2454,12 +2478,18 @@ impl ReplicationRuntimeComponent {
         let processed = deliver.processed;
         Handled::block_on(self, async move |mut async_self| {
             let reply = async {
-                async_self
+                let outcome = async_self
                     .install_pending_group_delivery(record, group_setup, sender)
                     .await?;
-                processed
-                    .complete()
-                    .context(inbound::CompleteProcessedPromiseSnafu { group_id })
+                match outcome {
+                    PendingGroupDeliveryOutcome::Processed => processed
+                        .complete()
+                        .context(inbound::CompleteProcessedPromiseSnafu { group_id }),
+                    PendingGroupDeliveryOutcome::DeferredWhileDistributing => {
+                        drop(processed);
+                        Ok(())
+                    }
+                }
             }
             .await;
             if let Err(error) = reply {
@@ -2493,21 +2523,22 @@ impl ReplicationRuntimeComponent {
             .context(inbound::UnknownHostedGroupSnafu {
                 group_id: old_group_id,
             })?;
-        let schema_matches = old_group
-            .group_schema
-            .has_same_schema_definitions(&proposal.group_schema);
         let arrival = Self::classify_migration_proposal_lifecycle(&old_group.lifecycle, proposal);
         transaction
             .release()
             .await
             .context(inbound::StoreAccessSnafu)?;
-        ensure!(
-            schema_matches,
-            inbound::MigrationSchemaMismatchSnafu {
-                old_group_id,
-                new_group_id: proposal.migration_id.new_group_id,
-            }
-        );
+        if arrival != MigrationProposalArrival::DeferredWhileDistributing {
+            ensure!(
+                old_group
+                    .group_schema
+                    .has_same_schema_definitions(&proposal.group_schema),
+                inbound::MigrationSchemaMismatchSnafu {
+                    old_group_id,
+                    new_group_id: proposal.migration_id.new_group_id,
+                }
+            );
+        }
         Ok(arrival)
     }
 
@@ -2518,6 +2549,9 @@ impl ReplicationRuntimeComponent {
     ) -> MigrationProposalArrival {
         let new_group_id = proposal.migration_id.new_group_id;
         match lifecycle {
+            ReplicationGroupLifecycle::Distributing => {
+                MigrationProposalArrival::DeferredWhileDistributing
+            }
             ReplicationGroupLifecycle::Open => MigrationProposalArrival::Candidate,
             ReplicationGroupLifecycle::ReadOnly {
                 successor_group_id,
@@ -2729,7 +2763,7 @@ impl ReplicationRuntimeComponent {
             .await
             .context(inbound::StoreAccessSnafu)?;
         if let Some(next_group_state) = next_group_state {
-            self.group_memberships.replace(next_group_state);
+            self.publish_group_state(next_group_state);
         }
         if let PendingGroupActivationRecord::MigrationProposal(proposal) = &activation {
             self.notify_catch_up_finalised(
@@ -2777,7 +2811,7 @@ impl ReplicationRuntimeComponent {
                 .commit()
                 .await
                 .context(inbound::StoreAccessSnafu)?;
-            self.group_memberships.replace(next_group_state);
+            self.publish_group_state(next_group_state);
             return Ok(());
         }
 
@@ -2854,7 +2888,7 @@ impl ReplicationRuntimeComponent {
             .await
             .context(inbound::StoreAccessSnafu)?;
         if let Some(next_group_state) = next_group_state {
-            self.group_memberships.replace(next_group_state);
+            self.publish_group_state(next_group_state);
         }
         Ok(())
     }
@@ -2865,7 +2899,7 @@ impl ReplicationRuntimeComponent {
         record: PendingGroupDecisionRecord,
         group_setup: Arc<GroupSetupMessage>,
         sender: MemberIdentity,
-    ) -> Result<(), InboundDeliveryError> {
+    ) -> Result<PendingGroupDeliveryOutcome, InboundDeliveryError> {
         let migration_arrival = match &record {
             PendingGroupDecisionRecord::GroupInvitation(_) => None,
             PendingGroupDecisionRecord::MigrationProposal(proposal) => {
@@ -2876,11 +2910,14 @@ impl ReplicationRuntimeComponent {
         match migration_arrival {
             None | Some((_, MigrationProposalArrival::Candidate)) => {
                 self.install_pending_group_candidate(record, group_setup, sender)
-                    .await
+                    .await?;
             }
             Some((_, MigrationProposalArrival::AcceptedReplay)) => {
                 self.refresh_accepted_migration_replay(record, group_setup, sender)
-                    .await
+                    .await?;
+            }
+            Some((_, MigrationProposalArrival::DeferredWhileDistributing)) => {
+                return Ok(PendingGroupDeliveryOutcome::DeferredWhileDistributing);
             }
             Some((migration_id, MigrationProposalArrival::RejectedConflict)) => {
                 warn!(
@@ -2891,9 +2928,9 @@ impl ReplicationRuntimeComponent {
                 );
                 // Retrying cannot change the immutable accepted direction, so
                 // successful processing lets reliable delivery retire it.
-                Ok(())
             }
         }
+        Ok(PendingGroupDeliveryOutcome::Processed)
     }
 
     fn handle_reliable_delivery(
@@ -3043,6 +3080,13 @@ impl ReplicationRuntimeComponent {
             .context(inbound::StoreAccessSnafu)?;
         let persisted_group =
             persisted_group.context(inbound::UnknownHostedGroupSnafu { group_id })?;
+        if !persisted_group.lifecycle.accepts_inbound_replication() {
+            transaction
+                .commit()
+                .await
+                .context(inbound::StoreAccessSnafu)?;
+            return Ok(InboundUpdateOutcome::default());
+        }
         let lifecycle = persisted_group.lifecycle.clone();
         let local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
@@ -3062,11 +3106,7 @@ impl ReplicationRuntimeComponent {
                 .commit()
                 .await
                 .context(inbound::StoreAccessSnafu)?;
-            return Ok(InboundUpdateOutcome {
-                event_batches: ListenerDataChangeBatches::new(),
-                needed_ranges: Vec::new(),
-                observed_available: Vec::new(),
-            });
+            return Ok(InboundUpdateOutcome::default());
         }
         let incoming_available_range = UpdateRangeMessage::from(message.update_id);
         let needed_ranges = Self::missing_ranges_for_update_frontier(
@@ -3527,6 +3567,9 @@ impl ReplicationRuntimeComponent {
     }
 
     /// Inspect local progress after a peer summary and derive catch-up notifications.
+    ///
+    /// Returns `Some` for a group that accepts replication and `None` for a missing or
+    /// distributing group.
     async fn inspect_summary_catch_up(
         store: Arc<dyn ReplicationStore>,
         local_member: MemberIdentity,
@@ -3543,6 +3586,9 @@ impl ReplicationRuntimeComponent {
         else {
             return Ok(None);
         };
+        if !persisted_group.lifecycle.accepts_inbound_replication() {
+            return Ok(None);
+        }
         let mut pending_cursor = PageCursor::new(ReplicationUpdatesQuery::new(
             summary.group_id,
             ReplicationUpdateFilter::PendingApply,
@@ -3601,7 +3647,7 @@ impl ReplicationRuntimeComponent {
                 );
                 async_self.notify_catch_up_needed(observation.group_id, observation.needed_ranges);
             } else {
-                // The summary refers to a group this runtime no longer hosts.
+                // The group is missing or still distributing.
             }
             Handled::OK
         })
@@ -3797,16 +3843,7 @@ impl ReplicationRuntimeComponent {
                 return Handled::OK;
             }
         };
-        let member_keys = members
-            .ordered_members()
-            .into_iter()
-            .map(|member_id| MemberKeyId {
-                fingerprint: test_public_member_keys(&member_id).fingerprint(),
-                member_id,
-            })
-            .collect::<Vec<_>>();
-        let member_keys = GroupMemberKeys::from_ordered_member_keys(member_keys)
-            .expect("test install group members were already validated");
+        let member_keys = test_group_member_keys(members.ordered_members());
         let group_schema = GroupSchema::new(
             self.group_memberships
                 .application_schemas()
@@ -3908,7 +3945,8 @@ impl ReplicationRuntimeComponent {
                         "test pending group activation failed after commit",
                     );
                 }
-                reply => reply,
+                // This helper reports processing errors. Acknowledgement tests use the port.
+                reply => reply.map(|_outcome| ()),
             };
             let _ = promise.fulfil(reply);
             Handled::OK

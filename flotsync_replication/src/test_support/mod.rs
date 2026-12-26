@@ -15,6 +15,7 @@ use crate::{
         DatasetSchema,
         EncryptedLocalMemberPrivateKeys,
         EncryptedStoreSecret,
+        GroupMemberKeys,
         GroupReadToken,
         GroupSchema,
         ListenerError,
@@ -22,6 +23,7 @@ use crate::{
         LoadError,
         LocalIdentityProvisioningStore,
         LocalMemberPrivateKeysRecord,
+        MemberKeyId,
         MemberKeyTrustEvidenceKind,
         MemberKeyTrustEvidenceRecord,
         MemberPublicKeysRecord,
@@ -1172,6 +1174,23 @@ pub fn test_public_member_keys(member: &MemberIdentity) -> PublicMemberKeys {
     let generated = member_key_bundles_from_seed(member.clone(), &seed);
     public_member_keys_from_public_bundle(&generated.public_bundle, member.clone())
         .expect("test public keys should parse")
+}
+
+/// Build the deterministic key reference for one test member identity.
+pub(crate) fn test_member_key_id(member_id: MemberIdentity) -> MemberKeyId {
+    let fingerprint = test_public_member_keys(&member_id).fingerprint();
+    MemberKeyId {
+        member_id,
+        fingerprint,
+    }
+}
+
+/// Build exact test key references in the supplied canonical member order.
+pub(crate) fn test_group_member_keys(
+    members: impl IntoIterator<Item = MemberIdentity>,
+) -> GroupMemberKeys {
+    GroupMemberKeys::from_ordered_member_keys(members.into_iter().map(test_member_key_id))
+        .expect("test group members should build")
 }
 
 /// Build a deterministic test group key from the full group id.

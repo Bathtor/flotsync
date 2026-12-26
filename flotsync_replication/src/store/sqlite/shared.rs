@@ -4,10 +4,13 @@ use super::*;
 
 #[derive(Debug, Snafu)]
 pub(super) enum StoredGroupLifecycleError {
-    /// Open groups must not carry accepted migration data.
-    #[snafu(display("Open replication group unexpectedly stored migration data."))]
-    OpenWithMigrationData,
-    /// Non-open groups require both the accepted successor and immutable cut.
+    /// The group stored accepted migration data with an incompatible lifecycle.
+    #[snafu(display("Replication group lifecycle '{raw}' unexpectedly stored migration data."))]
+    UnexpectedMigrationData {
+        /// Identifies the lifecycle label stored alongside the migration data.
+        raw: String,
+    },
+    /// The group stored a lifecycle that requires both the accepted successor and immutable cut.
     #[snafu(display(
         "Replication group lifecycle '{raw}' did not store required field '{field}'."
     ))]
@@ -260,13 +263,14 @@ pub(super) fn replication_group_lifecycle_sql_label(
     lifecycle: &ReplicationGroupLifecycle,
 ) -> &'static str {
     match lifecycle {
+        ReplicationGroupLifecycle::Distributing => GROUP_LIFECYCLE_DISTRIBUTING_SQL,
         ReplicationGroupLifecycle::Open => GROUP_LIFECYCLE_OPEN_SQL,
         ReplicationGroupLifecycle::ReadOnly { .. } => GROUP_LIFECYCLE_READ_ONLY_SQL,
         ReplicationGroupLifecycle::Closed { .. } => GROUP_LIFECYCLE_CLOSED_SQL,
     }
 }
 
-/// Require one migration-specific column for a non-open lifecycle row.
+/// Require one migration-specific column for a group that has accepted a successor.
 pub(super) fn required_stored_group_lifecycle_field<T>(
     value: Option<T>,
     raw: &str,
@@ -280,14 +284,15 @@ pub(super) fn required_stored_group_lifecycle_field<T>(
         .map_err(|source| invalid_stored_object("replication group lifecycle", source))
 }
 
-/// Ensure an open lifecycle row does not carry migration-only columns.
-pub(super) fn validate_open_group_lifecycle_fields(
+/// Ensure that only groups with an accepted successor carry migration-specific columns.
+pub(super) fn validate_absent_group_migration_fields(
+    raw: &str,
     successor_group_id: Option<&str>,
     final_versions: Option<&[u8]>,
 ) -> Result<(), StoredGroupLifecycleError> {
     ensure!(
         successor_group_id.is_none() && final_versions.is_none(),
-        OpenWithMigrationDataSnafu
+        UnexpectedMigrationDataSnafu { raw }
     );
     Ok(())
 }
@@ -301,15 +306,20 @@ pub(super) fn decode_replication_group_lifecycle(
     let successor_group_id = row.get::<Option<String>, _>("successor_group_id");
     let final_versions = row.get::<Option<Vec<u8>>, _>("final_versions");
     match raw.as_str() {
-        GROUP_LIFECYCLE_OPEN_SQL => {
-            validate_open_group_lifecycle_fields(
+        GROUP_LIFECYCLE_DISTRIBUTING_SQL | GROUP_LIFECYCLE_OPEN_SQL => {
+            validate_absent_group_migration_fields(
+                &raw,
                 successor_group_id.as_deref(),
                 final_versions.as_deref(),
             )
             .map_err(|source| invalid_stored_object("replication group lifecycle", source))?;
-            Ok(ReplicationGroupLifecycle::Open)
+            if raw == GROUP_LIFECYCLE_DISTRIBUTING_SQL {
+                Ok(ReplicationGroupLifecycle::Distributing)
+            } else {
+                Ok(ReplicationGroupLifecycle::Open)
+            }
         }
-        GROUP_LIFECYCLE_READ_ONLY_SQL => {
+        GROUP_LIFECYCLE_READ_ONLY_SQL | GROUP_LIFECYCLE_CLOSED_SQL => {
             let successor_group_id = required_stored_group_lifecycle_field(
                 successor_group_id,
                 &raw,
@@ -319,25 +329,17 @@ pub(super) fn decode_replication_group_lifecycle(
             let final_versions =
                 required_stored_group_lifecycle_field(final_versions, &raw, "final_versions")?;
             let final_versions = decode_stored_version_vector(&final_versions, member_count)?;
-            Ok(ReplicationGroupLifecycle::ReadOnly {
-                successor_group_id,
-                final_versions,
-            })
-        }
-        GROUP_LIFECYCLE_CLOSED_SQL => {
-            let successor_group_id = required_stored_group_lifecycle_field(
-                successor_group_id,
-                &raw,
-                "successor_group_id",
-            )?;
-            let successor_group_id = decode_group_id(&successor_group_id)?;
-            let final_versions =
-                required_stored_group_lifecycle_field(final_versions, &raw, "final_versions")?;
-            let final_versions = decode_stored_version_vector(&final_versions, member_count)?;
-            Ok(ReplicationGroupLifecycle::Closed {
-                successor_group_id,
-                final_versions,
-            })
+            if raw == GROUP_LIFECYCLE_READ_ONLY_SQL {
+                Ok(ReplicationGroupLifecycle::ReadOnly {
+                    successor_group_id,
+                    final_versions,
+                })
+            } else {
+                Ok(ReplicationGroupLifecycle::Closed {
+                    successor_group_id,
+                    final_versions,
+                })
+            }
         }
         _ => Err(invalid_stored_object(
             "replication group lifecycle",

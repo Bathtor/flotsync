@@ -1202,6 +1202,7 @@ type SqliteStoreTransaction = sqlx::Transaction<'static, Sqlite>;
 type OwnedNoMetadataPageBatch<'a, Record> =
     dyn PageBatch<Input = OwnedPageBatchInput<Record>, Metadata = ()> + 'a;
 
+const GROUP_LIFECYCLE_DISTRIBUTING_SQL: &str = "distributing";
 const GROUP_LIFECYCLE_OPEN_SQL: &str = "open";
 const GROUP_LIFECYCLE_READ_ONLY_SQL: &str = "read_only";
 const GROUP_LIFECYCLE_CLOSED_SQL: &str = "closed";
@@ -1212,9 +1213,15 @@ const REPLICATION_GROUPS_SCHEMA_STATEMENT: &str = concat!(
     "\nCREATE TABLE IF NOT EXISTS replication_groups (\n",
     "    group_id TEXT PRIMARY KEY NOT NULL,\n",
     "    version_vector BLOB NOT NULL,\n",
-    "    lifecycle TEXT NOT NULL CHECK (lifecycle IN ('open', 'read_only', 'closed')),\n",
+    "    lifecycle TEXT NOT NULL,\n",
     "    successor_group_id TEXT,\n",
     "    final_versions BLOB,\n",
+    "    CHECK (\n",
+    "        (lifecycle IN ('distributing', 'open')\n",
+    "            AND successor_group_id IS NULL AND final_versions IS NULL)\n",
+    "        OR (lifecycle IN ('read_only', 'closed')\n",
+    "            AND successor_group_id IS NOT NULL AND final_versions IS NOT NULL)\n",
+    "    ),\n",
     "    FOREIGN KEY (group_id) REFERENCES replication_group_material(group_id) ON DELETE CASCADE\n",
     ");\n",
 );

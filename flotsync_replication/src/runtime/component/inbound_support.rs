@@ -10,7 +10,8 @@ pub(super) enum InboundUpdateOrigin {
     Forwarder { sender: MemberIdentity },
 }
 
-/// Result of processing one inbound update.
+/// Result of processing one inbound update. The default describes an ignored update.
+#[derive(Default)]
 pub(super) struct InboundUpdateOutcome {
     /// Listener batches produced by updates that became newly applicable.
     pub(super) event_batches: ListenerDataChangeBatches,

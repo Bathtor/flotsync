@@ -1,0 +1,27 @@
+id = "01a2b20d-cffd-7602-8341-ee82e4df803c"
+ref = "flotsync-p13.3.1"
+title = "Enforce distributing group access and resume catch-up on opening"
+body = """
+Introduce fieldless ReplicationGroupLifecycle::Distributing. Persist as distributing in SQLite with no successor or final versions. Reject malformed combinations. Project it in snapshots and runtime state. Allow reads and requested summaries, prohibit local writes and replacement. Ignore individual and batched inbound updates before changing rows or versions, emitting events or scheduling ranges. Preserve bounded catch-up for ReadOnly and Closed and normal traffic for unrelated groups.
+
+Defer a proposal whose predecessor is distributing with an explicit outcome. Drop the processed handle without completing it so reliable delivery retries. Do not install pending work, notify policy or report a conflict. Preserve other replay and conflict outcomes.
+
+Skip internal summary synchronisation while distributing. On transition to Open explicitly start fresh synchronisation for already reachable peers. No stale request may suppress it. Provide a reusable opening hook for .4. Keep scheduling decisions visible in Kompact handlers.
+
+Test SQLite round trips, constraints and writable filtering, readable and blocked operations, individual and batch drops, deferred acknowledgement and retry after opening, and actual catch-up with a continuously connected peer. Use test setup for the transition. Distribution records, reconstruction and production orchestration follow separately. Estimate 250–400 LOC including tests."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 2
+assignee = "codex"
+blocks = ["01a2b20d-d035-7102-b528-53516c275b7c"]
+parent = "01a2ad1b-ba0e-7b12-8779-b69f220d79da"
+created_at = "2026-12-26T11:12:59.389125Z"
+updated_at = "2026-12-26T11:43:24.472106Z"
+closed_at = "2026-12-26T11:43:24.472106Z"
+
+[[comments]]
+id = "01a2b229-a938-7cf3-80a7-47fac48268db"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-26T11:43:24.472106Z"

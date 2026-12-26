@@ -735,6 +735,126 @@ fn migrated_group_updates_follow_read_only_and_closed_application_visibility() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "A single sequence distinguishes dropped input while distributing from catch-up after opening."
+)]
+fn distributing_group_ignores_updates_and_catches_up_when_it_opens() {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    let alice = alice_member();
+    let bob = bob_member();
+    let group_id = GroupId(Uuid::from_u128(50_704));
+    let dataset_id = docs_dataset_id();
+    let members = GroupMembers::from_ordered_members([alice.clone(), bob.clone()])
+        .expect("group should build");
+    let alice_fixture =
+        load_runtime_fixture(app_alice_id(), alice.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let alice_runtime = &alice_fixture.runtime;
+    provision_test_security(alice_fixture.store.as_ref(), &alice, [bob.clone()]);
+    alice_runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("source group should install");
+
+    let bob_store = sqlite_store(bob.clone());
+    provision_test_security(bob_store.as_ref(), &bob, [alice.clone()]);
+    let security = load_test_runtime_security(bob_store.clone(), &bob);
+    let initial_versions = VersionVector::initial(NonZeroUsize::new(2).unwrap());
+    persist_group_in_store(
+        bob_store.as_ref(),
+        ReplicationGroupRecord {
+            group_id,
+            member_keys: test_group_member_keys(members.ordered_members()),
+            local_member_index: MemberIndex::new(1),
+            group_schema: docs_group_schema(),
+            version_vector: initial_versions.clone(),
+            lifecycle: ReplicationGroupLifecycle::Distributing,
+            security_material: security
+                .seal_group_secret(group_id.0, &test_group_key(group_id))
+                .expect("test group secret should seal"),
+            ..Default::default()
+        },
+    );
+    let listener = Arc::new(ListenerStub::default());
+    let bob_runtime = load_runtime(
+        runtime_builder(app_bob_id(), bob_store.clone(), listener.clone())
+            .application_schemas(&TITLE_APPLICATION_SCHEMAS),
+    );
+    publish_direct_peer_routes(alice_runtime, &alice, &bob_runtime, &bob);
+    assert!(bob_runtime.knows_direct_peer_route_for_test(&alice));
+    let summary = wait_for_test_reply(bob_runtime.request_summary(SummaryRequest {
+        group_id,
+        target: alice.clone(),
+    }))
+    .expect("distributing group should permit an application summary from a peer");
+    assert_eq!(summary.has_versions, initial_versions);
+
+    // Seed Alice's log and catch-up manager without broadcasting the update on the live path.
+    let (row_id, update, second) =
+        consecutive_title_update_messages(group_id, dataset_id.clone(), 50_705);
+    let update_id = update.update_id;
+    alice_runtime
+        .apply_update_batch_for_test(
+            alice.clone(),
+            UpdateBatchMessage {
+                group_id,
+                updates: vec![update.clone()],
+            },
+        )
+        .expect("source update should persist");
+    bob_runtime
+        .apply_update_for_test(alice.clone(), update.clone())
+        .expect("individual update should be ignored");
+    let second_id = second.update_id;
+    bob_runtime
+        .apply_update_batch_for_test(
+            alice.clone(),
+            UpdateBatchMessage {
+                group_id,
+                updates: vec![update, second],
+            },
+        )
+        .expect("catch-up batch should be ignored");
+
+    assert_eq!(
+        load_persisted_group(bob_store.as_ref(), group_id).version_vector,
+        initial_versions
+    );
+    assert!(load_persisted_update(bob_store.as_ref(), group_id, update_id).is_none());
+    assert!(load_persisted_update(bob_store.as_ref(), group_id, second_id).is_none());
+    let rows =
+        load_persisted_row_slice(bob_store.as_ref(), group_id, &dataset_id, [row_id.row_key]);
+    assert!(loaded_state_row(&rows, &row_id.row_key).is_none());
+    assert_eq!(listener.captured_data_changes(), []);
+
+    persist_group_lifecycle(
+        bob_store.as_ref(),
+        &group_id,
+        ReplicationGroupLifecycle::Open,
+    );
+    bob_runtime
+        .install_group_for_test(group_id, members)
+        .expect("runtime should publish the open state");
+    listener.wait_for_data_change_count(1);
+    assert!(bob_runtime.knows_direct_peer_route_for_test(&alice));
+    let persisted = load_persisted_group(bob_store.as_ref(), group_id);
+    assert_eq!(
+        persisted.version_vector,
+        initial_versions.with_update_applied(update_id)
+    );
+    assert_eq!(
+        listener.captured_data_changes(),
+        vec![CapturedDataChange {
+            rows: vec![CapturedRowChange::Upsert {
+                row_id,
+                title: "first".to_owned()
+            }],
+        }]
+    );
+    wait_for_test_reply(bob_runtime.shutdown()).expect("target runtime should shut down");
+}
+
+#[test]
 fn duplicate_update_batch_delivery_is_ignored() {
     let alice_member = alice_member();
     let bob_member = bob_member();

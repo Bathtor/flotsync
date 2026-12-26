@@ -1099,10 +1099,10 @@ pub enum ChangeGroupMembershipFailure {
         /// This identifies the requested predecessor.
         group_id: GroupId,
     },
-    /// The predecessor is read-only or closed.
-    #[snafu(display("Group {group_id} no longer accepts membership changes."))]
+    /// The predecessor is distributing its setup, read-only, or closed.
+    #[snafu(display("Group {group_id} does not currently accept membership changes."))]
     GroupNotWritable {
-        /// This identifies the predecessor that already has an accepted direction.
+        /// This identifies the predecessor requested for replacement.
         group_id: GroupId,
     },
     /// The requested change would remove the local member.
@@ -1896,6 +1896,10 @@ impl Eq for GroupMemberKeys {}
 /// Application-access lifecycle for one hosted replication group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicationGroupLifecycle {
+    /// The group can be read while the runtime distributes its setup to other members.
+    /// Local publication and membership replacement are disabled. The runtime ignores inbound
+    /// updates during distribution and starts catch-up for missed updates when the group opens.
+    Distributing,
     /// The group accepts application reads, writes, and membership changes.
     Open,
     /// Local writes are disabled while accepted migration activation completes.
@@ -1930,25 +1934,25 @@ impl ReplicationGroupLifecycle {
     /// Return whether newly applied remote rows should reach the listener.
     #[must_use]
     pub const fn emits_data_changes(&self) -> bool {
-        self.is_readable()
+        matches!(self, Self::Open | Self::ReadOnly { .. })
     }
 
-    /// Return the immutable migration cut for a non-open group.
+    /// Return the immutable migration cut if the group has accepted a successor.
     #[must_use]
     pub const fn final_versions(&self) -> Option<&VersionVector> {
         match self {
-            Self::Open => None,
+            Self::Distributing | Self::Open => None,
             Self::ReadOnly { final_versions, .. } | Self::Closed { final_versions, .. } => {
                 Some(final_versions)
             }
         }
     }
 
-    /// Return the accepted successor for a non-open group.
+    /// Return the successor if the group has accepted one.
     #[must_use]
     pub const fn successor_group_id(&self) -> Option<GroupId> {
         match self {
-            Self::Open => None,
+            Self::Distributing | Self::Open => None,
             Self::ReadOnly {
                 successor_group_id, ..
             }
@@ -1965,6 +1969,11 @@ impl ReplicationGroupLifecycle {
             Some(final_versions) => versions.greatest_lower_bound(final_versions),
             None => versions.clone(),
         }
+    }
+
+    /// Return whether the group can process inbound updates and use peer summaries for catch-up.
+    pub(crate) const fn accepts_inbound_replication(&self) -> bool {
+        !matches!(self, Self::Distributing)
     }
 }
 
