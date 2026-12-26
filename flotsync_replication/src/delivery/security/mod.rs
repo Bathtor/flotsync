@@ -11,6 +11,7 @@ use crate::{
         MemberKeyId,
         MemberPublicKeysRecord,
         PermissionDenialReason,
+        ReplicationGroupMaterialRecord,
         StoreError,
         StoreSecretKeyId,
         security::{
@@ -34,7 +35,13 @@ use crate::{
     security_store::{MemberPublicKeyLoadPolicy, SecurityStore, SecurityStoreError},
 };
 use bytes::Bytes;
-use flotsync_core::{GroupId, MemberIdentity, member::TrieMap, membership::GroupMembers};
+use flotsync_core::{
+    GroupId,
+    MemberIdentity,
+    MemberIndex,
+    member::TrieMap,
+    membership::GroupMembers,
+};
 use flotsync_routes::route_establishment::DiscoveryKeyMaterialStatus;
 use flotsync_security::{
     FrameSignature,
@@ -110,6 +117,19 @@ pub(crate) enum DeliverySecurityError {
         "Inbound setup key for group {group_id} does not match the stored group key."
     ))]
     GroupSetupKeyMismatch { group_id: GroupId },
+    #[snafu(display(
+        "Group {group_id} local member index {local_member_index:?} does not identify provisioned member {local_member}."
+    ))]
+    InvalidGroupSetupLocalMember {
+        group_id: GroupId,
+        local_member_index: MemberIndex,
+        local_member: MemberIdentity,
+    },
+    #[snafu(display("Failed to build recovered group setup for group {group_id}: {source}"))]
+    BuildGroupSetup {
+        group_id: GroupId,
+        source: RuntimeMessageError,
+    },
     #[snafu(display("Reliable delivery cannot send a message from {member_id} to itself."))]
     ReliableSelfMessage { member_id: MemberIdentity },
     #[snafu(display(
@@ -267,8 +287,10 @@ impl DeliverySecurityError {
             Self::MissingLocalPrivateKeys { .. } => false,
             // Missing group-security state requires provisioning or data repair.
             Self::MissingGroupSecurity { .. } => false,
-            // A replayed setup key mismatch is a permanent conflict for that payload.
-            Self::GroupSetupKeyMismatch { .. } => false,
+            // Setup key, member binding and wire construction mismatches require corrected inputs.
+            Self::GroupSetupKeyMismatch { .. }
+            | Self::InvalidGroupSetupLocalMember { .. }
+            | Self::BuildGroupSetup { .. } => false,
             // Reliable self-send is a caller bug.
             Self::ReliableSelfMessage { .. } => false,
             // Sender/recipient mismatches are local routing or authenticity violations.
@@ -327,6 +349,8 @@ impl ErrorClassificationSource for DeliverySecurityError {
             Self::MissingLocalPrivateKeys { .. }
             | Self::MissingGroupSecurity { .. }
             | Self::GroupSetupKeyMismatch { .. }
+            | Self::InvalidGroupSetupLocalMember { .. }
+            | Self::BuildGroupSetup { .. }
             | Self::ReliableSelfMessage { .. }
             | Self::UnexpectedReliableSender { .. }
             | Self::UnexpectedReliableRecipient { .. }

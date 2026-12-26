@@ -87,30 +87,12 @@ impl PreparedGroupSetup {
 
 /// Locally prepared membership migration before outbound reliable messages are sent.
 pub(super) struct PreparedMembershipMigration {
-    pub(super) migration_id: MigrationId,
-    pub(super) final_versions: VersionVector,
-    pub(super) group_schema: GroupSchema,
-    pub(super) initial_snapshot: InitialSnapshot,
+    /// This is the original proposal used to encode dispatch and stage local activation.
+    pub(super) proposal: MigrationProposal,
+    /// This supplies the successor key material for storage and dispatch.
     pub(super) prepared_setup: PreparedGroupSetup,
-    /// Sparse proposed-member indices for newly added recipients.
-    pub(super) added_member_indices: RoaringBitmap,
-    pub(super) group_name: Option<String>,
-    pub(super) message: Option<String>,
-}
-
-/// Proposed member set plus recipient classifications for a membership change.
-pub(super) struct ProposedMembershipChange {
-    pub(super) proposed_members: GroupMembers,
-    pub(super) added_member_indices: RoaringBitmap,
-}
-
-/// Encoded migration payloads and sparse recipient classes ready for fan-out.
-pub(super) struct PreparedMembershipDispatch {
-    pub(super) migration_id: MigrationId,
-    pub(super) group_setup: Arc<GroupSetupMessage>,
-    pub(super) migration_payload: bytes::Bytes,
-    pub(super) invitation_payload: bytes::Bytes,
-    pub(super) added_member_indices: RoaringBitmap,
+    /// These are the predecessor members used to classify proposal and invitation recipients.
+    pub(super) predecessor_members: GroupMembers,
 }
 
 /// Result of activating accepted group work into externally readable row state.

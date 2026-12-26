@@ -160,10 +160,7 @@ use crate::{
     },
     codecs::messages::{
         BootstrapMemberKeyMessage,
-        GroupInvitationMessage,
-        GroupSetupKey,
         GroupSetupMessage,
-        MigrationProposalMessage,
         RuntimeMessage,
         RuntimeMessageDecodeContext,
         SummaryMessage,
@@ -182,14 +179,9 @@ use crate::{
             ReliableDeliveryPortRequest,
         },
         group_broadcast::{GroupBroadcastDeliver, GroupMessageHeader},
-        reliable_delivery::{
-            ReliableDeliveryDeliver,
-            ReliableDeliverySubmit,
-            ReliableMessageEnvelope,
-            ReliableMessageHeader,
-        },
+        reliable_delivery::ReliableDeliveryDeliver,
         security::DeliverySecurity,
-        shared::{DeliveryClass, MessageId, PlaintextPayload, ReliableMessageScope},
+        shared::{DeliveryClass, ReliableMessageScope},
     },
 };
 use flotsync_core::{
@@ -202,7 +194,7 @@ use flotsync_core::{
 #[cfg(any(test, feature = "test-support"))]
 use flotsync_data_types::schema::datamodel::SchemaSource;
 use flotsync_messages::proto::{DecodeProtoViewWith, EncodeProto};
-use flotsync_security::{GROUP_CIPHER_SUITE_CHACHA20_POLY1305, PublicKeyBundle};
+use flotsync_security::PublicKeyBundle;
 use flotsync_utils::{
     BoxError,
     BoxFuture,
@@ -214,7 +206,6 @@ use flotsync_utils::{
 use futures_util::FutureExt;
 use itertools::Itertools;
 use kompact::prelude::*;
-use roaring::RoaringBitmap;
 use smallvec::{SmallVec, smallvec};
 use snafu::prelude::*;
 use std::{
@@ -223,14 +214,17 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
+#[cfg(test)]
 use uuid::Uuid;
 
 mod activation_provider;
+mod group_dispatch;
 mod group_work;
 mod inbound_support;
 mod listeners;
 
 use activation_provider::StoreActivationRowProvider;
+use group_dispatch::{PreparedGroupDispatch, PreparedReplacementDispatch, group_submission};
 use group_work::{
     CommittedPendingGroupActivation,
     ComponentBackedPendingGroupResponder,
@@ -241,9 +235,7 @@ use group_work::{
     PendingGroupDeliveryOutcome,
     PreparedCreatedGroup,
     PreparedGroupSetup,
-    PreparedMembershipDispatch,
     PreparedMembershipMigration,
-    ProposedMembershipChange,
     ValidatedInboundGroupSetup,
     creator_first_member_order,
 };
@@ -1574,132 +1566,19 @@ impl ReplicationRuntimeComponent {
         message: &RuntimeMessage,
     ) {
         let payload = message.encode_proto_to_bytes();
-        self.submit_reliable_runtime_payload(recipient, message.group_id(), payload);
-    }
-
-    /// Submit one already encoded runtime payload through reliable delivery.
-    fn submit_reliable_runtime_payload(
-        &mut self,
-        recipient: MemberIdentity,
-        scope_group_id: GroupId,
-        payload: bytes::Bytes,
-    ) {
+        let submission =
+            group_submission(&self.local_member, recipient, message.group_id(), payload);
         self.reliable_delivery
-            .trigger(ReliableDeliveryPortRequest::Submit(
-                ReliableDeliverySubmit {
-                    envelope: ReliableMessageEnvelope::<PlaintextPayload> {
-                        header: ReliableMessageHeader {
-                            sender: self.local_member.clone(),
-                            recipient,
-                            message_id: MessageId(Uuid::new_v4()),
-                            scope: ReliableMessageScope::Group {
-                                group_id: scope_group_id,
-                            },
-                        },
-                        payload: PlaintextPayload { bytes: payload },
-                    },
-                },
-            ));
+            .trigger(ReliableDeliveryPortRequest::Submit(submission));
     }
 
-    /// Fan one encoded creation invitation out to every remote target-group member.
-    fn submit_group_creation_invitation_messages(
-        &mut self,
-        group_id: GroupId,
-        group_setup: &GroupSetupMessage,
-        payload: &bytes::Bytes,
-    ) {
-        // The current fire-and-forget delivery port cannot confirm that every
-        // invitation was persisted before group creation returns. A crash can
-        // therefore leave a locally created group with only a subset of its
-        // remote bootstrap invitations recorded for delivery.
-        let local_member = self.local_member.clone();
-        for recipient in group_setup
-            .members()
-            .iter()
-            .filter(|member| *member != &local_member)
-            .cloned()
-        {
-            self.submit_reliable_runtime_payload(recipient, group_id, payload.clone());
-        }
-    }
-
-    /// Send old-group migration proposals and new-group invitations for one change.
-    fn submit_membership_migration_messages(&mut self, dispatch: &PreparedMembershipDispatch) {
-        // The current fire-and-forget delivery port cannot confirm that every
-        // bootstrap message was persisted before this fan-out returns. A crash
-        // can therefore leave only a subset of the migration dispatch recorded.
-        let proposed_members = dispatch.group_setup.members();
-        // Index zero is the local member. Dispatch classifies only remote
-        // recipients; every remote index absent from `added_member_indices`
-        // necessarily names a continuing old-group member.
-        for (member_index, recipient) in proposed_members.iter().enumerate().skip(1) {
-            let member_index = u32::try_from(member_index).expect("group member indices fit u32");
-            if dispatch.added_member_indices.contains(member_index) {
-                self.submit_reliable_runtime_payload(
-                    recipient.clone(),
-                    dispatch.migration_id.new_group_id,
-                    dispatch.invitation_payload.clone(),
-                );
-            } else {
-                self.submit_reliable_runtime_payload(
-                    recipient.clone(),
-                    dispatch.migration_id.old_group_id,
-                    dispatch.migration_payload.clone(),
-                );
-            }
-        }
-    }
-
-    /// Encode one proposal and one invitation before local activation consumes the snapshot.
-    fn prepare_membership_dispatch(
-        prepared: &PreparedMembershipMigration,
-    ) -> PreparedMembershipDispatch {
-        let proposal = Self::prepared_migration_proposal(prepared);
-        let proposed_members = proposal.proposed_members.clone();
-        let proposal_message = MigrationProposalMessage::try_new(
-            proposal,
-            Arc::clone(&prepared.prepared_setup.group_setup),
-        )
-        .expect("prepared proposal members match prepared group setup");
-        let migration_payload =
-            RuntimeMessage::MigrationProposal(proposal_message).encode_proto_to_bytes();
-
-        let invitation = GroupInvitation::new_migration(
-            prepared.migration_id,
-            proposed_members,
-            prepared.group_schema.clone(),
-            prepared.initial_snapshot.clone(),
-            prepared.group_name.clone(),
-            prepared.message.clone(),
-        );
-        let invitation_message = GroupInvitationMessage::try_new(
-            invitation,
-            Arc::clone(&prepared.prepared_setup.group_setup),
-        )
-        .expect("prepared invitation members match prepared group setup");
-        let invitation_payload =
-            RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
-
-        PreparedMembershipDispatch {
-            migration_id: prepared.migration_id,
-            group_setup: Arc::clone(&prepared.prepared_setup.group_setup),
-            migration_payload,
-            invitation_payload,
-            added_member_indices: prepared.added_member_indices.clone(),
-        }
-    }
-
-    /// Build the proposal used for reliable delivery and activation recovery.
-    fn prepared_migration_proposal(prepared: &PreparedMembershipMigration) -> MigrationProposal {
-        MigrationProposal {
-            migration_id: prepared.migration_id,
-            final_versions: prepared.final_versions.clone(),
-            proposed_members: prepared.prepared_setup.group_setup.members().to_vec(),
-            group_schema: prepared.group_schema.clone(),
-            initial_snapshot: prepared.initial_snapshot.clone(),
-            group_name: prepared.group_name.clone(),
-            message: prepared.message.clone(),
+    /// Submit the prepared group setup to every remote recipient.
+    fn submit_group_dispatch(&mut self, dispatch: &PreparedGroupDispatch) {
+        // The delivery port does not confirm that all submissions were persisted.
+        // A crash can leave only some of these submissions recorded for delivery.
+        for submission in dispatch.submissions() {
+            self.reliable_delivery
+                .trigger(ReliableDeliveryPortRequest::Submit(submission));
         }
     }
 
@@ -1756,22 +1635,20 @@ impl ReplicationRuntimeComponent {
             .public_keys_for_members(members)
             .await
             .context(group_setup_error::SecuritySnafu)?;
-        let inline_public_bundles = members.len() <= max_inline_public_key_bundles;
+        let inline_public_bundles = DeliverySecurity::should_inline_bootstrap_keys(
+            members.len(),
+            max_inline_public_key_bundles,
+        );
         let setup_member_keys = public_keys.map_values(|public_keys| {
-            if inline_public_bundles {
-                BootstrapMemberKeyMessage::from_public_keys(public_keys)
-            } else {
-                BootstrapMemberKeyMessage::from_fingerprint(public_keys.fingerprint())
-            }
+            BootstrapMemberKeyMessage::from_selected_key(public_keys, inline_public_bundles)
         });
         let security_material = security
             .seal_group_secret(group_id.0, &group_key)
             .context(group_setup_error::SecuritySnafu)?;
-        let group_setup = GroupSetupMessage::new(
+        let group_setup = GroupSetupMessage::from_group_key(
             members.ordered_members(),
             setup_member_keys,
-            GROUP_CIPHER_SUITE_CHACHA20_POLY1305,
-            GroupSetupKey::from_group_key(group_key),
+            group_key,
         )
         .context(group_setup_error::BuildGroupSetupSnafu)?;
         Ok(PreparedGroupSetup {
@@ -1780,14 +1657,13 @@ impl ReplicationRuntimeComponent {
         })
     }
 
-    /// Compute canonical proposed membership and outbound recipient classifications.
+    /// Compute canonical proposed membership, with the local initiator first.
     fn proposed_members_for_change(
         &self,
         current_members: &GroupMembers,
         req: &ChangeGroupMembershipRequest,
-    ) -> Result<ProposedMembershipChange, ChangeGroupMembershipFailure> {
-        let current_member_set = current_members.iter().collect::<HashSet<_>>();
-        let mut final_members = current_member_set.clone();
+    ) -> Result<GroupMembers, ChangeGroupMembershipFailure> {
+        let mut final_members = current_members.iter().collect::<HashSet<_>>();
         for member in &req.remove_members {
             final_members.remove(member);
         }
@@ -1802,21 +1678,9 @@ impl ReplicationRuntimeComponent {
 
         let mut proposed_member_list = Vec::with_capacity(final_members.len() + 1);
         proposed_member_list.push(self.local_member.clone());
-        let mut added_member_indices = RoaringBitmap::new();
-        for member in final_members {
-            let member_index = u32::try_from(proposed_member_list.len())
-                .expect("group member indices fit into u32");
-            if !current_member_set.contains(&member) {
-                added_member_indices.insert(member_index);
-            }
-            proposed_member_list.push(member);
-        }
-        let proposed_members = GroupMembers::from_ordered_members(proposed_member_list)
-            .context(membership_failure::InvalidMembersSnafu)?;
-        Ok(ProposedMembershipChange {
-            proposed_members,
-            added_member_indices,
-        })
+        proposed_member_list.extend(final_members);
+        GroupMembers::from_ordered_members(proposed_member_list)
+            .context(membership_failure::InvalidMembersSnafu)
     }
 
     /// Prepare local state and outbound payloads for a membership change request.
@@ -1852,7 +1716,7 @@ impl ReplicationRuntimeComponent {
         let local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
                 .context(MembershipPreparationContext::new())?;
-        let proposed_change = self.proposed_members_for_change(&local_group.members, &req)?;
+        let proposed_members = self.proposed_members_for_change(&local_group.members, &req)?;
         let group_name = match req.group_name {
             GroupNameUpdate::Clear => None,
             GroupNameUpdate::Inherit => inherited_group_name,
@@ -1862,7 +1726,6 @@ impl ReplicationRuntimeComponent {
                 Some(name)
             }
         };
-        let final_versions = local_group.version_vector.clone();
         let initial_snapshot = pending_group::build_inline_initial_snapshot(
             transaction.as_mut(),
             old_group_id,
@@ -1879,7 +1742,7 @@ impl ReplicationRuntimeComponent {
             &self.security,
             self.max_inline_bootstrap_public_key_bundles,
             new_group_id,
-            &proposed_change.proposed_members,
+            &proposed_members,
         )
         .await
         .context(MembershipSetupContext)?;
@@ -1887,46 +1750,43 @@ impl ReplicationRuntimeComponent {
             old_group_id,
             new_group_id,
         };
-        Ok(PreparedMembershipMigration {
+        let proposal = MigrationProposal {
             migration_id,
-            final_versions,
+            final_versions: local_group.version_vector,
+            proposed_members: prepared_setup.group_setup.members().to_vec(),
             group_schema,
             initial_snapshot,
-            prepared_setup,
-            added_member_indices: proposed_change.added_member_indices,
             group_name,
             message: req.message,
+        };
+        Ok(PreparedMembershipMigration {
+            proposal,
+            prepared_setup,
+            predecessor_members: local_group.members,
         })
-    }
-
-    /// Build the stored group record represented by prepared bootstrap material.
-    fn prepared_migration_group_record(
-        &self,
-        prepared: &PreparedMembershipMigration,
-    ) -> Result<ReplicationGroupRecord, GroupActivationError> {
-        let member_keys = GroupMemberKeys::from_ordered_member_keys(
-            prepared.prepared_setup.group_setup.ordered_member_key_ids(),
-        )
-        .context(activation::InvalidMembersSnafu)?;
-        Ok(self.build_replication_group_record(
-            prepared.migration_id.new_group_id,
-            prepared.group_name.clone(),
-            member_keys,
-            prepared.group_schema.clone(),
-            prepared.prepared_setup.security_material.clone(),
-        ))
     }
 
     /// Persist locally accepted migration work before target activation starts.
     async fn stage_prepared_membership_migration(
         &mut self,
-        prepared: &PreparedMembershipMigration,
+        proposal: MigrationProposal,
+        prepared_setup: PreparedGroupSetup,
     ) -> Result<PendingGroupActivationRecord, ChangeGroupMembershipFailure> {
-        let record = self
-            .prepared_migration_group_record(prepared)
-            .context(MembershipPreparationContext::new())?;
+        let migration_id = proposal.migration_id;
+        let final_versions = proposal.final_versions.clone();
+        let member_keys = GroupMemberKeys::from_ordered_member_keys(
+            prepared_setup.group_setup.ordered_member_key_ids(),
+        )
+        .context(activation::InvalidMembersSnafu)
+        .context(MembershipPreparationContext::new())?;
+        let record = self.build_replication_group_record(
+            migration_id.new_group_id,
+            proposal.group_name.clone(),
+            member_keys,
+            proposal.group_schema.clone(),
+            prepared_setup.security_material,
+        );
         let (material, _) = record.into_parts();
-        let proposal = Self::prepared_migration_proposal(prepared);
         let mut transaction = self
             .store
             .begin_transaction()
@@ -1950,12 +1810,9 @@ impl ReplicationRuntimeComponent {
         transaction
             .commit()
             .await
-            .with_context(|_| MembershipStoreContext::staging_commit(prepared.migration_id))?;
+            .with_context(|_| MembershipStoreContext::staging_commit(migration_id))?;
         self.publish_group_state(next_group_state);
-        self.notify_catch_up_finalised(
-            prepared.migration_id.old_group_id,
-            prepared.final_versions.clone(),
-        );
+        self.notify_catch_up_finalised(migration_id.old_group_id, final_versions);
         Ok(activation)
     }
 
@@ -3696,12 +3553,9 @@ impl ReplicationRuntimeComponent {
             group_name.clone(),
             message,
         );
-        let invitation_message =
-            GroupInvitationMessage::try_new(invitation, Arc::clone(&group_setup))
-                .boxed()
-                .context(preparation)?;
-        let invitation_payload =
-            RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
+        let dispatch = PreparedGroupDispatch::creation(invitation, group_setup)
+            .boxed()
+            .context(preparation)?;
         let record = self.build_replication_group_record(
             group_id,
             group_name,
@@ -3713,7 +3567,7 @@ impl ReplicationRuntimeComponent {
             .store_new_replication_group(record)
             .await
             .context(GroupCreationInstallContext)?;
-        self.submit_group_creation_invitation_messages(group_id, &group_setup, &invitation_payload);
+        self.submit_group_dispatch(&dispatch);
         let read_token =
             GroupReadToken::from_group_version(group_id, persisted_group.version_vector);
         notify_listener_data_change(
@@ -3749,15 +3603,28 @@ impl ReplicationRuntimeComponent {
         &mut self,
         request: ChangeGroupMembershipRequest,
     ) -> Result<MigrationId, ChangeGroupMembershipFailure> {
-        let prepared = self.prepare_membership_migration(request).await?;
-        let migration_id = prepared.migration_id;
-        let dispatch = Self::prepare_membership_dispatch(&prepared);
-        let activation = self.stage_prepared_membership_migration(&prepared).await?;
+        let PreparedMembershipMigration {
+            proposal,
+            prepared_setup,
+            predecessor_members,
+        } = self.prepare_membership_migration(request).await?;
+        let migration_id = proposal.migration_id;
+        let PreparedReplacementDispatch { dispatch, proposal } =
+            PreparedGroupDispatch::replacement(
+                proposal,
+                Arc::clone(&prepared_setup.group_setup),
+                &predecessor_members,
+            )
+            .context(group_setup_error::BuildGroupSetupSnafu)
+            .context(MembershipSetupContext)?;
+        let activation = self
+            .stage_prepared_membership_migration(proposal, prepared_setup)
+            .await?;
         let committed = self
             .commit_pending_group_activation(activation)
             .await
             .context(MembershipActivationContext { migration_id })?;
-        self.submit_membership_migration_messages(&dispatch);
+        self.submit_group_dispatch(&dispatch);
         let outcome = self
             .build_pending_activation_outcome(committed)
             .await

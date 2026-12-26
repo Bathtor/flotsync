@@ -1,6 +1,7 @@
 //! Inbound-delivery support local to the runtime component.
 
 use super::*;
+use crate::delivery::{reliable_delivery::ReliableMessageHeader, shared::MessageId};
 
 /// Source-specific sender validation for an inbound update.
 pub(super) enum InboundUpdateOrigin {

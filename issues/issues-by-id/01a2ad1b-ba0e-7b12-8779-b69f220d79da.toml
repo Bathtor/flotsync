@@ -33,8 +33,8 @@ flotsync-p13.3.3 — Reconstruct original group setup submissions for distributi
 Use DeliverySecurity to reopen the encrypted group secret and recover ordered original member key references. Recompute the choice of fingerprints or permitted inline public keys using the current configured member-count threshold. Never regenerate keys or reselect identities. Report missing, inconsistent or unavailable material with typed failures.
 
 Share payload preparation between initial dispatch and recovery. Use the original snapshot and cut. Derive continuing and added members from immutable predecessor membership. Send creation invitations to remote members, scope continuing member proposals to the old group and added member migration invitations to the new group. Exclude self and removed members. Construct submissions only. Test real reopen, original keys, identity, recipient sets, scopes, changed configuration and missing material. Estimate 180–280 LOC including tests."""
-status = "in-progress"
-status_reason = "plan agreed"
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 2
 assignee = "codex"
@@ -46,4 +46,11 @@ children = [
     "01a2b20d-d070-7f61-b732-f0e3d0133681",
 ]
 created_at = "2026-12-25T12:10:05.198843Z"
-updated_at = "2026-12-26T12:02:46.369301Z"
+updated_at = "2026-12-26T13:35:20.343774Z"
+closed_at = "2026-12-26T13:35:20.343774Z"
+
+[[comments]]
+id = "01a2b290-2317-7b52-9f56-9e49d2c66ca0"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-26T13:35:20.343774Z"

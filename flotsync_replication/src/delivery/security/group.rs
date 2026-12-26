@@ -4,9 +4,79 @@ use super::*;
 use itertools::Itertools;
 
 impl DeliverySecurity {
+    /// Return whether the group fits within the inclusive inline bootstrap bundle limit.
+    pub(crate) const fn should_inline_bootstrap_keys(
+        member_count: usize,
+        inline_limit: usize,
+    ) -> bool {
+        member_count <= inline_limit
+    }
+
     /// Generate a fresh group key for runtime bootstrap material.
     pub(crate) fn generate_group_key() -> Result<GroupKey, DeliverySecurityError> {
         GroupKey::generate().boxed().context(GenerateGroupKeySnafu)
+    }
+
+    /// Reopen existing group setup with exactly the stored member-key bindings.
+    ///
+    /// The local stored binding must match the provisioned identity and fingerprint.
+    /// Remote keys must still have runtime permission. The current inline limit
+    /// determines whether to decode and include their public bundles.
+    pub(crate) async fn reopen_group_setup(
+        &self,
+        material: &ReplicationGroupMaterialRecord,
+        max_inline_public_key_bundles: usize,
+    ) -> Result<GroupSetupMessage, DeliverySecurityError> {
+        let group_id = material.group_id;
+        let local_public_keys = self.local_keys.public_keys();
+        let local_key_id = material
+            .member_keys
+            .member_key_at_index(material.local_member_index)
+            .filter(|key_id| {
+                key_id.member_id == self.local_member
+                    && &key_id.member_id == local_public_keys.member_id()
+            })
+            .with_context(|| InvalidGroupSetupLocalMemberSnafu {
+                group_id,
+                local_member_index: material.local_member_index,
+                local_member: self.local_member.clone(),
+            })?;
+        let local_fingerprint = local_public_keys.fingerprint();
+        ensure!(
+            local_key_id.fingerprint == local_fingerprint,
+            BootstrapKeyFingerprintMismatchSnafu {
+                member_id: self.local_member.clone(),
+                expected: local_fingerprint,
+                actual: local_key_id.fingerprint,
+            }
+        );
+
+        let inline = Self::should_inline_bootstrap_keys(
+            material.member_keys.len(),
+            max_inline_public_key_bundles,
+        );
+        let mut member_keys = TrieMap::new();
+        for key_id in material.member_keys.ordered_member_keys() {
+            let member_key = if key_id == local_key_id {
+                BootstrapMemberKeyMessage::from_selected_key(local_public_keys, inline)
+            } else if inline {
+                let public_keys = self.load_public_keys_for_key_if_permitted(key_id).await?;
+                BootstrapMemberKeyMessage::from_public_keys(&public_keys)
+            } else {
+                self.require_member_key_permission(
+                    &key_id.member_id,
+                    key_id.fingerprint,
+                    AuthorityScope::ReplicationRuntime,
+                )
+                .await?;
+                BootstrapMemberKeyMessage::from_fingerprint(key_id.fingerprint)
+            };
+            member_keys.insert(key_id.member_id.clone(), member_key);
+        }
+        let group_key = self.open_group_secret(group_id, &material.security_material)?;
+        let members = material.member_keys.member_ids().cloned().collect();
+        GroupSetupMessage::from_group_key(members, member_keys, group_key)
+            .context(BuildGroupSetupSnafu { group_id })
     }
 
     /// Seal one group-broadcast payload for transport fan-out.
