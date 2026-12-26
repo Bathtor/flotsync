@@ -1377,6 +1377,10 @@ fn pending_group_work_state_decodes_stable_sql_values() {
         Ok(PendingGroupWorkState::AcceptedActivation)
     );
     assert_matches!(
+        PendingGroupWorkState::try_from("distribution".to_owned()),
+        Ok(PendingGroupWorkState::Distribution)
+    );
+    assert_matches!(
         PendingGroupWorkState::try_from("unknown".to_owned()),
         Err(PendingGroupSqlKeyError::UnknownWorkState { raw }) if raw == "unknown"
     );
@@ -1451,7 +1455,7 @@ fn pending_group_decisions_round_trip_through_sqlite_payloads() {
 }
 
 #[test]
-fn pending_group_activation_remove_is_idempotent() {
+fn remote_pending_group_activation_remove_is_idempotent() {
     let store = in_memory_store(local_member());
     let migration_id = MigrationId {
         old_group_id: GroupId(Uuid::from_u128(11_001)),
@@ -1469,7 +1473,8 @@ fn pending_group_activation_remove_is_idempotent() {
             .insert_replication_group(sample_group(migration_id.old_group_id))
             .await
             .expect("old group should store");
-        let (material, _) = sample_group(migration_id.new_group_id).into_parts();
+        let (mut material, _) = sample_group(migration_id.new_group_id).into_parts();
+        material.local_member_index = MemberIndex::new(1);
         transaction
             .ensure_replication_group_material(material)
             .await
@@ -1522,6 +1527,477 @@ fn pending_group_activation_remove_is_idempotent() {
     });
     assert!(first_removed);
     assert!(!second_removed);
+}
+
+#[test]
+fn pending_group_replacement_distribution_checkpoints_survive_reopening_sqlite() {
+    let path =
+        std::env::temp_dir().join(format!("flotsync-distribution-{}.sqlite", Uuid::new_v4()));
+    wait_for_store_future(async {
+        let provisioner = SqliteReplicationStoreProvisioner::create_file(&path).await?;
+        provision_local_identity(
+            &provisioner,
+            local_member(),
+            &test_replication_security_secrets(),
+        )
+        .await
+        .unwrap();
+        let store = provisioner.into_replication_store().await?;
+        let old_group_id = GroupId::new_random();
+        let group_id = GroupId::new_random();
+        let (material, _) = sample_group(group_id).into_parts();
+        let cut = initial_versions(2).with_version_at(0, 3);
+        let proposal = MigrationProposal {
+            migration_id: MigrationId {
+                old_group_id,
+                new_group_id: group_id,
+            },
+            final_versions: cut.clone(),
+            proposed_members: vec![local_member(), remote_member()],
+            group_schema: docs_group_schema(),
+            initial_snapshot: inline_snapshot(),
+            group_name: Some("replacement".to_owned()),
+            message: Some("original message".to_owned()),
+        };
+        let accepted = PendingGroupActivationRecord::MigrationProposal(proposal.clone());
+        let key = accepted.key();
+        let read_only = ReplicationGroupLifecycle::ReadOnly {
+            successor_group_id: group_id,
+            final_versions: cut.clone(),
+        };
+        let mut transaction = store.begin_transaction().await?;
+        transaction
+            .insert_replication_group(sample_group(old_group_id))
+            .await?;
+        transaction
+            .ensure_replication_group_material(material)
+            .await?;
+        transaction
+            .update_replication_group_lifecycle(&old_group_id, read_only.clone())
+            .await?;
+        transaction
+            .upsert_pending_group_activation(accepted.clone())
+            .await?;
+        assert!(!transaction.remove_pending_group_activation(key).await?);
+        let removed = transaction
+            .remove_inactive_replication_group_material(group_id)
+            .await?;
+        assert!(!removed);
+        transaction.commit().await?;
+        let original_payload = pending_group_payload_bytes(&store, group_id).await?;
+
+        let store = reopen_distribution_store(store, &path).await?;
+        let closed = ReplicationGroupLifecycle::Closed {
+            successor_group_id: group_id,
+            final_versions: cut,
+        };
+        let creation_group = sample_group(GroupId::new_random());
+        let creation_id = creation_group.group_id;
+        for commit in [false, true] {
+            let mut transaction = store.begin_transaction().await?;
+            assert_eq!(
+                stored_group_lifecycle(transaction.as_mut(), old_group_id).await?,
+                read_only
+            );
+            assert_eq!(
+                transaction.load_pending_group_activation(&group_id).await?,
+                Some(accepted.clone())
+            );
+            let successor = transaction.load_replication_group(&group_id).await?;
+            assert!(successor.is_none());
+            assert!(
+                transaction
+                    .load_pending_group_distribution(&creation_id)
+                    .await?
+                    .is_none()
+            );
+            promote_replacement_with_replays(transaction.as_mut(), &proposal, key, closed.clone())
+                .await?;
+            record_creation_distribution(transaction.as_mut(), creation_group.clone()).await?;
+            if commit {
+                transaction.commit().await?;
+            } else {
+                transaction.rollback().await?;
+            }
+        }
+
+        let store = reopen_distribution_store(store, &path).await?;
+        assert_eq!(
+            pending_group_payload_bytes(&store, group_id).await?,
+            original_payload
+        );
+        assert_reopened_distributions_complete(store, &path, proposal, creation_id).await
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Verify recovered inputs, strict completion and a final reopen after completion commits.
+async fn assert_reopened_distributions_complete(
+    store: SqliteReplicationStore,
+    path: &Path,
+    proposal: MigrationProposal,
+    creation_id: GroupId,
+) -> Result<(), StoreError> {
+    let MigrationId {
+        old_group_id,
+        new_group_id: group_id,
+    } = proposal.migration_id;
+    let closed = ReplicationGroupLifecycle::Closed {
+        successor_group_id: group_id,
+        final_versions: proposal.final_versions.clone(),
+    };
+    let replacement = PendingGroupDistribution::Replacement(proposal);
+    let key = replacement.key();
+    let mut transaction = store.begin_transaction().await?;
+    assert_eq!(
+        stored_group_lifecycle(transaction.as_mut(), old_group_id).await?,
+        closed
+    );
+    assert_eq!(
+        transaction
+            .load_pending_group_distribution(&group_id)
+            .await?,
+        Some(replacement.clone())
+    );
+    let creation = transaction
+        .load_pending_group_distribution(&creation_id)
+        .await?
+        .unwrap();
+    let PendingGroupDistribution::Creation(mut replay_invitation) = creation.clone() else {
+        panic!("the creation fixture should load a creation invitation");
+    };
+    assert_eq!(replay_invitation.message.as_deref(), Some("welcome"));
+    replay_invitation.message = Some("replay".to_owned());
+    transaction
+        .insert_pending_group_creation_distribution(replay_invitation)
+        .await?;
+    assert_distribution_pages(transaction.as_mut(), &creation, &replacement).await;
+
+    let wrong_key = PendingGroupWorkKey::MigrationProposal {
+        migration_id: MigrationId {
+            old_group_id: GroupId::new_random(),
+            new_group_id: group_id,
+        },
+    };
+    let error = transaction
+        .complete_pending_group_distribution(wrong_key)
+        .await
+        .unwrap_err();
+    assert!(is_conflicting_pending_group_work(&error, group_id));
+    assert_eq!(
+        stored_group_lifecycle(transaction.as_mut(), group_id).await?,
+        ReplicationGroupLifecycle::Distributing
+    );
+    transaction.rollback().await?;
+
+    let mut transaction = store.begin_transaction().await?;
+    transaction.complete_pending_group_distribution(key).await?;
+    transaction.rollback().await?;
+
+    let mut transaction = store.begin_transaction().await?;
+    assert_eq!(
+        transaction
+            .load_pending_group_distribution(&group_id)
+            .await?,
+        Some(replacement)
+    );
+    transaction.complete_pending_group_distribution(key).await?;
+    transaction
+        .complete_pending_group_distribution(creation.key())
+        .await?;
+    transaction.commit().await?;
+
+    let store = reopen_distribution_store(store, path).await?;
+    let mut transaction = store.begin_transaction().await?;
+    assert_eq!(
+        stored_group_lifecycle(transaction.as_mut(), group_id).await?,
+        ReplicationGroupLifecycle::Open
+    );
+    assert!(
+        transaction
+            .load_pending_group_distribution(&group_id)
+            .await?
+            .is_none()
+    );
+    let error = transaction
+        .complete_pending_group_distribution(key)
+        .await
+        .unwrap_err();
+    assert!(is_conflicting_pending_group_work(&error, group_id));
+    transaction.rollback().await?;
+    store.close().await
+}
+
+/// Activate replacement work, checking that metadata replays preserve its setup inputs.
+async fn promote_replacement_with_replays(
+    transaction: &mut dyn ReplicationStoreTransaction,
+    proposal: &MigrationProposal,
+    key: PendingGroupWorkKey,
+    closed: ReplicationGroupLifecycle,
+) -> Result<(), StoreError> {
+    let group_id = key.group_id();
+    let mut replay = proposal.clone();
+    replay.group_name = Some("replay".to_owned());
+    replay.message = None;
+    let replay = PendingGroupDecisionRecord::MigrationProposal(replay);
+    transaction
+        .upsert_pending_group_activation(replay.clone().into_activation())
+        .await?;
+    transaction
+        .activate_replication_group(
+            group_id,
+            initial_versions(2),
+            GroupActivationMode::Distributing,
+        )
+        .await?;
+    let error = transaction
+        .promote_pending_group_replacement_distribution(key)
+        .await
+        .unwrap_err();
+    assert_invalid_distribution(&error, group_id);
+    transaction
+        .update_replication_group_lifecycle(&proposal.migration_id.old_group_id, closed)
+        .await?;
+    assert!(!transaction.remove_pending_group_activation(key).await?);
+    transaction
+        .promote_pending_group_replacement_distribution(key)
+        .await?;
+    transaction
+        .upsert_pending_group_decision(replay.clone())
+        .await?;
+    transaction
+        .upsert_pending_group_activation(replay.into_activation())
+        .await?;
+    assert!(!transaction.remove_pending_group_decision(key).await?);
+    assert!(!transaction.remove_pending_group_activation(key).await?);
+    assert_eq!(transaction.load_pending_group_decisions().await?, []);
+    assert_eq!(transaction.load_pending_group_activations().await?, []);
+    Ok(())
+}
+
+/// Load the lifecycle of a group expected to have activated in the test.
+async fn stored_group_lifecycle(
+    transaction: &mut dyn ReplicationStoreReadTransaction,
+    group_id: GroupId,
+) -> Result<ReplicationGroupLifecycle, StoreError> {
+    let group = transaction
+        .load_replication_group(&group_id)
+        .await?
+        .expect("group should be active");
+    Ok(group.lifecycle)
+}
+
+/// Check that paging returns precisely the two stored distributions before exhausting its cursor.
+async fn assert_distribution_pages(
+    transaction: &mut dyn ReplicationStoreReadTransaction,
+    creation: &PendingGroupDistribution,
+    replacement: &PendingGroupDistribution,
+) {
+    let mut cursor = PageCursor::new(());
+    let mut distributions = Vec::new();
+    for _ in 0..3 {
+        assert!(cursor.has_more());
+        let mut batch = VecPageBatch::bounded(NonZeroUsize::MIN);
+        transaction
+            .load_pending_group_distributions_into(&mut cursor, &mut batch)
+            .await
+            .unwrap();
+        distributions.extend(batch.into_values());
+    }
+    assert!(!cursor.has_more());
+    assert_eq!(distributions.len(), 2);
+    assert!(distributions.contains(creation));
+    assert!(distributions.contains(replacement));
+}
+
+/// Activate a creation and store its distribution within the same transaction.
+async fn record_creation_distribution(
+    transaction: &mut dyn ReplicationStoreTransaction,
+    group: ReplicationGroupRecord,
+) -> Result<PendingGroupDistribution, StoreError> {
+    let invitation = GroupInvitation::new_creation(
+        group.group_id,
+        group.member_ids().cloned().collect(),
+        group.group_schema.clone(),
+        InitialSnapshot::Empty,
+        group.group_name.clone(),
+        Some("welcome".to_owned()),
+    );
+    let (material, active) = group.into_parts();
+    transaction
+        .ensure_replication_group_material(material)
+        .await?;
+    transaction
+        .activate_replication_group(
+            invitation.group_id,
+            active.version_vector,
+            GroupActivationMode::Distributing,
+        )
+        .await?;
+    transaction
+        .insert_pending_group_creation_distribution(invitation.clone())
+        .await?;
+    Ok(PendingGroupDistribution::Creation(invitation))
+}
+
+/// Close the active connection pool and reconnect to the same database file.
+async fn reopen_distribution_store(
+    store: SqliteReplicationStore,
+    path: &Path,
+) -> Result<SqliteReplicationStore, StoreError> {
+    store.close().await?;
+    let provisioner = SqliteReplicationStoreProvisioner::open_file(path).await?;
+    provisioner.into_replication_store().await
+}
+
+/// Read the encoded bytes to verify promotion did not rewrite the payload.
+async fn pending_group_payload_bytes(
+    store: &SqliteReplicationStore,
+    group_id: GroupId,
+) -> Result<Vec<u8>, StoreError> {
+    let mut connection = store.pool.acquire_connection().await?;
+    let payload =
+        sqlx::query_scalar("SELECT payload FROM pending_group_work WHERE new_group_id = ?1")
+            .bind(group_id.to_string())
+            .fetch_one(&mut *connection)
+            .await
+            .context(SqlxSnafu)?;
+    Ok(payload)
+}
+
+#[test]
+fn pending_group_distribution_rejects_remote_singleton_and_inconsistent_state() {
+    let store = in_memory_store(local_member());
+    wait_for_store_future(async {
+        let mut transaction = store.begin_transaction().await?;
+        for (members, local_member_index) in [
+            (vec![remote_member(), local_member()], MemberIndex::new(1)),
+            (vec![local_member()], MemberIndex::new(0)),
+        ] {
+            let group = sample_group(GroupId::new_random());
+            let group_id = group.group_id;
+            let (mut material, _) = group.into_parts();
+            material.local_member_index = local_member_index;
+            material.member_keys = crate::test_support::test_group_member_keys(members);
+            let versions = VersionVector::initial(material.member_count());
+            transaction
+                .ensure_replication_group_material(material)
+                .await?;
+            let error = transaction
+                .activate_replication_group(
+                    group_id,
+                    versions.clone(),
+                    GroupActivationMode::Distributing,
+                )
+                .await
+                .unwrap_err();
+            assert_invalid_distribution(&error, group_id);
+            transaction
+                .activate_replication_group(group_id, versions, GroupActivationMode::Open)
+                .await?;
+            assert!(
+                transaction
+                    .load_pending_group_distribution(&group_id)
+                    .await?
+                    .is_none()
+            );
+        }
+
+        let group = sample_group(GroupId::new_random());
+        let group_id = group.group_id;
+        let (material, active) = group.clone().into_parts();
+        transaction
+            .ensure_replication_group_material(material)
+            .await?;
+        transaction
+            .activate_replication_group(
+                group_id,
+                active.version_vector,
+                GroupActivationMode::Distributing,
+            )
+            .await?;
+        let error = transaction
+            .load_pending_group_distribution(&group_id)
+            .await
+            .unwrap_err();
+        assert_invalid_distribution(&error, group_id);
+        let mut cursor = PageCursor::new(());
+        let mut batch = VecPageBatch::unlimited();
+        let error = transaction
+            .load_pending_group_distributions_into(&mut cursor, &mut batch)
+            .await
+            .unwrap_err();
+        let PageError::Store { source } = error else {
+            panic!("expected a store error for missing work: {error}");
+        };
+        assert_invalid_distribution(&source, group_id);
+        transaction.rollback().await?;
+
+        let mut transaction = store.begin_transaction().await?;
+        let distribution = record_creation_distribution(transaction.as_mut(), group).await?;
+        let closed = ReplicationGroupLifecycle::Closed {
+            successor_group_id: GroupId::new_random(),
+            final_versions: initial_versions(2),
+        };
+        transaction
+            .update_replication_group_lifecycle(&group_id, closed.clone())
+            .await?;
+        let error = transaction
+            .complete_pending_group_distribution(distribution.key())
+            .await
+            .unwrap_err();
+        assert_invalid_distribution(&error, group_id);
+        assert_eq!(
+            transaction
+                .load_replication_group(&group_id)
+                .await?
+                .unwrap()
+                .lifecycle,
+            closed
+        );
+        transaction.rollback().await
+    })
+    .unwrap();
+}
+
+fn assert_invalid_distribution(error: &StoreError, group_id: GroupId) {
+    assert_sqlite_store_error(error, |error| {
+        matches!(
+            error,
+            SqliteStoreError::InvalidPendingGroupDistribution { group_id: actual } if *actual == group_id,
+        )
+    });
+}
+
+#[test]
+fn pending_group_distribution_rejects_a_payload_with_the_wrong_key() {
+    let store = in_memory_store(local_member());
+    wait_for_store_future(async {
+        let mut transaction = store.begin_transaction().await?;
+        let group = sample_group(GroupId::new_random());
+        let group_id = group.group_id;
+        record_creation_distribution(transaction.as_mut(), group).await?;
+        transaction.commit().await?;
+
+        let mut connection = store.pool.acquire_connection().await?;
+        let wrong_record = creation_invitation_decision(GroupId::new_random());
+        let (_, wrong_payload) = encode_pending_group_decision_payload(&wrong_record);
+        sqlx::query("UPDATE pending_group_work SET payload = ?2 WHERE new_group_id = ?1")
+            .bind(group_id.to_string())
+            .bind(wrong_payload)
+            .execute(&mut *connection)
+            .await.context(SqlxSnafu)?;
+        drop(connection);
+
+        let mut transaction = store.begin_read_transaction().await?;
+        let error = transaction.load_pending_group_distribution(&group_id).await.unwrap_err();
+        assert_sqlite_store_error(&error, |error| matches!(error,
+            SqliteStoreError::InvalidStoredObject { source, .. }
+                if matches!(source.downcast_ref::<PendingGroupSqlKeyError>(), Some(PendingGroupSqlKeyError::PayloadKeyMismatch { .. })),
+        ));
+        transaction.release().await
+    }).unwrap();
 }
 
 #[test]

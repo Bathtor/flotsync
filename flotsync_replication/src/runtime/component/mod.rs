@@ -83,6 +83,7 @@ use crate::{
         DatasetRowStateWrite,
         DatasetUpdateRecord,
         EncryptedGroupSecurityMaterial,
+        GroupActivationMode,
         GroupDatasetSchemaRef,
         GroupDecisionError,
         GroupDecisionFailure,
@@ -2003,7 +2004,11 @@ impl ReplicationRuntimeComponent {
         )?;
         let member_count = group_record.member_count();
         transaction
-            .activate_replication_group(group_id, group_record.version_vector.clone())
+            .activate_replication_group(
+                group_id,
+                group_record.version_vector.clone(),
+                GroupActivationMode::Open,
+            )
             .await
             .context(activation::StoreAccessSnafu)?;
         pending_group::embed_initial_snapshot(

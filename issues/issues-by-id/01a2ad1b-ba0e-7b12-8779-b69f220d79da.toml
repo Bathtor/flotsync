@@ -4,7 +4,7 @@ title = "Introduce the distributing group lifecycle"
 body = """
 T3 of flotsync-p13. Keep locally committed groups readable while distribution is outstanding. Reconstruct the original logical dispatch after restart. Reliable delivery alone owns staging and publication. Creation orchestration, recovery and listener sequencing belong to flotsync-p13.4, replacement orchestration to flotsync-p13.5 and cross-component crash tests to flotsync-p13.6. No database migration or per-recipient progress tracking.
 
-The agreed split is sequential and totals 810–1,280 LOC including tests.
+The agreed split is sequential and totals 930–1,480 LOC including tests.
 
 flotsync-p13.3.1 — Enforce distributing group access and resume catch-up on opening
 
@@ -18,13 +18,19 @@ Test SQLite round trips, constraints and writable filtering, readable and blocke
 
 flotsync-p13.3.2 — Persist distribution inputs and guard group activation and opening
 
-Extend pending_group_work with distribution and reuse the encoded original GroupInvitation or MigrationProposal including snapshot and cut. Promote activation in place. Store the nullable BootstrapKeyRepresentation (Fingerprints or InlinePublicKeys) as the local distribution obligation. Require it for distribution and local activation only, absent for pending decisions and incoming activation. Check combinations in SQL and decoding. Protect immutable inputs from metadata upserts. Model PendingGroupDistribution as typed creation or replacement with the selected mode. Preserve schema, resolved name, message, encrypted secret and ordered key references. Never store plaintext setup keys.
+Persist replication-owned distribution work in pending_group_work using a distribution state. Reuse the original encoded creation GroupInvitation or replacement MigrationProposal with its snapshot, cut, schema, resolved name and message. Use existing encrypted secret and ordered key references. Never store raw setup keys. Model PendingGroupDistribution as typed creation or replacement with the existing work key.
 
-Use caller-owned transactions for distributing creation with record, locally accepted pending activation with inputs, closing predecessor and activating distributing successor with promotion, and guarded Open with matching distribution deletion. Reject inconsistent state and never reopen a closed group. Support single loads and paginated startup. Remote activation and no-recipient cases open directly without fan-out. Test rollback, corruption, atomicity and real reopen. Estimate 380–600 LOC including tests.
+Infer outgoing replacement work from successor material. The setup sender is always member zero, so local index zero and more than one member require distribution. Document this invariant in one domain helper. Incoming invitations and remote proposals never trigger outgoing work. Keep the existing activation variants. Recompute the inline bundle choice using current configuration during reconstruction in flotsync-p13.3.3. Store neither bootstrap mode nor origin.
+
+Extend the transaction interfaces and SQLite implementation with a single load, paged distribution loads, insertion for creation, promotion of an accepted local proposal in place without rewriting the snapshot, and strict completion. Keep decisions, activations and distributions disjoint. Protect original local activation and distribution payloads against metadata refresh, downgrade and ordinary removal. Reject conflicting definitions, invalid payload keys and inconsistent state with typed errors.
+
+Use GroupActivationMode (Open or Distributing) for activation. Keep the generic lifecycle setter and runtime validation. Within caller-owned transactions support creation with distribution, acceptance with the read-only predecessor and original inputs, and activation with snapshot embedding, predecessor closure and promotion. Incoming and no-recipient cases open directly. Completion conditionally opens only a matching distributing group and deletes exactly its matching work in the same transaction. Reject stale, repeated or mismatched completion. Callers reconcile uncertain commits. Production orchestration and listener sequencing remain in flotsync-p13.4 and flotsync-p13.5.
+
+Test round trips, paging, origin inference, replay protection, malformed state, rollback and real SQLite reopen at each checkpoint. Verify promotion preserves bytes and invalid completion never reopens a closed group. Keep as one task, estimated 500–800 LOC including tests.
 
 flotsync-p13.3.3 — Reconstruct original group setup submissions for distribution
 
-Use DeliverySecurity to reopen the encrypted group secret and recover ordered original member key references. Reproduce the selected fingerprints or permitted inline public keys independently of current thresholds. Never regenerate keys or reselect identities. Report missing, inconsistent or unavailable material with typed failures.
+Use DeliverySecurity to reopen the encrypted group secret and recover ordered original member key references. Recompute the choice of fingerprints or permitted inline public keys using the current configured member-count threshold. Never regenerate keys or reselect identities. Report missing, inconsistent or unavailable material with typed failures.
 
 Share payload preparation between initial dispatch and recovery. Use the original snapshot and cut. Derive continuing and added members from immutable predecessor membership. Send creation invitations to remote members, scope continuing member proposals to the old group and added member migration invitations to the new group. Exclude self and removed members. Construct submissions only. Test real reopen, original keys, identity, recipient sets, scopes, changed configuration and missing material. Estimate 180–280 LOC including tests."""
 status = "in-progress"
@@ -40,4 +46,4 @@ children = [
     "01a2b20d-d070-7f61-b732-f0e3d0133681",
 ]
 created_at = "2026-12-25T12:10:05.198843Z"
-updated_at = "2026-12-26T11:12:59.542786Z"
+updated_at = "2026-12-26T12:02:46.369301Z"

@@ -230,23 +230,6 @@ pub(crate) fn encode_pending_group_activation_payload(
     }
 }
 
-/// Decode a pending activation row payload selected by its SQL work kind.
-pub(crate) fn decode_pending_group_activation_payload(
-    kind: PendingGroupPayloadKind,
-    payload: &[u8],
-) -> Result<PendingGroupActivationRecord, ProtoInputDecodeError<PendingGroupPayloadError>> {
-    match kind {
-        PendingGroupPayloadKind::GroupInvitation => {
-            GroupInvitation::try_decode_proto_from_slice(payload)
-                .map(PendingGroupActivationRecord::GroupInvitation)
-        }
-        PendingGroupPayloadKind::MigrationProposal => {
-            MigrationProposal::try_decode_proto_from_slice(payload)
-                .map(PendingGroupActivationRecord::MigrationProposal)
-        }
-    }
-}
-
 impl EncodeProto for GroupInvitation {
     type Proto = replication_proto::GroupInvitationPayload;
 

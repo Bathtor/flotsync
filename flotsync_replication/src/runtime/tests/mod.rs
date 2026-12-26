@@ -64,6 +64,7 @@ use crate::{
         ErrorClassification,
         ErrorResolution,
         ErrorScope,
+        GroupActivationMode,
         GroupCreationStatus,
         GroupDatasetSchemaRef,
         GroupInvitation,
@@ -104,6 +105,7 @@ use crate::{
         PageLimit,
         PendingGroupActivationRecord,
         PendingGroupDecisionRecord,
+        PendingGroupDistribution,
         PendingGroupWorkKey,
         PermissionDenialReason,
         PolicyDecision,
@@ -1526,6 +1528,27 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             .load_replication_group_material(group_id)
     }
 
+    fn load_pending_group_distributions_into<'a>(
+        &'a mut self,
+        cursor: &'a mut PageCursor<()>,
+        batch: &'a mut dyn PageBatch<Input = OwnedPageBatchInput<PendingGroupDistribution>, Metadata = ()>,
+    ) -> BoxFuture<'a, Result<(), PageError>> {
+        self.inner
+            .as_mut()
+            .expect("failing store transaction must remain open during delegated reads")
+            .load_pending_group_distributions_into(cursor, batch)
+    }
+
+    fn load_pending_group_distribution<'a>(
+        &'a mut self,
+        group_id: &'a GroupId,
+    ) -> BoxFuture<'a, Result<Option<PendingGroupDistribution>, StoreError>> {
+        self.inner
+            .as_mut()
+            .expect("failing store transaction must remain open during delegated reads")
+            .load_pending_group_distribution(group_id)
+    }
+
     fn release(self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>> {
         let Self {
             inner,
@@ -1594,6 +1617,7 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         group_id: GroupId,
         version_vector: VersionVector,
+        mode: GroupActivationMode,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let should_fail = {
             let mut control = Self::lock_control(&self.control);
@@ -1614,7 +1638,7 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
             .boxed();
         }
         self.write_transaction()
-            .activate_replication_group(group_id, version_vector)
+            .activate_replication_group(group_id, version_vector, mode)
     }
 
     fn ensure_local_member_private_keys(
@@ -1755,6 +1779,33 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         self.removed_pending_group_activation = true;
         self.write_transaction()
             .remove_pending_group_activation(key)
+    }
+
+    fn insert_pending_group_creation_distribution(
+        &mut self,
+        invitation: GroupInvitation,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.wrote_pending_group_work = true;
+        self.write_transaction()
+            .insert_pending_group_creation_distribution(invitation)
+    }
+
+    fn promote_pending_group_replacement_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.wrote_pending_group_work = true;
+        self.write_transaction()
+            .promote_pending_group_replacement_distribution(key)
+    }
+
+    fn complete_pending_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.wrote_pending_group_work = true;
+        self.write_transaction()
+            .complete_pending_group_distribution(key)
     }
 
     fn remove_inactive_replication_group_material(

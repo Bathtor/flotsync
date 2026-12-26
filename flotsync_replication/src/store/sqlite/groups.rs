@@ -416,14 +416,49 @@ pub(super) async fn activate_replication_group(
     connection: &mut SqliteStoreConnection,
     group_id: GroupId,
     version_vector: &VersionVector,
+    mode: GroupActivationMode,
 ) -> Result<(), StoreError> {
-    activate_replication_group_with_lifecycle(
-        connection,
-        group_id,
-        version_vector,
-        &ReplicationGroupLifecycle::Open,
+    let lifecycle = match mode {
+        GroupActivationMode::Open => ReplicationGroupLifecycle::Open,
+        GroupActivationMode::Distributing => {
+            let requires_distribution =
+                group_requires_setup_distribution(connection, &group_id).await?;
+            ensure!(
+                requires_distribution,
+                InvalidPendingGroupDistributionSnafu { group_id }
+            );
+            ReplicationGroupLifecycle::Distributing
+        }
+    };
+    activate_replication_group_with_lifecycle(connection, group_id, version_vector, &lifecycle)
+        .await
+}
+
+/// Determine whether the stored group definition makes this member responsible for setup distribution.
+pub(super) async fn group_requires_setup_distribution(
+    connection: &mut SqliteStoreConnection,
+    group_id: &GroupId,
+) -> Result<bool, StoreError> {
+    let material = sqlx::query(
+        "SELECT member_count, local_member_index FROM replication_group_material WHERE group_id = ?1",
     )
+    .bind(group_id.to_string())
+    .fetch_optional(&mut *connection)
     .await
+    .context(SqlxSnafu)?;
+    let material = material.context(MissingStoredGroupSnafu {
+        group_id: *group_id,
+    })?;
+    requires_setup_distribution_from_row(&material)
+}
+
+/// Infer the setup distribution obligation from a row's membership position and count.
+pub(super) fn requires_setup_distribution_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<bool, StoreError> {
+    let member_count = decode_non_zero_member_count(row.get("member_count"))?;
+    let local_index = decode_member_index(row.get("local_member_index"), member_count)?;
+    Ok(requires_setup_distribution(local_index, member_count.get()))
 }
 
 /// Insert the active marker and its application-access lifecycle.
@@ -463,6 +498,9 @@ pub(super) async fn remove_inactive_replication_group_material(
     connection: &mut SqliteStoreConnection,
     group_id: GroupId,
 ) -> Result<bool, StoreError> {
+    if has_protected_distribution_inputs(connection, &group_id).await? {
+        return Ok(false);
+    }
     let result = sqlx::query(
         "
 DELETE FROM replication_group_material

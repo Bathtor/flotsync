@@ -310,6 +310,9 @@ pub(super) enum SqliteStoreError {
         "Stored pending work for target group '{group_id}' conflicts with requested work."
     ))]
     ConflictingPendingGroupWork { group_id: GroupId },
+    /// Group state is incompatible with the expected outgoing setup distribution.
+    #[snafu(display("Group '{group_id}' has inconsistent setup distribution state."))]
+    InvalidPendingGroupDistribution { group_id: GroupId },
     /// A stored update payload names the wrong group.
     #[snafu(display(
         "Stored update belonged to group '{actual_group_id}', expected '{expected_group_id}'."
@@ -441,6 +444,7 @@ impl SqliteStoreError {
             Self::ConflictingMemberSecurityMaterial { .. }
             | Self::ConflictingGroupMaterial { .. }
             | Self::ConflictingPendingGroupWork { .. }
+            | Self::InvalidPendingGroupDistribution { .. }
             | Self::MissingStoredGroup { .. }
             | Self::InvalidDatasetRowStateTransition { .. }
             | Self::MissingStoredUpdate { .. } => conflicting_state(ErrorScope::Record),

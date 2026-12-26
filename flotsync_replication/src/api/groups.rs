@@ -373,6 +373,14 @@ pub enum GroupInvitationError {
 }
 
 impl GroupInvitation {
+    /// Return the store key for work represented by this invitation.
+    const fn work_key(&self) -> PendingGroupWorkKey {
+        PendingGroupWorkKey::GroupInvitation {
+            group_id: self.group_id,
+            source: self.source,
+        }
+    }
+
     /// Returns the author of this invitation.
     ///
     /// For invitations delivered by the runtime, including invitations replayed
@@ -526,6 +534,13 @@ impl fmt::Debug for MigrationProposal {
 }
 
 impl MigrationProposal {
+    /// Return the store key for work represented by this proposal.
+    const fn work_key(&self) -> PendingGroupWorkKey {
+        PendingGroupWorkKey::MigrationProposal {
+            migration_id: self.migration_id,
+        }
+    }
+
     /// Returns the author of this proposal.
     ///
     /// For proposals delivered by the runtime, including proposals replayed
@@ -553,19 +568,19 @@ impl MigrationProposal {
     }
 }
 
-/// Stable identity for pending group decision or activation work.
+/// Stable identity for pending group decisions, activations and distributions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PendingGroupWorkKey {
-    /// Decision for a group invitation.
+    /// Identifies work represented by a group invitation.
     GroupInvitation {
-        /// Group being invited or activated.
+        /// Identifies the target group for the invitation.
         group_id: GroupId,
-        /// Local source perspective for the invitation.
+        /// Distinguishes an ordinary group invitation from a migration invitation.
         source: GroupInvitationSource,
     },
-    /// Decision for an old-group migration proposal.
+    /// Identifies work represented by a proposal to replace an existing group.
     MigrationProposal {
-        /// Old-to-new group migration being proposed.
+        /// Identifies the predecessor and successor in the proposal.
         migration_id: MigrationId,
     },
 }
@@ -595,13 +610,8 @@ impl PendingGroupDecisionRecord {
     #[must_use]
     pub const fn key(&self) -> PendingGroupWorkKey {
         match self {
-            Self::GroupInvitation(invitation) => PendingGroupWorkKey::GroupInvitation {
-                group_id: invitation.group_id,
-                source: invitation.source,
-            },
-            Self::MigrationProposal(proposal) => PendingGroupWorkKey::MigrationProposal {
-                migration_id: proposal.migration_id,
-            },
+            Self::GroupInvitation(invitation) => invitation.work_key(),
+            Self::MigrationProposal(proposal) => proposal.work_key(),
         }
     }
 
@@ -708,13 +718,8 @@ impl PendingGroupActivationRecord {
     #[must_use]
     pub const fn key(&self) -> PendingGroupWorkKey {
         match self {
-            Self::GroupInvitation(invitation) => PendingGroupWorkKey::GroupInvitation {
-                group_id: invitation.group_id,
-                source: invitation.source,
-            },
-            Self::MigrationProposal(proposal) => PendingGroupWorkKey::MigrationProposal {
-                migration_id: proposal.migration_id,
-            },
+            Self::GroupInvitation(invitation) => invitation.work_key(),
+            Self::MigrationProposal(proposal) => proposal.work_key(),
         }
     }
 
@@ -766,6 +771,32 @@ impl PendingGroupActivationRecord {
                 initial_snapshot: proposal.initial_snapshot,
             },
         }
+    }
+}
+
+/// Identifies a locally initiated group and holds its original setup inputs for distribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingGroupDistribution {
+    /// Holds the original creation invitation to distribute to the new group's other members.
+    Creation(GroupInvitation),
+    /// Holds the original proposal to distribute for a locally initiated membership replacement.
+    Replacement(MigrationProposal),
+}
+
+impl PendingGroupDistribution {
+    /// Return the stable key identifying the setup work.
+    #[must_use]
+    pub const fn key(&self) -> PendingGroupWorkKey {
+        match self {
+            Self::Creation(invitation) => invitation.work_key(),
+            Self::Replacement(proposal) => proposal.work_key(),
+        }
+    }
+
+    /// Return the group whose setup is awaiting distribution.
+    #[must_use]
+    pub const fn group_id(&self) -> GroupId {
+        self.key().group_id()
     }
 }
 
@@ -1893,6 +1924,15 @@ impl PartialEq for GroupMemberKeys {
 
 impl Eq for GroupMemberKeys {}
 
+/// Selects the application-access lifecycle to install when a group activates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupActivationMode {
+    /// The group opens immediately for local writes and replication.
+    Open,
+    /// The group remains readable while its setup is distributed.
+    Distributing,
+}
+
 /// Application-access lifecycle for one hosted replication group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicationGroupLifecycle {
@@ -2199,6 +2239,15 @@ impl ReplicationGroupMaterialRecord {
             security_material: self.security_material,
         }
     }
+}
+
+/// Return whether this group makes the local member responsible for setup distribution.
+///
+/// The setup sender is always member zero in the new group. A setup needs
+/// outgoing distribution exactly when that sender is local and there is at
+/// least one other member.
+pub(crate) fn requires_setup_distribution(local_index: MemberIndex, member_count: usize) -> bool {
+    local_index == MemberIndex::new(0) && member_count > 1
 }
 
 impl fmt::Debug for ReplicationGroupMaterialRecord {

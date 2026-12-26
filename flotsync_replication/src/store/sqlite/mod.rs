@@ -13,7 +13,10 @@ use crate::{
         EncryptedGroupSecurityMaterial,
         EncryptedLocalMemberPrivateKeys,
         EncryptedStoreSecret,
+        GroupActivationMode,
         GroupDatasetSchemaRef,
+        GroupInvitation,
+        GroupInvitationSource,
         GroupMemberKeys,
         GroupSchema,
         LocalIdentityProvisioningStore,
@@ -32,6 +35,7 @@ use crate::{
         PageLimit,
         PendingGroupActivationRecord,
         PendingGroupDecisionRecord,
+        PendingGroupDistribution,
         PendingGroupWorkKey,
         ReplicationGroupLifecycle,
         ReplicationGroupMaterialRecord,
@@ -62,12 +66,12 @@ use crate::{
         WritableReplicationGroupVersionRecord,
         ensure_matching_transition_dataset_references,
         invalid_default_group_security_material,
+        requires_setup_distribution,
     },
     codecs::{
         messages::{UpdateMessageProtoSource, VersionVectorCodecError, VersionVectorProtoCodec},
         pending_group::{
             PendingGroupPayloadKind,
-            decode_pending_group_activation_payload,
             decode_pending_group_decision_payload,
             encode_pending_group_activation_payload,
             encode_pending_group_decision_payload,
@@ -986,6 +990,31 @@ impl ReplicationStoreReadTransaction for SqliteReplicationStoreTransaction {
         .boxed()
     }
 
+    fn load_pending_group_distributions_into<'a>(
+        &'a mut self,
+        cursor: &'a mut PageCursor<()>,
+        batch: &'a mut OwnedNoMetadataPageBatch<'a, PendingGroupDistribution>,
+    ) -> BoxFuture<'a, Result<(), PageError>> {
+        let transaction_id = self.transaction_id;
+        async move {
+            let page = cursor.begin_page::<SqliteTextPageContinuation, _>(transaction_id, batch)?;
+            pending_groups::load_pending_group_distributions_into(
+                self.assert_open_connection(),
+                page,
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn load_pending_group_distribution<'a>(
+        &'a mut self,
+        group_id: &'a GroupId,
+    ) -> BoxFuture<'a, Result<Option<PendingGroupDistribution>, StoreError>> {
+        async move { load_pending_group_distribution(self.assert_open_connection(), group_id).await }
+            .boxed()
+    }
+
     fn release(mut self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>> {
         async move {
             let connection = self
@@ -1024,10 +1053,16 @@ impl ReplicationStoreTransaction for SqliteReplicationStoreTransaction {
         &mut self,
         group_id: GroupId,
         version_vector: VersionVector,
+        mode: GroupActivationMode,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         async move {
-            activate_replication_group(self.assert_open_connection(), group_id, &version_vector)
-                .await
+            activate_replication_group(
+                self.assert_open_connection(),
+                group_id,
+                &version_vector,
+                mode,
+            )
+            .await
         }
         .boxed()
     }
@@ -1150,6 +1185,35 @@ impl ReplicationStoreTransaction for SqliteReplicationStoreTransaction {
         key: PendingGroupWorkKey,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         async move { remove_pending_group_activation(self.assert_open_connection(), key).await }
+            .boxed()
+    }
+
+    fn insert_pending_group_creation_distribution(
+        &mut self,
+        invitation: GroupInvitation,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            insert_pending_group_creation_distribution(self.assert_open_connection(), invitation)
+                .await
+        }
+        .boxed()
+    }
+
+    fn promote_pending_group_replacement_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            promote_pending_group_replacement_distribution(self.assert_open_connection(), key).await
+        }
+        .boxed()
+    }
+
+    fn complete_pending_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move { complete_pending_group_distribution(self.assert_open_connection(), key).await }
             .boxed()
     }
 
@@ -1372,7 +1436,7 @@ CREATE TABLE IF NOT EXISTS staged_reliable_delivery_work (
     "
 CREATE TABLE IF NOT EXISTS pending_group_work (
     new_group_id TEXT PRIMARY KEY NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('decision', 'activation')),
+    state TEXT NOT NULL CHECK (state IN ('decision', 'activation', 'distribution')),
     work_kind TEXT NOT NULL,
     old_group_id TEXT,
     payload BLOB NOT NULL,
