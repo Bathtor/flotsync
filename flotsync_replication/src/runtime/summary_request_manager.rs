@@ -741,7 +741,9 @@ mod tests {
                 .expect("summary request should be submitted")
                 .expect("reliable-delivery probe should stay live");
             self.reliable_delivery_cursor.set(observed.index() + 1);
-            let ReliableDeliveryPortRequest::Submit(submit) = observed.request();
+            let ReliableDeliveryPortRequest::Submit(submit) = observed.request() else {
+                panic!("summary request should use ordinary reliable delivery");
+            };
             let memberships = self.group_memberships.snapshot();
             let decode_context = RuntimeMessageDecodeContext::new(memberships.as_ref());
             let message = RuntimeMessage::decode_proto_view_from_slice_with(

@@ -3,14 +3,28 @@
 use super::*;
 use crate::{
     api::STORE_UNKNOWN,
-    delivery::ingress::{DeliveryIngressComponent, DeliveryInterestConfig, DeliveryTargetHint},
-    store::test_support::{ControlledStore, ReliableDeliveryLoadFault, classified_store_error},
+    delivery::{
+        contracts::{
+            ReliableDeliveryBatchId,
+            ReliableDeliveryPublishError,
+            ReliableDeliveryStageResult,
+        },
+        ingress::{DeliveryIngressComponent, DeliveryInterestConfig, DeliveryTargetHint},
+    },
+    store::test_support::{
+        ControlledStore,
+        DiscardFault,
+        PublishFault,
+        ReliableDeliveryLoadFault,
+        classified_store_error,
+    },
     test_support::{
         SqliteStoreTestOwner,
         TestGroupMemberships,
         load_test_delivery_security,
         provision_test_security,
         provisioned_sqlite_store,
+        wait_for_test_reply,
     },
 };
 use flotsync_core::{ApplicationId, GroupId};
@@ -49,6 +63,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     future::Future as _,
     net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::mpsc,
     task::Context,
     time::{Duration, Instant, SystemTime},
@@ -72,14 +87,20 @@ struct ReliableDeliveryClientProbe {
     delivery: RequiredPort<ReliableDeliveryPort>,
     /// Channel receiving owned client indications for assertions.
     indications: mpsc::Sender<ReliableDeliveryPortIndication>,
+    /// Sends private first-stage replies to the test.
+    stage_results: mpsc::Sender<ReliableDeliveryStageResult>,
 }
 
 impl ReliableDeliveryClientProbe {
-    fn new(indications: mpsc::Sender<ReliableDeliveryPortIndication>) -> Self {
+    fn new(
+        indications: mpsc::Sender<ReliableDeliveryPortIndication>,
+        stage_results: mpsc::Sender<ReliableDeliveryStageResult>,
+    ) -> Self {
         Self {
             ctx: ComponentContext::uninitialised(),
             delivery: RequiredPort::uninitialised(),
             indications,
+            stage_results,
         }
     }
 }
@@ -96,10 +117,13 @@ impl Require<ReliableDeliveryPort> for ReliableDeliveryClientProbe {
 }
 
 impl Actor for ReliableDeliveryClientProbe {
-    type Message = Never;
+    type Message = ReliableDeliveryStageResult;
 
-    fn receive_local(&mut self, _msg: Self::Message) -> HandlerResult {
-        unreachable!("Never type is empty")
+    fn receive_local(&mut self, result: Self::Message) -> HandlerResult {
+        self.stage_results
+            .send(result)
+            .expect("stage result receiver must stay live");
+        Handled::OK
     }
 }
 
@@ -164,6 +188,8 @@ struct FullStackHarness {
     client: Arc<Component<ReliableDeliveryClientProbe>>,
     ingress_cursor: Cell<usize>,
     client_rx: mpsc::Receiver<ReliableDeliveryPortIndication>,
+    /// Receives private first-stage replies addressed to this harness's client.
+    stage_results: mpsc::Receiver<ReliableDeliveryStageResult>,
     local_addr: SocketAddr,
 }
 
@@ -243,9 +269,10 @@ impl FullStackHarness {
             .system()
             .create(TransportRouteDiscoveryPort::tester_component_sidecar);
         let (client_tx, client_rx) = mpsc::channel();
+        let (stage_results_tx, stage_results) = mpsc::channel();
         let client = core
             .system()
-            .create(move || ReliableDeliveryClientProbe::new(client_tx));
+            .create(move || ReliableDeliveryClientProbe::new(client_tx, stage_results_tx));
 
         biconnect_components::<RouteTransportPort<TransportRouteKey>, _, _>(
             core.manager(),
@@ -293,6 +320,7 @@ impl FullStackHarness {
             client,
             ingress_cursor: Cell::new(0),
             client_rx,
+            stage_results,
             local_addr,
         }
     }
@@ -327,12 +355,49 @@ impl FullStackHarness {
         );
     }
 
-    fn submit(&self, submit: ReliableDeliverySubmit) {
+    /// Triggers a request from the harness client's connected port.
+    fn request(&self, request: ReliableDeliveryPortRequest) {
         self.client.on_definition(|component| {
-            component
-                .delivery
-                .trigger(ReliableDeliveryPortRequest::Submit(submit));
+            component.delivery.trigger(request);
         });
+    }
+
+    fn submit(&self, submit: ReliableDeliverySubmit) {
+        self.request(ReliableDeliveryPortRequest::Submit(submit));
+    }
+
+    fn stage_first(&self, submit: ReliableDeliverySubmit) -> ReliableDeliveryBatchHandle {
+        let correlation_id = Uuid::new_v4();
+        self.request_stage_first(submit, correlation_id, self);
+        self.wait_for_stage_result(correlation_id)
+            .expect("first batch message should stage")
+    }
+
+    /// Triggers the first stage on this port with the chosen reply recipient.
+    fn request_stage_first(
+        &self,
+        submit: ReliableDeliverySubmit,
+        correlation_id: Uuid,
+        replies: &Self,
+    ) {
+        self.request(ReliableDeliveryPortRequest::SubmitStaged {
+            submit,
+            correlation_id,
+            reply_to: replies.client.actor_ref().recipient(),
+        });
+    }
+
+    /// Expects the next private reply to match the request's correlation ID.
+    fn wait_for_stage_result(
+        &self,
+        correlation_id: Uuid,
+    ) -> Result<ReliableDeliveryBatchHandle, ReliableDeliveryBatchError> {
+        let received = self
+            .stage_results
+            .recv_timeout(WAIT_TIMEOUT)
+            .expect("first-stage request should reply to the chosen client");
+        assert_eq!(received.correlation_id, correlation_id);
+        received.result
     }
 
     fn wait_for_delivery(&self) -> ReliableDeliveryDeliver {
@@ -971,19 +1036,12 @@ fn configured_outbound_attempt_limit_defers_the_third_full_envelope_load() {
         MessageId(Uuid::from_u128(421)),
         MessageId(Uuid::from_u128(422)),
     ];
-    for (message_id, payload) in message_ids.into_iter().zip([
-        b"first".as_slice(),
-        b"second".as_slice(),
-        b"third".as_slice(),
-    ]) {
-        sender.submit(reliable_submit(
-            alice.clone(),
-            bob.clone(),
-            message_id,
-            payload,
-        ));
-        sender.wait_for_stored_envelope(message_id);
-    }
+    let submit = |id, payload| reliable_submit(alice.clone(), bob.clone(), id, payload);
+    sender.submit(submit(message_ids[0], b"first"));
+    sender.wait_for_stored_envelope(message_ids[0]);
+    let batch = sender.stage_first(submit(message_ids[1], b"second"));
+    wait_for_test_reply(batch.stage(submit(message_ids[2], b"third"))).unwrap();
+    wait_for_test_reply(batch.publish()).unwrap();
 
     sender.discovery_source.actor_ref().inject_indication(
         TransportDiscoveryRouteUpdate::PeerRoutes {
@@ -1861,17 +1919,18 @@ fn cleanup_retains_work_until_outstanding_transport_result_converges() {
 }
 
 #[test]
-fn transient_transport_failure_retains_the_stored_envelope_for_retry() {
+fn transient_transport_failure_keeps_the_published_batch_envelope_for_retry() {
     let alice = member_identity(&["alice"]);
     let bob = member_identity(&["bob"]);
     let sender = FullStackHarness::new(alice.clone());
     let message_id = MessageId(Uuid::from_u128(414));
-    sender.submit(reliable_submit(
+    let batch = sender.stage_first(reliable_submit(
         alice,
         bob,
         message_id,
-        b"retain after transient failure",
+        b"keep after transient failure",
     ));
+    wait_for_test_reply(batch.publish()).unwrap();
     let original_envelope = sender.wait_for_stored_envelope(message_id);
     let coverage_key = TransportRouteKey::Udp(UdpRouteKey {
         remote_addr: localhost(9),
@@ -2060,6 +2119,438 @@ fn acknowledgement_cleanup_waits_for_the_blocking_envelope_load() {
     assert_eq!(blocking_store.removal_calls(), 1);
 }
 
+/// Creates a sender with observable stages and full-envelope loads.
+fn batch_sender(
+    alice: &MemberIdentity,
+) -> (
+    FullStackHarness,
+    Arc<ControlledStore<crate::SqliteReplicationStore>>,
+) {
+    let (security, store) = test_delivery_security_and_store(alice);
+    let controlled = Arc::new(ControlledStore::new(store.clone()));
+    let sender = FullStackHarness::with_system_security_and_store(
+        alice.clone(),
+        build_delivery_test_system(),
+        security,
+        store,
+        controlled.clone(),
+        None,
+    );
+    (sender, controlled)
+}
+
+#[test]
+fn pipelined_stages_are_serial_and_publish_without_waiting_for_a_route() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    let receiver = FullStackHarness::new(bob.clone());
+    let ids = [501, 502, 503].map(|id| MessageId(Uuid::from_u128(id)));
+    let submit = |id| reliable_submit(alice.clone(), bob.clone(), id, b"pipelined batch");
+    let batch = sender.stage_first(submit(ids[0]));
+    let (second_started, second_release) = store.gate_stage(false);
+    let (third_started, third_release) = store.gate_stage(false);
+    let second = batch.stage(submit(ids[1]));
+    let third = batch.stage(submit(ids[2]));
+    assert_eq!(second_started.recv_timeout(WAIT_TIMEOUT).unwrap(), ids[1]);
+    assert!(matches!(
+        third_started.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    second_release.fulfil(()).unwrap();
+    assert_eq!(third_started.recv_timeout(WAIT_TIMEOUT).unwrap(), ids[2]);
+    third_release.fulfil(()).unwrap();
+    wait_for_test_reply(second).unwrap();
+    wait_for_test_reply(third).unwrap();
+
+    sender.reliable.on_definition(|component| {
+        assert!(component.outbound.ready.is_empty());
+        assert!(component.outbound.work_items.is_empty());
+        assert!(component.outbound.waiting.get(&bob).is_none());
+    });
+    assert_eq!(store.full_loads(), [] as [MessageId; 0]);
+    assert_eq!(
+        wait_for_test_reply(sender.store.load_reliable_delivery_work_metadata()).unwrap(),
+        [] as [StoredReliableDeliveryWorkMetadata; 0],
+    );
+    wait_for_test_reply(batch.publish()).unwrap();
+    assert_eq!(store.full_loads(), [] as [MessageId; 0]);
+    for id in ids {
+        sender.wait_for_sender_route_state(
+            id,
+            &RouteActiveState::WaitingForRoute {
+                reason: PendingRouteReason::ReachabilityUnknown,
+            },
+        );
+    }
+
+    sender.publish_direct_route(bob, receiver.local_addr);
+    let delivered: HashSet<_> = (0..ids.len())
+        .map(|_| receiver.wait_for_delivery().envelope.header.message_id)
+        .collect();
+    assert_eq!(delivered, HashSet::from(ids));
+}
+
+#[test]
+fn pending_stage_failure_invalidates_queued_requests_and_preserves_other_batches() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    let ids = [511, 512, 513, 514].map(|id| MessageId(Uuid::from_u128(id)));
+    let submit = |id| reliable_submit(alice.clone(), bob.clone(), id, b"batch failure");
+    let invalidated = sender.stage_first(submit(ids[0]));
+    let unaffected = sender.stage_first(submit(ids[3]));
+    let (started, release) = store.gate_stage(true);
+    let failed = invalidated.stage(submit(ids[1]));
+    let queued = invalidated.stage(submit(ids[2]));
+    assert_eq!(started.recv_timeout(WAIT_TIMEOUT).unwrap(), ids[1]);
+    release.fulfil(()).unwrap();
+    assert!(matches!(
+        wait_for_test_reply(failed),
+        Err(ReliableDeliveryBatchError::Store { .. })
+    ));
+    assert!(matches!(
+        wait_for_test_reply(queued),
+        Err(ReliableDeliveryBatchError::Stale { .. })
+    ));
+    assert_eq!(store.batch_discards(), 1);
+    assert!(matches!(
+        wait_for_test_reply(invalidated.discard()),
+        Err(ReliableDeliveryBatchError::Stale { .. })
+    ));
+
+    wait_for_test_reply(unaffected.publish()).unwrap();
+    for id in &ids[..3] {
+        wait_for_test_reply(sender.stage_first(submit(*id)).discard()).unwrap();
+    }
+}
+
+#[test]
+fn ready_route_keeps_staged_ids_off_transport_and_ordinary_submit_until_publish() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    let receiver = FullStackHarness::new(bob.clone());
+    sender.publish_direct_route(bob.clone(), receiver.local_addr);
+    receiver.publish_direct_route(alice.clone(), sender.local_addr);
+    let id = MessageId(Uuid::from_u128(521));
+    let submit = |id| reliable_submit(alice.clone(), bob.clone(), id, b"staged payload");
+    let success_id = Uuid::from_u128(801);
+    let (started, release) = store.gate_stage(false);
+    sender.request_stage_first(submit(id), success_id, &receiver);
+    assert_eq!(started.recv_timeout(WAIT_TIMEOUT).unwrap(), id);
+    assert!(matches!(
+        receiver.stage_results.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    release.fulfil(()).unwrap();
+    let batch = receiver.wait_for_stage_result(success_id).unwrap();
+    let ordinary_id = MessageId(Uuid::from_u128(522));
+    sender.submit(submit(ordinary_id));
+    let ordinary = receiver.wait_for_delivery();
+    assert_eq!(ordinary.envelope.header.message_id, ordinary_id);
+    let duplicate_id = Uuid::from_u128(802);
+    sender.request_stage_first(submit(ordinary_id), duplicate_id, &receiver);
+    let duplicate = receiver.wait_for_stage_result(duplicate_id);
+    assert!(
+        matches!(duplicate, Err(ReliableDeliveryBatchError::Duplicate { message_id, .. }) if message_id == ordinary_id)
+    );
+    assert_eq!(store.batch_discards(), 0);
+    let next = sender.stage_first(submit(MessageId(Uuid::from_u128(526))));
+    assert_eq!(next.id, ReliableDeliveryBatchId(1));
+    wait_for_test_reply(next.discard()).unwrap();
+    ordinary.processed.complete().unwrap();
+    sender.wait_for_sender_work_clear(ordinary_id);
+    assert!(matches!(
+        sender.stage_results.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert!(!store.full_loads().contains(&id));
+    assert_eq!(store.store_attempts().len(), 1);
+
+    drop(batch.publish());
+    assert_eq!(receiver.wait_for_delivery().envelope.header.message_id, id);
+    assert!(store.full_loads().contains(&id));
+}
+
+#[test]
+fn ordinary_and_staged_admission_reject_reused_staged_message_ids() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let sender = FullStackHarness::new(alice.clone());
+    let id = MessageId(Uuid::from_u128(525));
+    let submit = || reliable_submit(alice.clone(), bob.clone(), id, b"staged ID reuse");
+    let batch = sender.stage_first(submit());
+    sender.reliable.on_definition(|component| {
+        let ordinary = catch_unwind(AssertUnwindSafe(|| component.admit_submit(submit())));
+        let staged = catch_unwind(AssertUnwindSafe(|| {
+            let (reply, _observer) = promise();
+            component.receive_local(ReliableDeliveryMessage {
+                batch_id: batch.id,
+                reply,
+                operation: batch::Operation::Stage { submit: submit() },
+            })
+        }));
+        assert!(ordinary.is_err());
+        assert!(staged.is_err());
+    });
+    wait_for_test_reply(batch.discard()).unwrap();
+}
+
+#[test]
+fn colliding_additional_stage_discards_only_its_batch_and_rejects_queued_stages() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    let submit = |id| {
+        reliable_submit(
+            alice.clone(),
+            bob.clone(),
+            MessageId(Uuid::from_u128(id)),
+            b"batch admission",
+        )
+    };
+    let ordinary = submit(561);
+    let ordinary_id = ordinary.envelope.header.message_id;
+    sender.submit(ordinary.clone());
+    sender.wait_for_stored_envelope(ordinary_id);
+    let unaffected = sender.stage_first(submit(562));
+    let succeeds = sender.stage_first(submit(563));
+    let fails = sender.stage_first(submit(564));
+    let (stage_started, _release) = store.gate_stage(false);
+    for (index, (batch, fail_discard)) in [(succeeds, false), (fails, true)].into_iter().enumerate()
+    {
+        if fail_discard {
+            store.fault_next_discard(DiscardFault::Error);
+        }
+        let rejected = batch.stage(ordinary.clone());
+        let queued = batch.stage(submit(565));
+        let failure = wait_for_test_reply(rejected).unwrap_err();
+        let duplicate = if fail_discard {
+            let ReliableDeliveryBatchError::Cleanup {
+                source, cleanup, ..
+            } = failure
+            else {
+                panic!("failed discard should preserve both causes");
+            };
+            assert_eq!(cleanup.classification(), STORE_UNKNOWN);
+            *source
+        } else {
+            failure
+        };
+        assert!(
+            matches!(duplicate, ReliableDeliveryBatchError::Duplicate { message_id, .. } if message_id == ordinary_id)
+        );
+        assert!(matches!(
+            wait_for_test_reply(queued),
+            Err(ReliableDeliveryBatchError::Stale { .. })
+        ));
+        assert_eq!(store.batch_discards(), index + 1);
+        assert!(matches!(
+            stage_started.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+    wait_for_test_reply(unaffected.publish()).unwrap();
+}
+
+#[test]
+fn exhausted_batch_ids_reply_with_correlation_before_delivery_fails() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    sender
+        .reliable
+        .on_definition(|component| component.outbound.batch_staging_registry.exhaust_ids());
+    let correlation_id = Uuid::from_u128(820);
+    let submit = reliable_submit(
+        alice,
+        bob,
+        MessageId(Uuid::from_u128(570)),
+        b"exhausted IDs",
+    );
+    sender.request_stage_first(submit, correlation_id, &sender);
+    assert!(matches!(
+        sender.wait_for_stage_result(correlation_id),
+        Err(ReliableDeliveryBatchError::Exhausted { .. })
+    ));
+    eventually(
+        WAIT_TIMEOUT,
+        || sender.reliable.is_destroyed(),
+        "delivery must fail when batch IDs are exhausted",
+    );
+    assert_eq!(store.batch_discards(), 0);
+}
+
+#[test]
+fn seal_failure_invalidates_the_batch() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    let id = MessageId(Uuid::from_u128(523));
+    let first = reliable_submit(alice.clone(), bob, id, b"single stage");
+    let batch = sender.stage_first(first.clone());
+    let invalid = reliable_submit(
+        alice.clone(),
+        alice,
+        MessageId(Uuid::from_u128(524)),
+        b"self send",
+    );
+    assert!(matches!(
+        wait_for_test_reply(batch.stage(invalid)),
+        Err(ReliableDeliveryBatchError::Seal {
+            retryable: false,
+            ..
+        })
+    ));
+    assert_eq!(store.batch_discards(), 1);
+    assert!(matches!(
+        wait_for_test_reply(batch.publish()),
+        Err(ReliableDeliveryBatchError::Stale { .. })
+    ));
+    wait_for_test_reply(sender.stage_first(first).discard()).unwrap();
+}
+
+#[test]
+fn rollback_and_uncertain_publication_are_resolved_by_one_discard() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, store) = batch_sender(&alice);
+    let id = MessageId(Uuid::from_u128(531));
+    let submit = |id| reliable_submit(alice.clone(), bob.clone(), id, b"reconcile publication");
+    for (index, fault) in [
+        PublishFault::Rollback,
+        PublishFault::UncertainUncommitted,
+        PublishFault::UncertainCommitted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let batch = sender.stage_first(submit(id));
+        store.fault_batch(fault, None);
+        let result = wait_for_test_reply(batch.publish());
+        if matches!(fault, PublishFault::UncertainCommitted) {
+            result.unwrap();
+            sender.wait_for_stored_envelope(id);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ReliableDeliveryBatchError::NotPublished { .. })
+            ));
+            assert!(
+                wait_for_test_reply(sender.store.load_reliable_delivery_work(id))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(store.batch_discards(), index + 1);
+    }
+
+    let cleanup_id = MessageId(Uuid::from_u128(532));
+    let batch = sender.stage_first(submit(cleanup_id));
+    store.fault_batch(PublishFault::Rollback, Some(DiscardFault::Error));
+    let Err(ReliableDeliveryBatchError::Cleanup {
+        source, cleanup, ..
+    }) = wait_for_test_reply(batch.publish())
+    else {
+        panic!("rollback should report failure together with its cleanup error");
+    };
+    assert!(matches!(
+        *source,
+        ReliableDeliveryBatchError::NotPublished { .. }
+    ));
+    assert_eq!(cleanup.classification(), STORE_UNKNOWN);
+}
+
+#[test]
+fn unresolved_publication_fails_delivery_without_repeating_reconciliation() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    for (fault, partial) in [(DiscardFault::Count(1), true), (DiscardFault::Error, false)] {
+        let (sender, store) = batch_sender(&alice);
+        let first = reliable_submit(
+            alice.clone(),
+            bob.clone(),
+            MessageId(Uuid::from_u128(541)),
+            b"unresolved",
+        );
+        let second = reliable_submit(
+            alice.clone(),
+            bob.clone(),
+            MessageId(Uuid::from_u128(542)),
+            b"unresolved",
+        );
+        let batch = sender.stage_first(first);
+        wait_for_test_reply(batch.stage(second)).unwrap();
+        store.fault_batch(PublishFault::UncertainUncommitted, Some(fault));
+        let Err(ReliableDeliveryBatchError::Unresolved { source, .. }) =
+            wait_for_test_reply(batch.publish())
+        else {
+            panic!("publication should remain unresolved");
+        };
+        let ReliableDeliveryPublishError::CommitUncertain {
+            source: commit_failure,
+            ..
+        } = &source.source
+        else {
+            panic!("unresolved publication should preserve the uncertain commit");
+        };
+        assert_eq!(commit_failure.classification(), STORE_UNKNOWN);
+        match &source.reconciliation {
+            ReliableDeliveryBatchReconciliationError::Count {
+                actual, expected, ..
+            } => {
+                assert!(partial);
+                assert_eq!((*actual, *expected), (1, 2));
+            }
+            ReliableDeliveryBatchReconciliationError::Discard { source, .. } => {
+                assert!(!partial);
+                assert_eq!(source.classification(), STORE_UNKNOWN);
+            }
+        }
+        eventually(
+            WAIT_TIMEOUT,
+            || sender.reliable.is_destroyed(),
+            "delivery must fail when publication is unresolved",
+        );
+        assert_eq!(store.batch_discards(), 1);
+        assert_eq!(store.full_loads(), [] as [MessageId; 0]);
+    }
+}
+
+#[test]
+fn same_instance_restart_invalidates_old_batches_and_purges_abandoned_rows() {
+    let alice = member_identity(&["alice"]);
+    let bob = member_identity(&["bob"]);
+    let (sender, _) = batch_sender(&alice);
+    let id = MessageId(Uuid::from_u128(551));
+    let submit = || reliable_submit(alice.clone(), bob.clone(), id, b"restart stage");
+    let before = sender.stage_first(submit());
+    sender
+        .core
+        .system()
+        .stop_notify(&sender.reliable)
+        .wait_timeout(WAIT_TIMEOUT)
+        .unwrap();
+    start_component(sender.core.system(), &sender.reliable);
+    assert_eq!(
+        wait_for_test_reply(
+            sender
+                .store
+                .discard_reliable_delivery_batch(ReliableDeliveryBatchId(0))
+        )
+        .unwrap(),
+        0,
+    );
+    let after = sender.stage_first(submit());
+    assert!(matches!(
+        wait_for_test_reply(before.discard()),
+        Err(ReliableDeliveryBatchError::Stale { .. })
+    ));
+    wait_for_test_reply(after.publish()).unwrap();
+    sender.wait_for_stored_envelope(id);
+}
+
 #[test]
 fn restart_restores_metadata_and_reuses_the_stored_envelope_after_route_discovery() {
     let alice = member_identity(&["alice"]);
@@ -2076,12 +2567,20 @@ fn restart_restores_metadata_and_reuses_the_stored_envelope_after_route_discover
         sqlite_store.clone(),
         None,
     );
-    first_sender.submit(reliable_submit(
+    let abandoned_id = MessageId(Uuid::from_u128(414));
+    let abandoned = first_sender.stage_first(reliable_submit(
+        alice.clone(),
+        bob.clone(),
+        abandoned_id,
+        b"abandoned batch",
+    ));
+    let published = first_sender.stage_first(reliable_submit(
         alice.clone(),
         bob.clone(),
         message_id,
         b"restart envelope",
     ));
+    wait_for_test_reply(published.publish()).unwrap();
     let original_envelope = first_sender.wait_for_stored_envelope(message_id);
     first_sender.shutdown_for_restart();
 
@@ -2094,13 +2593,13 @@ fn restart_restores_metadata_and_reuses_the_stored_envelope_after_route_discover
         },
         encoded_envelope: Bytes::from_static(b"unselected envelope"),
     };
-    block_on(sqlite_store.store_reliable_delivery_work(waiting_work))
+    wait_for_test_reply(sqlite_store.store_reliable_delivery_work(waiting_work))
         .expect("additional sender work should persist before restart");
 
     let observed_store = Arc::new(ControlledStore::new(sqlite_store.clone()));
     let reliable_store: Arc<dyn ReliableDeliveryStore> = observed_store.clone();
     let restarted_sender = FullStackHarness::with_system_security_and_store(
-        alice,
+        alice.clone(),
         build_delivery_test_system(),
         security,
         sqlite_store,
@@ -2115,7 +2614,18 @@ fn restart_restores_metadata_and_reuses_the_stored_envelope_after_route_discover
             },
         );
     }
-    assert!(observed_store.full_loads().is_empty());
+    assert_eq!(observed_store.full_loads(), [] as [MessageId; 0]);
+    let fresh = restarted_sender.stage_first(reliable_submit(
+        alice,
+        bob.clone(),
+        abandoned_id,
+        b"reused after purge",
+    ));
+    assert!(matches!(
+        wait_for_test_reply(abandoned.publish()),
+        Err(ReliableDeliveryBatchError::ReplyLost { .. })
+    ));
+    wait_for_test_reply(fresh.discard()).unwrap();
 
     let receiver = FullStackHarness::new(bob.clone());
     restarted_sender.publish_direct_route(bob, receiver.local_addr);

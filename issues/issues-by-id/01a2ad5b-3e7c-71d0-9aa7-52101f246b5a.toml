@@ -1,0 +1,15 @@
+id = "01a2ad5b-3e7c-71d0-9aa7-52101f246b5a"
+ref = "flotsync-ncx"
+title = "Consider public version vector protobuf codecs"
+body = "MaintainRS needs to persist peer summaries without expanding synced and override vectors (maintain-rs-m5t.14.1). At 819acbbf the generated protobuf types are accessible, but VersionVectorProtoCodec and CompactVersionVectorProtoCodec in flotsync_replication/src/codecs/messages/versions.rs are crate-private. Evaluate whether to expose checked encoding and decoding, especially the self-describing form. Weigh avoiding duplicate conversions and validation against exposing implementation details, compatibility commitments and context-dependent decoding. Compare a narrow public interface with keeping the adapters private. Record the decision with rationale before any implementation. No API change is presumed."
+status = "open"
+type = "task"
+priority = 1
+created_at = "2026-12-25T13:19:27.868292Z"
+updated_at = "2026-12-25T13:29:53.836894Z"
+
+[[comments]]
+id = "01a2ad64-cbac-7a40-9bad-b57d97d7b792"
+author = "codex"
+body = "One concrete boundary to weigh at 819acbbf: flotsync_replication/src/codecs/messages/versions.rs accepts an override at position zero for a one-member vector, while flotsync_core/src/versions/flat_vector.rs:371,403 asserts that singleton overrides are unsupported during comparison. Consider aligning validation and comparison guarantees before offering a public codec. MaintainRS rejects this representation and accepts a one-member Synced vector."
+created_at = "2026-12-25T13:29:53.836894Z"

@@ -12,11 +12,11 @@ At-least-once submission is deliberate. After an ambiguous outcome, repeat the e
 
 ## Delivery protocol
 
-A. Obtain an opaque staging handle. Stage exactly one ordinary reliable submission per request and confirm it after sealing and storing that envelope. The runtime walks recipients incrementally, reuses shared payload buffers and waits for each confirmation before submitting the next. Neither side collects a batch of submissions or sealed envelopes in memory. All individual confirmations together authorise the caller to commit locally. Only Publish releases the whole batch. Stage never schedules transport. On rejection discard partial work and report the failure before any local change. No remote recipients means no delivery work and no reason to delay Open.
+A. Obtain an opaque staging handle with the first successful Stage. Stage exactly one ordinary reliable submission per request and confirm it after sealing and storing that envelope. The runtime can pipeline subsequent individual submissions with shared payload buffers and no explicit window. Reliable delivery processes one request at a time without building a collection of sealed envelopes. All individual confirmations together authorise the caller to commit locally. Only Publish releases the whole batch. Stage never schedules transport. On rejection discard partial work and report the failure before any local change. No remote recipients means no delivery work and no reason to delay Open.
 
 B. Publish consumes the handle. Only published envelopes enter ordinary reliable work, with their original per-attempt IDs, timestamps and sealed bytes. Acknowledge after persistence, independently of routes, transport slots and peer replies. Preserve existing exact-byte retries, acknowledgement cleanup, scheduler bounds and startup loading. Never overwrite unrelated live work on ID collision. Reconcile a store commit with uncertain outcome before retrying promotion or scheduling, including a crash after promotion but before live registration. Repeated or stale handle use must never publish another batch.
 
-C. Allow discard before publication. Clean up on explicit cancellation, failed staging, lost stage reply, abandoned handle and restart. Invalidate handles across component lifetimes. Dropping an application observer must leave accepted work running. Never expire a batch silently while its caller can still publish. No open database transaction or borrowed connection across an actor round trip. Avoid deadlock with Kompact block_on by using direct promise replies or a resumable state machine, including shutdown. Keep one wait independent of peer availability.
+C. Allow discard before publication. Clean up on explicit discard or failed staging. Clean up abandoned batches, including lost Stage replies, on startup only. Bind handles to the issuing ActorRef and an ascending batch number that never resets on the same component. Dropping an application observer must leave accepted work running. Never expire a batch silently while its caller can still publish. No open database transaction or borrowed connection across an actor round trip. Avoid deadlock with Kompact block_on by using direct promise replies or a resumable state machine, including shutdown. Keep one wait independent of peer availability.
 
 ## Replication lifecycle and recovery
 
@@ -55,13 +55,13 @@ L. Cover empty, single and mixed recipient sets, unavailable routes, retryable s
 Estimates include tests and documentation. Each slice is tracked as a child issue.
 
 T1. flotsync-p13.1 — Delivery storage, batch lifecycle and atomic promotion, 350–550 LOC.
-T2. flotsync-p13.2 — Individual Stage requests, batch Publish, scheduling and confirmation, 350–550 LOC. Depends on T1.
+T2. flotsync-p13.2 — Individual Stage requests, batch Publish, scheduling and confirmation, 560–840 LOC. Depends on T1.
 T3. flotsync-p13.3 — Replication lifecycle, persisted setup inputs and replay construction, 450–700 LOC. Independent of T1/T2.
 T4. flotsync-p13.4 — Creation, shared distribution recovery, API and listener handling, 400–650 LOC. Depends on T2/T3.
 T5. flotsync-p13.5 — Membership replacement, local activation recovery and incoming proposal handling, 450–700 LOC. Depends on T4.
 T6. flotsync-p13.6 — Cross-component interruption and restart matrix, 300–500 LOC. Depends on T4/T5. Include focused tests in each earlier slice.
 
-Total estimate is 2,300–3,650 LOC. Agree the detailed plan for each child before implementation."""
+Total estimate is 2,510–3,940 LOC. Agree the detailed plan for each child before implementation."""
 status = "in-progress"
 status_reason = "plan agreed"
 type = "task"
@@ -76,7 +76,7 @@ children = [
     "01a2ad1b-bab1-7561-9b56-f36c12ad4563",
 ]
 created_at = "2026-12-23T08:48:59.153599Z"
-updated_at = "2026-12-25T12:31:38.994371Z"
+updated_at = "2026-12-25T13:02:06.995284Z"
 
 [[links]]
 target = "01a20920-3ffe-79f1-aa1d-a2969769aa9f"

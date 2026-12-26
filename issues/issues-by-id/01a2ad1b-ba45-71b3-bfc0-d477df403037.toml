@@ -4,7 +4,9 @@ title = "Reliably distribute group creation invitations"
 body = """
 T4 of flotsync-p13. Stage one invitation at a time before local commit. Commit Distributing and recovery data together. Publish once, then open and clear work atomically before notifying. Handle no recipients, failure checkpoints and restart with the original identity. Build shared distribution recovery for T5.
 
-T4. Creation, shared distribution recovery, API and listener handling, 400–650 LOC. Depends on T2/T3."""
+T4. Creation, shared distribution recovery, API and listener handling, 400–650 LOC. Depends on T2/T3.
+
+Use the flotsync-p13.2 protocol for creation and the shared recovery path used by flotsync-p13.5. Record a pending first stage keyed by GroupId before triggering SubmitStaged on the single-provider delivery port. Supply the group UUID as correlation_id independently of the first envelope’s scope. Handle the private reply as an actor message and panic on duplicate responses as an invariant violation. Allow one outstanding attempt per group. Keep replication responsive to other groups while waiting. Use spawn_local to pipeline subsequent handle requests and observe every write before local commit. Never block the requesting component waiting for its own mailbox."""
 status = "open"
 type = "task"
 priority = 2
@@ -18,4 +20,4 @@ blocks = [
 ]
 parent = "01a2a216-e511-74d3-9944-a130ae23b173"
 created_at = "2026-12-25T12:10:05.253138Z"
-updated_at = "2026-12-25T12:31:38.782912Z"
+updated_at = "2026-12-26T08:43:19.519473Z"

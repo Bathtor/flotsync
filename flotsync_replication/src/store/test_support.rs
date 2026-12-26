@@ -10,6 +10,8 @@ use crate::{
     },
     delivery::{
         contracts::{
+            CommitUncertainSnafu,
+            NotCommittedSnafu,
             ReliableDeliveryBatchId,
             ReliableDeliveryPublishError,
             ReliableDeliveryReadSession,
@@ -23,6 +25,7 @@ use flotsync_core::MemberIdentity;
 use flotsync_utils::BoxFuture;
 use futures_util::FutureExt as _;
 use kompact::prelude::{KFuture, KPromise, promise};
+use snafu::ResultExt as _;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, mpsc},
@@ -43,6 +46,25 @@ pub(crate) enum ReliableDeliveryLoadFault {
     Missing,
     /// Return a store error with the supplied classification.
     Error(ErrorClassification),
+}
+
+/// Injects one publication result with a selected store state.
+#[derive(Clone, Copy)]
+pub(crate) enum PublishFault {
+    /// Returns a known rollback without moving rows.
+    Rollback,
+    /// Completes publication before returning an uncertain commit result.
+    UncertainCommitted,
+    /// Leaves staged rows in place and returns an uncertain commit result.
+    UncertainUncommitted,
+}
+
+/// Injects one discard result before touching the store.
+pub(crate) enum DiscardFault {
+    /// Reports an inconsistent row count.
+    Count(u64),
+    /// Returns a store failure without deleting rows.
+    Error,
 }
 
 /// Store wrapper providing shared observation, fault injection, and asynchronous gates for tests.
@@ -142,6 +164,35 @@ impl<S> ControlledStore<S> {
     /// Return how many full-envelope loads crossed the wrapper boundary.
     pub(crate) fn full_load_calls(&self) -> usize {
         self.lock_state().full_loads.len()
+    }
+
+    /// Gates the next stage after writing its row, then optionally reports failure.
+    pub(crate) fn gate_stage(&self, fail: bool) -> (mpsc::Receiver<MessageId>, KPromise<()>) {
+        let (release, gate) = promise();
+        let (started, observed) = mpsc::channel();
+        self.lock_state().stage_gates.push_back(StageGate {
+            started,
+            gate,
+            fail,
+        });
+        (observed, release)
+    }
+
+    /// Injects one publication fault and, optionally, one subsequent discard fault.
+    pub(crate) fn fault_batch(&self, publish: PublishFault, discard: Option<DiscardFault>) {
+        let mut state = self.lock_state();
+        state.publish_fault = Some(publish);
+        state.discard_fault = discard;
+    }
+
+    /// Injects a fault into the next batch discard.
+    pub(crate) fn fault_next_discard(&self, fault: DiscardFault) {
+        self.lock_state().discard_fault = Some(fault);
+    }
+
+    /// Returns the number of per-batch discard calls.
+    pub(crate) fn batch_discards(&self) -> usize {
+        self.lock_state().batch_discards
     }
 
     /// Return how many stored-row removals crossed the wrapper boundary.
@@ -250,7 +301,28 @@ where
         batch: ReliableDeliveryBatchId,
         work: StoredReliableDeliveryWork,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        self.inner.stage_reliable_delivery_work(batch, work)
+        let gate = self.lock_state().stage_gates.pop_front();
+        async move {
+            let id = work.metadata.message_id;
+            self.inner.stage_reliable_delivery_work(batch, work).await?;
+            if let Some(StageGate {
+                started,
+                gate,
+                fail,
+            }) = gate
+            {
+                started.send(id).expect("stage observer must stay live");
+                gate.await.expect("test must release the stage");
+                if fail {
+                    return Err(classified_store_error(
+                        crate::api::STORE_UNKNOWN,
+                        "injected stage failure after write",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     fn publish_reliable_delivery_batch(
@@ -258,15 +330,52 @@ where
         batch: ReliableDeliveryBatchId,
         expected_count: u64,
     ) -> BoxFuture<'_, Result<(), ReliableDeliveryPublishError>> {
-        self.inner
-            .publish_reliable_delivery_batch(batch, expected_count)
+        let fault = self.lock_state().publish_fault.take();
+        async move {
+            if matches!(fault, None | Some(PublishFault::UncertainCommitted)) {
+                self.inner
+                    .publish_reliable_delivery_batch(batch, expected_count)
+                    .await?;
+            }
+            match fault {
+                None => Ok(()),
+                Some(PublishFault::Rollback) => Err(classified_store_error(
+                    crate::api::STORE_UNKNOWN,
+                    "injected publication rollback",
+                ))
+                .context(NotCommittedSnafu),
+                Some(PublishFault::UncertainCommitted | PublishFault::UncertainUncommitted) => {
+                    Err(classified_store_error(
+                        crate::api::STORE_UNKNOWN,
+                        "injected uncertain publication",
+                    ))
+                    .context(CommitUncertainSnafu)
+                }
+            }
+        }
+        .boxed()
     }
 
     fn discard_reliable_delivery_batch(
         &self,
         batch: ReliableDeliveryBatchId,
     ) -> BoxFuture<'_, Result<u64, StoreError>> {
-        self.inner.discard_reliable_delivery_batch(batch)
+        let fault = {
+            let mut state = self.lock_state();
+            state.batch_discards += 1;
+            state.discard_fault.take()
+        };
+        async move {
+            match fault {
+                None => self.inner.discard_reliable_delivery_batch(batch).await,
+                Some(DiscardFault::Count(count)) => Ok(count),
+                Some(DiscardFault::Error) => Err(classified_store_error(
+                    crate::api::STORE_UNKNOWN,
+                    "injected batch discard failure",
+                )),
+            }
+        }
+        .boxed()
     }
 
     fn discard_all_unpublished_reliable_delivery_work(
@@ -305,6 +414,14 @@ where
 /// Mutable controls and observations protected by [`ControlledStore::state`].
 #[derive(Default)]
 struct ControlledStoreState {
+    /// Holds stage gates in submission order.
+    stage_gates: VecDeque<StageGate>,
+    /// Holds a fault until the next publication.
+    publish_fault: Option<PublishFault>,
+    /// Holds a fault until the next batch discard.
+    discard_fault: Option<DiscardFault>,
+    /// Counts the per-batch discards observed by this wrapper.
+    batch_discards: usize,
     /// Ordered read-transaction failures injected before delegating later calls.
     read_transaction_failures: VecDeque<ErrorClassification>,
     /// Exact work values observed at the persistence boundary.
@@ -323,4 +440,14 @@ struct ControlledStoreState {
     removal_failures: VecDeque<ErrorClassification>,
     /// Number of stored-row removal calls observed by this wrapper.
     removal_calls: usize,
+}
+
+/// Pauses a stage after writing so the test can inspect concurrent admission.
+struct StageGate {
+    /// Reports which message was written before pausing.
+    started: mpsc::Sender<MessageId>,
+    /// Releases the stage so it can return to the component.
+    gate: KFuture<()>,
+    /// When true, the wrapper reports failure after writing the row.
+    fail: bool,
 }

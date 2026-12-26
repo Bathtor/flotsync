@@ -2,7 +2,12 @@
 
 use super::{
     group_broadcast::{GroupBroadcastDeliver, GroupBroadcastSubmit},
-    reliable_delivery::{ReliableDeliveryDeliver, ReliableDeliverySubmit},
+    reliable_delivery::{
+        ReliableDeliveryBatchError,
+        ReliableDeliveryBatchHandle,
+        ReliableDeliveryDeliver,
+        ReliableDeliverySubmit,
+    },
     shared::MessageId,
 };
 use crate::api::{OwnedPageBatchInput, PageBatch, PageCursor, PageError, StoreError, VecPageBatch};
@@ -10,9 +15,10 @@ use bytes::Bytes;
 use flotsync_core::MemberIdentity;
 use flotsync_utils::BoxFuture;
 use futures_util::FutureExt as _;
-use kompact::prelude::Port;
+use kompact::prelude::{Port, Recipient};
 use snafu::Snafu;
 use std::time::SystemTime;
+use uuid::Uuid;
 
 pub use flotsync_routes::DiscoveryRouteUpdate;
 
@@ -47,9 +53,33 @@ impl Port for ReliableDeliveryPort {
 }
 
 /// Requests sent into the reliable-delivery component.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReliableDeliveryPortRequest {
+    /// Submits one message for ordinary delivery. The message ID must be fresh.
     Submit(ReliableDeliverySubmit),
+    /// Stages the first message of a new batch and sends a private reply.
+    ///
+    /// Success confirms that the first message was sealed and stored. It is
+    /// eligible for scheduling only after publication.
+    /// The caller must connect the required port to exactly one provider and
+    /// remain able to process the private actor reply.
+    SubmitStaged {
+        /// Contains the first message to stage, which must have a fresh message ID.
+        submit: ReliableDeliverySubmit,
+        /// Contains an opaque identifier chosen by the caller and echoed in the reply.
+        correlation_id: Uuid,
+        /// Receives the batch handle or the staging failure.
+        reply_to: Recipient<ReliableDeliveryStageResult>,
+    },
+}
+
+/// Reports the outcome of staging the first message of a batch.
+#[derive(Debug)]
+pub struct ReliableDeliveryStageResult {
+    /// Echoes the caller's correlation ID as supplied in the request.
+    pub correlation_id: Uuid,
+    /// Returns the batch handle on success or the cause of the staging failure.
+    pub result: Result<ReliableDeliveryBatchHandle, ReliableDeliveryBatchError>,
 }
 
 /// Indications emitted by the reliable-delivery component.
