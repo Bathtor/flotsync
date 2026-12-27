@@ -1608,7 +1608,7 @@ mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(30),
         doc = "Base retry delay for direct reliable-delivery sends and semantic recipient acknowledgements.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -1617,7 +1617,7 @@ mod config_keys {
         type = DurationValue,
         default = DEFAULT_RECIPIENT_ACK_TIMEOUT,
         doc = "Maximum wait for a semantic recipient acknowledgement after local transport submission succeeds.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -1627,7 +1627,7 @@ mod config_keys {
         default = DEFAULT_MAX_CONCURRENT_OUTBOUND_ATTEMPTS,
         validate = |value| *value > 0,
         doc = "Maximum number of persisted reliable envelopes concurrently submitted through route transport. Values must be greater than zero.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 

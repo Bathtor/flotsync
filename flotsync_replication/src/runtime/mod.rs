@@ -29,7 +29,7 @@ pub mod config_keys {
         type = UsizeValue,
         default = DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES,
         doc = "Maximum group size for including inline public key bundles in bootstrap messages. Larger groups carry fingerprints only. Set to 0 to always elide inline bundles.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -38,7 +38,7 @@ pub mod config_keys {
         type = DurationValue,
         default = DEFAULT_GROUP_DISTRIBUTION_RETRY_DELAY,
         doc = "Delay before retrying a transient failure while distributing setup for an already active group.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 

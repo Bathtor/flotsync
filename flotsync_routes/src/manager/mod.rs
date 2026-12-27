@@ -1188,7 +1188,7 @@ mod config_keys {
         type = UsizeValue,
         default = 0,
         doc = "When to create one UDPour child for a bound UDP socket: 0 = OnBind, 1 = OnFirstUse.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 

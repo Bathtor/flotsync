@@ -66,7 +66,7 @@ mod tests {
         default = 7,
         validate = |value| *value > 0,
         doc = "Test config value with a non-zero limit.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     #[test]

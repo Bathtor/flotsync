@@ -167,7 +167,7 @@ mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(5),
         doc = "Maximum wait for startup, bind, and shutdown control operations in the replication runtime host.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -176,7 +176,7 @@ mod config_keys {
         type = StringValue,
         default = default_local_endpoint_bind_addr(),
         doc = "Configured local UDP bind address owned by the replication runtime endpoint binder.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -185,7 +185,7 @@ mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(2),
         doc = "Maximum wait for a summary response from a peer.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -194,7 +194,7 @@ mod config_keys {
         type = DurationValue,
         default = DEFAULT_LOCAL_ENDPOINT_SELECTION_REFRESH_INTERVAL,
         doc = "Poll cadence for refreshing selected discovery endpoints while the local runtime endpoint is bound to a wildcard address.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 

@@ -73,7 +73,7 @@ mod config_keys {
         type = DurationValue,
         default = DEFAULT_RETRY_DELAY,
         doc = "Delay before rebroadcasting still-needed catch-up ranges.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -82,7 +82,7 @@ mod config_keys {
         type = UsizeValue,
         default = DEFAULT_MAX_UPDATES_PER_BATCH,
         doc = "Maximum number of updates included in one catch-up UpdateBatch. Set to 0 to send all locally available requested updates in one response.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 

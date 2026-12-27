@@ -24,7 +24,7 @@ pub mod config_keys {
         type = StringValue,
         default = default_peer_announcement_bind_addr(),
         doc = "Local UDP socket address used by peer-announcement senders and observers. This controls where peer-announcement components bind or match an observed socket; it does not control advertised delivery routes or the broadcast target port.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -33,7 +33,7 @@ pub mod config_keys {
         type = BooleanValue,
         default = true,
         doc = "Whether peer-announcement sockets should opt into platform socket re-use options.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 pub mod endpoint_selection;

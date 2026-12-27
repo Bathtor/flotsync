@@ -42,7 +42,7 @@ pub mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(2),
         doc = "Maximum wait for a route establishment introduction response before a probe is considered stale.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -51,7 +51,7 @@ pub mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(30),
         doc = "Time for which one verified route remains published before refresh is required.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -60,7 +60,7 @@ pub mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(2),
         doc = "Time for which one in-flight direct key-material lookup suppresses duplicate requests.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 

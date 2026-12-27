@@ -11,7 +11,7 @@ pub mod config_keys {
         type = BooleanValue,
         default = false,
         doc = "Whether flotsync_io bind paths should opt into platform socket re-use options. This is intended for tests that coordinate reserved ports outside the driver.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 /// This module re-exports dependencies exposed by the network I/O API.

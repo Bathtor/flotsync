@@ -135,7 +135,7 @@ pub mod config_keys {
         type = DurationValue,
         default = Duration::ZERO,
         doc = "Minimum spacing between all outbound UDPour datagram attempts.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -144,7 +144,7 @@ pub mod config_keys {
         type = DurationValue,
         default = Duration::from_millis(10),
         doc = "Extra cooldown applied after a UDPour datagram send attempt is Nacked with Backpressure.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 
     kompact_config! {
@@ -154,7 +154,7 @@ pub mod config_keys {
         default = 1024,
         validate = |value| *value > 0,
         doc = "Maximum number of UDPour datagrams that may be in flight on one socket at once.",
-        version = "0.1.0"
+        version = "0.0.1"
     }
 }
 
