@@ -1,5 +1,5 @@
 use release-git.nu *
-use release-packages.nu [release-versions release-plan release-outcomes publish-packages]
+use release-packages.nu [release-versions release-plan release-outcomes publish-packages prepared-versions require-unpublished registry-entry sparse-index-path]
 
 # Rehearse, prepare, verify or publish the FlotSync library release.
 def main [
@@ -12,7 +12,9 @@ def main [
     let mode = (release-mode $dry_run $prepare $verify $publish)
     let destination = (export-destination $mode $export_to)
     cd ($env.FILE_PWD | path dirname)
-    with-release-worktree $mode {|context| release $context $destination }
+    with-release-worktree $mode {|context| release $context $destination } --inspect-unpublished {|context|
+        require-unpublished (prepared-versions (workspace-packages) $context.worktree) (crates-io-operations)
+    }
 }
 
 # Select exactly one mode, falling back to dry-run when no flag is supplied.
@@ -42,12 +44,13 @@ def export-destination [mode: string, requested: any] {
 
 # Execute one release mode in its detached worktree and report crate outcomes.
 def release [context: record, destination: any] {
+    print 'Reading workspace package metadata.'
     let versions = (release-versions (workspace-packages))
     mut outcomes = (release-outcomes $versions 'archive verification not completed')
     let result = (try {
         let creating_candidate = ($context.mode in ['dry-run' prepare])
         if $creating_candidate {
-            print $"Preparing ($context.source)"
+            print $"Generating protobuf Rust files from ($context.source)."
             prepare-workspace
         } else {
             print $"Verifying prepared revision ($context.revision)"
@@ -55,8 +58,11 @@ def release [context: record, destination: any] {
         let packages = (workspace-packages)
         let versions = (release-plan $packages)
         let revision = if $creating_candidate {
+            print 'Preparing crate manifests and bundled licences.'
             prepare-package-manifests $packages $versions
+            print 'Refreshing the workspace lockfile.'
             refresh-lockfile
+            print 'Creating the release candidate commit.'
             commit-candidate ($context | insert packages ($versions | columns))
         } else {
             $context.revision
@@ -66,6 +72,7 @@ def release [context: record, destination: any] {
         $outcomes = (release-outcomes $versions 'archives verified')
 
         if $destination != null {
+            print $"Exporting verified archives to ($destination)."
             export-archives $archives $destination
         }
         let version = $versions.flotsync_replication
@@ -97,9 +104,23 @@ def release [context: record, destination: any] {
     }
 }
 
+# Buffer subprocess output. Return stdout for callers that consume it and report
+# both streams on failure, since Cargo may put compiler diagnostics in JSON.
+export def run-release [args: list<string>]: nothing -> string {
+    let command = ($args | str join ' ')
+    let result = (try { run-external ...$args | complete } catch {|failure|
+        error make {msg: $"Could not run ($command): ($failure.msg)"}
+    })
+    if $result.exit_code != 0 {
+        let output = ([$result.stderr $result.stdout] | where {|stream| ($stream | str trim | is-not-empty) } | str join "\n")
+        error make {msg: $"($command) exited with status ($result.exit_code).\n($output | str trim)"}
+    }
+    $result.stdout
+}
+
 # Read workspace members and their declared dependencies without resolving the lockfile.
 def workspace-packages [] {
-    let metadata = (do --capture-errors { cargo metadata --no-deps --format-version 1 } | from json)
+    let metadata = (run-release [cargo metadata --no-deps --format-version 1] | from json)
     $metadata.packages | where {|pkg| $pkg.id in $metadata.workspace_members }
 }
 
@@ -107,7 +128,7 @@ def workspace-packages [] {
 # messages and UDPour. Replace the former's generator with the packaged build script.
 def prepare-workspace [] {
     let generated = (generate-protobuf)
-    do --capture-errors { ^mkdir -- flotsync_messages/generated } | ignore
+    run-release [mkdir -- flotsync_messages/generated] | ignore
     cp ...$generated flotsync_messages/generated
     cp scripts/messages-packaged.rs flotsync_messages/build.rs
     let udp = 'flotsync_udpour/build.rs'
@@ -128,9 +149,7 @@ def prepare-workspace [] {
 # build script's Rust files. Missing build output or an empty Rust file list is an error.
 def generate-protobuf [] {
     let id = (workspace-packages | where name == flotsync_messages | first | get id)
-    let messages = (do --capture-errors {
-        cargo build --quiet --locked -p flotsync_messages --target-dir target --message-format=json
-    })
+    let messages = (run-release [cargo build --quiet --locked -p flotsync_messages --target-dir target --message-format=json])
     let output = ($messages | from json --objects
         | where reason == build-script-executed and package_id == $id
         | first | get out_dir)
@@ -147,6 +166,7 @@ def generate-protobuf [] {
 def prepare-package-manifests [packages: list<record>, versions: record] {
     for package in ($packages | where {|pkg| $pkg.name in $versions }) {
         let path = $package.manifest_path
+        print $"Preparing ($package.name) ($package.version)."
         cp LICENSE.txt ($path | path dirname)
         let original = (open $path)
         mut manifest = $original
@@ -172,18 +192,19 @@ def prepare-package-manifests [packages: list<record>, versions: record] {
 # Refresh the lockfile for the prepared workspace while keeping the existing
 # dependency versions. The following commit captures the resulting lockfile.
 def refresh-lockfile [] {
-    do --capture-errors { cargo update --workspace --quiet } | ignore
+    run-release [cargo update --workspace --quiet] | ignore
 }
 
 # Package the clean candidate as a group so Cargo can resolve as-yet unpublished
 # workspace dependencies.
 def package-libraries [versions: record] {
     let crates = ($versions | columns | each {|name| [-p $name] } | flatten)
+    let packages = ($versions | transpose crate version | each {|pkg| $"($pkg.crate) ($pkg.version)" } | str join ', ')
+    print $"Packaging as a group: ($packages)."
     # Offline workspace verification can fail with "no hash listed" for versioned
-    # path dependencies. Retry with registry access if this occurs (flotsync-lhb).
-    do --capture-errors {
-        cargo package --locked --target-dir target ...$crates
-    } | ignore
+    # path dependencies. If it does, the operator must rerun the release command
+    # with registry access (flotsync-lhb).
+    run-release [cargo package --locked --target-dir target ...$crates] | ignore
     $versions | transpose crate version | reduce -f {} {|pkg, paths|
         $paths | insert $pkg.crate ($"target/package/($pkg.crate)-($pkg.version).crate" | path expand)
     }
@@ -194,6 +215,7 @@ def package-libraries [versions: record] {
 # tests must stop the release before archives can be exported or uploaded.
 def verify-archives [archives: record, verification_workspace_path: path] {
     let generated = (generated-filenames flotsync_messages/generated)
+    print 'Extracting archives for standalone verification.'
     let messages = (extract-verification-workspace $archives $verification_workspace_path)
     let packaged = (generated-filenames ($messages | path join generated))
     # Check names since the packaged build script copies these files by name.
@@ -203,14 +225,16 @@ def verify-archives [archives: record, verification_workspace_path: path] {
     print $"Checking ($packaged | length) packaged protobuf Rust files"
     cd $verification_workspace_path
     $env.PATH = ($env.PATH | where {|dir| not ($dir | path join buf | path exists) })
+    print 'Checking the packaged dependency graph.'
     if (has-packaged-dependency 'buffa-build') {
         error make {msg: 'The packaged crates still depend on buffa-build.'}
     }
-    do --capture-errors { cargo build --quiet --target-dir target --workspace --lib } | ignore
-    do --capture-errors { cargo test --quiet --target-dir target --workspace --lib -- --test-threads=1 } | print
-    do --capture-errors {
-        cargo test --quiet --target-dir target -p flotsync_messages --test public_api -- --test-threads=1
-    } | print
+    print 'Building all packaged libraries.'
+    run-release [cargo build --quiet --target-dir target --workspace --lib] | ignore
+    print 'Running the packaged library tests.'
+    run-release [cargo test --quiet --target-dir target --workspace --lib -- --test-threads=1] | ignore
+    print 'Running the flotsync_messages public_api integration test.'
+    run-release [cargo test --quiet --target-dir target -p flotsync_messages --test public_api -- --test-threads=1] | ignore
 }
 
 # Extract every archive, enrol it as a workspace member and patch registry
@@ -218,7 +242,8 @@ def verify-archives [archives: record, verification_workspace_path: path] {
 def extract-verification-workspace [archives: record, workspace: path] {
     mkdir $workspace
     let patches = ($archives | transpose crate archive | reduce -f {} {|pkg, paths|
-        do --capture-errors { tar -xf $pkg.archive -C $workspace } | ignore
+        print $"Extracting ($pkg.crate)."
+        run-release [tar -xf $pkg.archive -C $workspace] | ignore
         $paths | insert $pkg.crate {path: ($pkg.archive | path parse | get stem)}
     })
     let members = ($patches | values | get path)
@@ -242,48 +267,38 @@ def generated-filenames [folder: path] {
 # Return whether normal or build dependencies from the extracted workspace use
 # the named crate. A Cargo resolution failure prevents this check from succeeding.
 def has-packaged-dependency [name: string] {
-    let tree = (do --capture-errors {
-        cargo tree --workspace --edges normal,build --prefix none --color never
-    })
+    let tree = (run-release [cargo tree --workspace --edges normal,build --prefix none --color never])
     $tree | lines | any {|line| $line starts-with $"($name) " }
 }
 
 # Export only after successful verification. Fail if the destination now exists.
 def export-archives [archives: record, destination: path] {
     mkdir ($destination | path dirname)
-    do --capture-errors { ^mkdir -- $destination } | ignore
+    run-release [mkdir -- $destination] | ignore
     cp ...($archives | values) $destination
 }
 
 # Look up one crate version in the crates.io sparse index. Return null if the
 # crate or version is absent. Network, response and parsing errors stop publication.
 def lookup-registry-entry [name: string, version: string] {
-    # All published FlotSync crate names share the fl/ot sparse-index prefix.
-    let response = (http get --full --raw --allow-errors --max-time 30sec
-        --headers {User-Agent: 'FlotSync release script (https://github.com/Bathtor/flotsync)'}
-        $"https://index.crates.io/fl/ot/($name)")
-    match $response.status {
-        404 => null
-        200 => {
-            let entries = ($response.body | from json --objects | where vers == $version)
-            if ($entries | length) > 1 {
-                error make {msg: $"Registry lists ($name) ($version) more than once."}
-            }
-            $entries | get -o 0
-        }
-        _ => { error make {msg: $"Registry lookup for ($name) returned HTTP ($response.status)."} }
-    }
+    let index_path = (sparse-index-path $name)
+    let response = (try {
+        (http get --full --raw --allow-errors --max-time 30sec
+            --headers {User-Agent: 'FlotSync release script (https://github.com/Bathtor/flotsync)' Cache-Control: 'no-cache'}
+            $"https://index.crates.io/($index_path)")
+    } catch {|failure|
+        error make {msg: $"Registry lookup for ($name) ($version) failed: ($failure.msg)"}
+    })
+    registry-entry $response $name $version
 }
 
 # Reproduce a single upload archive against crates.io for a checksum comparison.
 # Group packaging uses a temporary registry. Reject yanked or different archives.
 def check-existing [name: string, version: string, entry: record] {
     if $entry.yanked {
-        error make {msg: $"($name) ($version) is yanked. Review the release before resuming."}
+        error make {msg: $"($name) ($version) is yanked. Investigate the registry entry and resolve the yank before resuming this release."}
     }
-    do --capture-errors {
-        cargo package --registry crates-io --locked --no-verify --target-dir target -p $name
-    } | ignore
+    run-release [cargo package --registry crates-io --locked --no-verify --target-dir target -p $name] | ignore
     let checksum = (open --raw $"target/package/($name)-($version).crate" | hash sha256)
     if $checksum != $entry.cksum {
         error make {msg: $"($name) ($version) already exists with a different archive checksum."}
@@ -306,7 +321,5 @@ def crates-io-operations [] {
 # visibility after each upload so the next crate can resolve its dependencies.
 def publish-crate [name: string, --dry-run] {
     let flags = if $dry_run { [--dry-run] } else { [] }
-    do --capture-errors {
-        cargo publish --registry crates-io --locked --target-dir target -p $name ...$flags
-    } | ignore
+    run-release [cargo publish --registry crates-io --locked --target-dir target -p $name ...$flags] | ignore
 }

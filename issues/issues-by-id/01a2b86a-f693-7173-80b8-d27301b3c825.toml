@@ -1,0 +1,27 @@
+id = "01a2b86a-f693-7173-80b8-d27301b3c825"
+ref = "flotsync-5p1"
+title = "Replace unpublished release candidates and report release progress"
+body = """
+Allow --prepare to replace an untagged origin/release when none of its exact crate versions has been published. Keep the existing workflow, with no new flag. Read the previous prepared revision’s actual package names and versions, even when the new plan changes. Preserve source, ancestry, remote tip, tag and lease checks. Keep the previous candidate as first parent. A matching completed tag or absent previous release allows ordinary preparation. Reject conflicting tags, uncertain registry responses and any existing version including yanks. Identify published packages and explain recovery via --publish for partial uploads or missing final tags. Apply the same rules before both rehearsal reuse and full preparation. Keep --dry-run local with respect to release state.
+
+Document that the operator must not run release commands concurrently. Do not add a remote lock. Show immediate, useful phase and per-crate progress in dry-run, prepare, verify and publish, including reuse, fallback, checks, export, uploads and tagging where applicable. Hide successful subprocess output, preserve data consumed by the script and report actionable failures with command diagnostics. Keep concise outcomes.
+
+Exercise replacement and refusal cases, changed versions, missing and conflicting tags, registry errors, saved rehearsal and full build paths, progress and failure reporting using isolated fixtures. Update RELEASING.md. Do not publish or push live during development. Estimate 40–60 lines for previous package inspection, 50–80 for registry checks, 40–70 for preparation, 80–150 for progress and diagnostics, 180–290 for tests and docs."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 1
+assignee = "Sol"
+created_at = "2026-12-27T16:52:27.411389Z"
+updated_at = "2026-12-27T17:01:59.533939Z"
+closed_at = "2026-12-27T17:01:59.533939Z"
+
+[[links]]
+target = "01a2b853-027b-7a63-a4c7-deb3a7aa00cb"
+label = "discovered from"
+
+[[comments]]
+id = "01a2b873-b16d-7de0-9ee5-f9d75fd899bc"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T17:01:59.533939Z"

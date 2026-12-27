@@ -120,6 +120,7 @@ def release-start [mode: string, head: string]: nothing -> record {
             { source: $head, previous: $previous, revision: $head }
         }
         'prepare' => {
+            print 'Checking local main against origin/main and inspecting origin/release.'
             let branch = (git-result [symbolic-ref --quiet HEAD])
             if $branch.exit_code != 0 or ($branch.stdout | str trim) != $main_ref {
                 error make {msg: 'Preparing a release requires the local main branch.'}
@@ -128,17 +129,17 @@ def release-start [mode: string, head: string]: nothing -> record {
                 error make {msg: 'The local main branch must match the tip of origin/main.'}
             }
             let previous = (remote-object $release_ref)
-            if $previous != null {
+            let inspect = if $previous != null {
+                print $"Checking the release ancestry and tag for ($previous)."
                 fetch-commit $previous
                 candidate-on-main $previous $head | ignore
                 let version = (release-version $previous)
-                if (remote-object $"refs/tags/v($version)") != $previous {
-                    error make {msg: $"Origin's release ($previous) is incomplete. Finish publishing v($version) before preparing another release."}
-                }
-            }
-            { source: $head, previous: $previous, revision: $head }
+                not (release-tag $previous $version).exists
+            } else { false }
+            { source: $head, previous: $previous, revision: $head, inspect: $inspect }
         }
         'publish' => {
+            print 'Checking origin/main and the prepared origin/release revision.'
             let revision = (remote-object $release_ref)
             let main = (remote-object $main_ref)
             if $revision == null or $main == null {
@@ -149,6 +150,7 @@ def release-start [mode: string, head: string]: nothing -> record {
             candidate-on-main $revision $main | insert revision $revision
         }
         'verify' => {
+            print 'Checking the prepared revision against the local main history.'
             let main = (local-commit refs/remotes/origin/main | default (local-commit $main_ref))
             if $main == null {
                 error make {msg: 'Verification requires a local origin/main or main ref.'}
@@ -215,8 +217,12 @@ def remove-worktree [worktree: path] {
 # Prepare from a matching rehearsal when possible. Otherwise call action in a
 # detached worktree with the source, previous release, starting revision and
 # scratch paths. For dry-run, action must return the successfully verified commit.
+# An untagged previous release requires inspect-unpublished to check its registry
+# versions from a separate worktree. That check must fail if any version exists
+# or its publication status cannot be determined.
 # The caller's branch and index stay untouched. Action output and errors propagate.
-export def with-release-worktree [mode: string, action: closure] {
+export def with-release-worktree [mode: string, action: closure, --inspect-unpublished: closure] {
+    print $"Starting release ($mode). Checking the checkout."
     # Git environment overrides could direct later commands to the caller's index
     # even after changing into the detached worktree.
     for name in [GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR] {
@@ -228,24 +234,50 @@ export def with-release-worktree [mode: string, action: closure] {
     require-clean
     let head = (git-output [rev-parse --verify HEAD] | str trim)
     let start = (release-start $mode $head)
+    if ($start.inspect? | default false) {
+        if $inspect_unpublished == null {
+            error make {msg: $"Origin's release ($start.previous) is incomplete. Its crate versions must be checked before replacement."}
+        }
+        print $"Inspecting package versions in untagged release ($start.previous)."
+        in-release-worktree ($start | update revision $start.previous) $inspect_unpublished | ignore
+    }
     let rehearsed = if $mode == 'prepare' { verified-rehearsal $start }
     if $rehearsed != null {
+        print $"Reusing verified rehearsal ($rehearsed)."
         push-candidate $start $rehearsed (release-version $rehearsed)
         print $"Prepared ($rehearsed) from the verified rehearsal."
         return
     }
+    if $mode == 'prepare' {
+        print 'No matching verified rehearsal. Building a new candidate.'
+    }
+    let output = (in-release-worktree ($start | insert mode $mode) {|context|
+        let result = (do $action $context)
+        if $mode == 'dry-run' {
+            require-candidate $context $result
+        }
+        $result
+    })
+    if $mode == 'dry-run' {
+        let message = (rehearsal-message $output)
+        git-output-with-identity [update-ref --no-deref --create-reflog -m $message $rehearsal_ref $output] | ignore
+        print $"Saved verified rehearsal ($output)."
+    } else {
+        $output
+    }
+}
+
+# Run the caller's action at the requested revision and remove its worktree.
+def in-release-worktree [start: record, action: closure] {
     let temp = (mktemp -d -t flotsync-release.XXXXXXXX | path expand)
     let worktree = ($temp | path join workspace)
-    let context = ($start | merge {mode: $mode, temp: $temp, worktree: $worktree})
+    let context = ($start | merge {temp: $temp, worktree: $worktree})
     let outcome = (try {
+        print $"Opening a temporary worktree at ($context.revision)."
         git-output --options [-c core.hooksPath=/dev/null] [worktree add --detach $worktree $context.revision] | ignore
         let output = (do {
             cd $worktree
-            let result = (do $action $context)
-            if $mode == 'dry-run' {
-                require-candidate $context $result
-            }
-            $result
+            do $action $context
         })
         {output: $output}
     } catch {|failure| {failure: $failure} })
@@ -266,13 +298,7 @@ export def with-release-worktree [mode: string, action: closure] {
     if $outcome.failure? != null {
         error make $outcome.failure.raw
     }
-    if $mode == 'dry-run' {
-        let message = (rehearsal-message $outcome.output)
-        git-output-with-identity [update-ref --no-deref --create-reflog -m $message $rehearsal_ref $outcome.output] | ignore
-        print $"Saved verified rehearsal ($outcome.output)."
-    } else {
-        $outcome.output
-    }
+    $outcome.output
 }
 
 # Reject operations outside the action's worktree or when its HEAD names a branch.
@@ -389,11 +415,13 @@ def require-candidate [context: record, candidate: string] {
 # Advance origin/release only from the expected tip, including an absent tip.
 # The candidate's first parent is the expected tip when one exists.
 def push-candidate [context: record, candidate: string, version: string] {
+    print $"Checking v($version) and remote tips before updating origin/release."
     release-tag $candidate $version | ignore
     if (remote-object $main_ref) != $context.source or (remote-object $release_ref) != $context.previous {
         error make {msg: 'Origin changed during preparation. Start again from the current main and release tips.'}
     }
     let expected = ($context.previous | default '')
+    print $"Pushing ($candidate) to origin/release."
     git-output [push --no-follow-tags $"--force-with-lease=($release_ref):($expected)" origin $"($candidate):($release_ref)"] | ignore
 }
 
@@ -419,6 +447,7 @@ def require-publish-context [context: record] {
 
 # Check whether the candidate can use its version tag before any crates are uploaded.
 export def check-release-tag [context: record, version: string] {
+    print $"Checking the publication tag v($version)."
     require-publish-context $context
     release-tag $context.revision $version | ignore
 }
@@ -429,6 +458,7 @@ export def tag-release [context: record, version: string] {
     require-publish-context $context
     let tag = (release-tag $context.revision $version)
     if not $tag.exists {
+        print $"Pushing v($version) to origin."
         git-output [push --no-follow-tags origin $"($context.revision):($tag.ref)"] | ignore
-    }
+    } else { print $"Origin already has v($version) at ($context.revision)." }
 }

@@ -4,6 +4,10 @@ Run these commands from the root of a clean checkout. You need Nushell, Git,
 Rust, Cargo, tar and the native build dependencies. Tests need local socket
 access. Building a new release candidate requires Buf.
 
+Coordinate with other operators so only one release command runs at a time.
+The commands report phases and package operations as they run. Subprocess
+diagnostics are shown when a command fails.
+
 ## 1. Rehearse locally
 
 `nu scripts/publish.nu --dry-run`
@@ -28,8 +32,14 @@ and `origin/release`. Otherwise preparation builds and verifies a new candidate.
 To delete the ref and its verification reflog, run
 `git update-ref --no-deref -d refs/flotsync/verified-rehearsal`.
 
-If preparation reports an incomplete previous release, finish publishing that
-release before preparing another one.
+If the previous prepared revision has no tag on `origin`, preparation reads
+its committed package list and checks those exact crate versions on crates.io.
+It may replace the candidate only if every version is absent. The previous
+prepared revision remains the first parent. A conflicting tag or an uncertain
+registry response stops preparation. If any version already exists, including
+a yanked version, use `--publish` to resume a partial release or add its missing
+final tag. Publication rejects yanked versions. Investigate and resolve the
+yank before resuming that release.
 
 ## 3. Check CI
 
@@ -46,6 +56,8 @@ You need release approval, crates.io credentials and permission to push tags to 
 This publishes from `origin/release` even if `main` has moved. On success, all
 ten versions are available on crates.io and the prepared commit is tagged
 `v<flotsync_replication version>` on `origin`.
+If the package plan in your checkout has changed, run `--publish` from a
+checkout of the prepared revision so the script uses that release's plan.
 
 **If interrupted**, earlier uploads stay public. Rerun `--publish` with the same
 Cargo toolchain. Matching versions are skipped. If a version is yanked or its
