@@ -881,7 +881,7 @@ fn membership_change_rejects_empty_replacement_name_and_can_clear_metadata() {
         } => ChangeGroupMembershipFailure::EmptyGroupName,
         error => panic!("unexpected API error: {error:?}"),
     };
-    assert_eq!(failure.status(), MembershipReplacementStatus::NotStaged);
+    assert_eq!(failure.status(), MembershipReplacementStatus::NotAccepted);
     assert_eq!(
         failure.classification(),
         ErrorClassification::UNKNOWN
@@ -947,32 +947,50 @@ fn membership_change_default_rejects_nil_group_id() {
 
 #[test]
 fn read_only_group_allows_reads_but_rejects_application_writes() {
+    assert_readable_group_rejects_writes(&ReplicationGroupLifecycle::ReadOnly {
+        successor_group_id: GroupId(Uuid::from_u128(50_602)),
+        final_versions: VersionVector::initial(NonZeroUsize::new(1).unwrap()),
+    });
+}
+
+#[test]
+fn distributing_group_allows_reads_but_rejects_application_writes() {
+    assert_readable_group_rejects_writes(&ReplicationGroupLifecycle::Distributing);
+}
+
+fn assert_readable_group_rejects_writes(lifecycle: &ReplicationGroupLifecycle) {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
     let alice_member = alice_member();
     let dataset_id = docs_dataset_id();
     let group_id = GroupId(Uuid::from_u128(50_601));
-    let successor_group_id = GroupId(Uuid::from_u128(50_602));
-    let store = sqlite_store(alice_member.clone());
-    let versions = VersionVector::initial(NonZeroUsize::new(1).unwrap());
-    persist_group_in_store(
-        store.as_ref(),
-        ReplicationGroupRecord {
-            group_id,
-            member_keys: test_group_member_keys(vec![alice_member.clone()]),
-            local_member_index: MemberIndex::new(0),
-            group_schema: docs_group_schema(),
-            version_vector: versions.clone(),
-            lifecycle: ReplicationGroupLifecycle::ReadOnly {
-                successor_group_id,
-                final_versions: versions.clone(),
-            },
-            security_material: current_slice_placeholder_group_security_material(group_id),
-            ..Default::default()
-        },
+    let members =
+        GroupMembers::from_ordered_members([alice_member.clone()]).expect("group should build");
+    let fixture = load_runtime_fixture(
+        app_alice_id(),
+        alice_member.clone(),
+        &TITLE_APPLICATION_SCHEMAS,
     );
-    let listener = Arc::new(ListenerStub::default());
-    let builder = runtime_builder(app_alice_id(), store.clone(), listener);
-    let runtime = load_runtime(builder);
+    let runtime = &fixture.runtime;
+    let versions = VersionVector::initial(NonZeroUsize::new(1).unwrap());
+    runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("group should install");
+    set_live_group_lifecycle(
+        runtime,
+        fixture.store.as_ref(),
+        group_id,
+        &members,
+        lifecycle.clone(),
+    );
 
+    let snapshot = runtime.group_state().expect("group snapshot should load");
+    let group = snapshot
+        .readable_groups()
+        .next()
+        .expect("group should be readable");
+    assert_eq!(group.group_id(), group_id);
+    assert_eq!(group.lifecycle(), lifecycle);
+    assert!(!group.is_writable());
     let read_token = runtime.group_read_token_for_test(group_id);
     assert_eq!(read_token.group_id(), group_id);
     assert_eq!(read_token.version(), &versions);
@@ -980,7 +998,7 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
         group_id,
         target: alice_member.clone(),
     }))
-    .expect("read-only group should permit application summaries");
+    .expect("readable group should permit application summaries");
     let error = wait_for_test_reply(runtime.publish_changes(PublishChangesRequest {
         read_token: read_token.clone(),
         changes: vec![RowMutation::Upsert {
@@ -988,7 +1006,7 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
             row: crate::row_values! { "title" => "rejected" },
         }],
     }))
-    .expect_err("read-only group should reject publication");
+    .expect_err("group should reject publication");
     assert_eq!(
         error
             .error_classification()
@@ -1008,7 +1026,7 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
             ..Default::default()
         },
     ))
-    .expect_err("read-only group should reject replacement");
+    .expect_err("group should reject replacement");
     assert_eq!(
         error.error_classification(),
         Some(
@@ -1025,6 +1043,7 @@ fn read_only_group_allows_reads_but_rejects_application_writes() {
             source: ChangeGroupMembershipFailure::GroupNotWritable { group_id: rejected_group },
         } if rejected_group == group_id
     );
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
 }
 
 #[test]

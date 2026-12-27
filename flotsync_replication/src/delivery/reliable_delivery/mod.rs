@@ -1,13 +1,11 @@
 //! Recipient-addressed reliable delivery types and the minimal direct-runtime slice.
 
-mod outbound;
-mod wire;
-
 use super::{
     contracts::{
         ReliableDeliveryPort,
         ReliableDeliveryPortIndication,
         ReliableDeliveryPortRequest,
+        ReliableDeliveryStageResult,
         ReliableDeliveryStore,
         StoredReliableDeliveryWork,
         StoredReliableDeliveryWorkMetadata,
@@ -38,6 +36,7 @@ use crate::api::{
     PageCursor,
     VecPageBatch,
 };
+use batch::reliable_delivery_batch_error::ExhaustedSnafu;
 use bytes::Bytes;
 use flotsync_core::{MemberIdentity, member::TrieMap};
 use flotsync_messages::{
@@ -68,6 +67,7 @@ use flotsync_utils::{
 use futures_util::FutureExt as _;
 use kompact::{KompactLogger, kompact_config, prelude::*};
 use smallvec::SmallVec;
+use snafu::IntoError as _;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -82,11 +82,20 @@ use wire::{
     reliable_envelope_to_wire_format,
 };
 
+mod batch;
+mod outbound;
 mod retry;
-#[cfg(test)]
-mod tests;
 mod types;
+mod wire;
 
+pub use batch::{
+    BatchIdExhausted,
+    ReliableDeliveryBatchError,
+    ReliableDeliveryBatchHandle,
+    ReliableDeliveryBatchReconciliationError,
+    ReliableDeliveryMessage,
+    UnresolvedPublication,
+};
 pub use types::{
     EncryptedPayload,
     IdentityProof,
@@ -167,15 +176,40 @@ impl ReliableDeliveryComponent {
         self.ctx.system().now()
     }
 
-    /// Admit one plaintext submission unless the message id is already live.
-    fn handle_submit_request(&mut self, submit: ReliableDeliverySubmit) -> HandlerResult {
+    /// Reports a batch failure independently of the observer. Fatal failures are reported by Kompact.
+    fn log_batch_failure(
+        &self,
+        context: std::fmt::Arguments<'_>,
+        failure: &ReliableDeliveryBatchError,
+    ) {
+        match failure {
+            ReliableDeliveryBatchError::Duplicate { .. }
+            | ReliableDeliveryBatchError::Seal { .. } => {
+                warn!(self.log(), "{context}: {failure}");
+            }
+            ReliableDeliveryBatchError::Stale { .. } => debug!(self.log(), "{context}: {failure}"),
+            ReliableDeliveryBatchError::Store { .. }
+            | ReliableDeliveryBatchError::NotPublished { .. }
+            | ReliableDeliveryBatchError::Cleanup { .. } => {
+                error!(self.log(), "{context}: {failure}");
+            }
+            ReliableDeliveryBatchError::Exhausted { .. }
+            | ReliableDeliveryBatchError::Unresolved { .. }
+            | ReliableDeliveryBatchError::ReplyLost { .. } => {
+                // Fatal errors are returned to Kompact. ReplyLost is local to the observer.
+            }
+        }
+    }
+
+    /// Returns the admitted message ID, or `None` if outbound work already uses it.
+    fn admit_submit(&mut self, submit: ReliableDeliverySubmit) -> Option<MessageId> {
         let message_id = submit.envelope.header.message_id;
-        if self.outbound.contains_message(message_id) {
+        if self.outbound.message_id_is_in_use(message_id) {
             warn!(
                 self.log(),
                 "Reliable delivery rejected duplicate submit for existing {message_id}"
             );
-            return Handled::OK;
+            return None;
         }
         self.outbound.unpersisted_submissions.insert(
             message_id,
@@ -185,15 +219,7 @@ impl ReliableDeliveryComponent {
             },
         );
 
-        Handled::block_on(self, async move |mut async_self| {
-            let _handled = async_self
-                .persist_one_unpersisted_submission(message_id)
-                .await?;
-            let attempts = async_self.select_ready_outbound_attempts();
-            async_self
-                .load_and_submit_selected_outbound_attempts(attempts)
-                .await
-        })
+        Some(message_id)
     }
 
     /// Seal plaintext once, then retry only storage for an encoded admission item.
@@ -264,18 +290,7 @@ impl ReliableDeliveryComponent {
         }
         self.cancel_retry(RetryKey::Unpersisted(message_id));
         self.outbound.unpersisted_submissions.remove(&message_id);
-        self.outbound.work_items.insert(
-            message_id,
-            OutboundState::new_work_item(stored.metadata, PendingRouteReason::ReachabilityUnknown),
-        );
-        let logger = self.log().clone();
-        if self
-            .outbound
-            .place_by_route(message_id, &self.shared.direct_peer_routes, &logger)
-            .is_err()
-        {
-            self.cancel_outbound_retries(message_id);
-        }
+        self.register_outbound(stored.metadata, PendingRouteReason::ReachabilityUnknown);
         Handled::OK
     }
 
@@ -288,10 +303,7 @@ impl ReliableDeliveryComponent {
         error: DeliverySecurityError,
     ) -> HandlerResult {
         let store_classification = error.error_classification();
-        let retryable = match store_classification {
-            Some(classification) => store_failure_can_retry_later(classification),
-            None => error.is_retryable(),
-        };
+        let retryable = sealing_can_retry(&error, store_classification);
         if retryable {
             self.schedule_retry(RetryKey::Unpersisted(message_id), self.config.retry_delay);
             warn!(
@@ -319,6 +331,13 @@ impl ReliableDeliveryComponent {
             );
             Handled::OK
         }
+    }
+
+    /// Reserves available slots and submits their stored envelopes while the component is blocked.
+    async fn submit_ready_outbound_attempts(&mut self) -> HandlerResult {
+        let attempts = self.select_ready_outbound_attempts();
+        self.load_and_submit_selected_outbound_attempts(attempts)
+            .await
     }
 
     /// Reserve all currently available outbound slots before entering blocking mode.
@@ -621,6 +640,19 @@ impl ReliableDeliveryComponent {
         }
     }
 
+    /// Registers persisted metadata and schedules it according to route availability.
+    fn register_outbound(
+        &mut self,
+        metadata: StoredReliableDeliveryWorkMetadata,
+        reason: PendingRouteReason,
+    ) {
+        let message_id = metadata.message_id;
+        self.outbound
+            .work_items
+            .insert(message_id, OutboundState::new_work_item(metadata, reason));
+        self.place_outbound_by_route(message_id);
+    }
+
     /// Put work with an available route into the ready queue, or otherwise into waiting.
     fn place_outbound_by_route(&mut self, message_id: MessageId) {
         let logger = self.log().clone();
@@ -894,10 +926,7 @@ impl ReliableDeliveryComponent {
                 ack.header.recipient,
                 ack.header.original_sender
             );
-            let attempts = async_self.select_ready_outbound_attempts();
-            async_self
-                .load_and_submit_selected_outbound_attempts(attempts)
-                .await
+            async_self.submit_ready_outbound_attempts().await
         })
     }
 
@@ -1178,10 +1207,7 @@ impl ReliableDeliveryComponent {
                 for message_id in removal_message_ids {
                     let _handled = async_self.attempt_stored_sender_removal(message_id).await?;
                 }
-                let attempts = async_self.select_ready_outbound_attempts();
-                async_self
-                    .load_and_submit_selected_outbound_attempts(attempts)
-                    .await
+                async_self.submit_ready_outbound_attempts().await
             })
         }
     }
@@ -1212,7 +1238,16 @@ impl ReliableDeliveryComponent {
 impl ComponentLifecycle for ReliableDeliveryComponent {
     fn on_start(&mut self) -> HandlerResult {
         self.config = Config::load(self.ctx.config(), self.log());
+        self.outbound.batch_staging_registry.clear();
         Handled::block_on(self, async move |mut async_self| {
+            async_self
+                .outbound
+                .store
+                .discard_all_unpublished_reliable_delivery_work()
+                .await
+                .whatever_unrecoverable(
+                    "Reliable delivery failed to purge unpublished sender work",
+                )?;
             let mut session = async_self
                 .outbound
                 .store
@@ -1233,20 +1268,9 @@ impl ComponentLifecycle for ReliableDeliveryComponent {
                 "Reliable delivery failed to release outbound sender work read session",
             )?;
             for metadata in batch.into_values() {
-                let message_id = metadata.message_id;
-                async_self.outbound.work_items.insert(
-                    message_id,
-                    OutboundState::new_work_item(
-                        metadata,
-                        PendingRouteReason::RecoveredAfterRestart,
-                    ),
-                );
-                async_self.place_outbound_by_route(message_id);
+                async_self.register_outbound(metadata, PendingRouteReason::RecoveredAfterRestart);
             }
-            let attempts = async_self.select_ready_outbound_attempts();
-            async_self
-                .load_and_submit_selected_outbound_attempts(attempts)
-                .await
+            async_self.submit_ready_outbound_attempts().await
         })
     }
 
@@ -1265,7 +1289,71 @@ impl ComponentLifecycle for ReliableDeliveryComponent {
 impl Provide<ReliableDeliveryPort> for ReliableDeliveryComponent {
     fn handle(&mut self, request: ReliableDeliveryPortRequest) -> HandlerResult {
         match request {
-            ReliableDeliveryPortRequest::Submit(submit) => self.handle_submit_request(submit),
+            ReliableDeliveryPortRequest::Submit(submit) => {
+                if let Some(message_id) = self.admit_submit(submit) {
+                    Handled::block_on(self, async move |mut component| {
+                        let _handled = component
+                            .persist_one_unpersisted_submission(message_id)
+                            .await?;
+                        component.submit_ready_outbound_attempts().await
+                    })
+                } else {
+                    // The duplicate was rejected during admission.
+                    Handled::OK
+                }
+            }
+            ReliableDeliveryPortRequest::SubmitStaged {
+                submit,
+                correlation_id,
+                reply_to,
+            } => {
+                let message_id = submit.envelope.header.message_id;
+                if let Err(error) = self.outbound.admit_staged(message_id) {
+                    self.log_batch_failure(
+                        format_args!("Reliable delivery submit staged message={message_id}"),
+                        &error,
+                    );
+                    reply_to.tell(ReliableDeliveryStageResult {
+                        correlation_id,
+                        result: Err(error),
+                    });
+                    return Handled::OK;
+                }
+                let batch_id = match self.outbound.batch_staging_registry.open() {
+                    Ok(batch_id) => batch_id,
+                    Err(cause) => {
+                        reply_to.tell(ReliableDeliveryStageResult {
+                            correlation_id,
+                            result: Err(ExhaustedSnafu.into_error(cause)),
+                        });
+                        return Err(cause).whatever_unrecoverable(format!(
+                            "Reliable delivery could not open a batch for message={message_id}"
+                        ));
+                    }
+                };
+                Handled::block_on(self, async move |mut component| {
+                    let component = &mut *component;
+                    let result = component
+                        .outbound
+                        .stage_admitted(&component.shared.security, batch_id, submit)
+                        .await;
+                    if let Err(error) = &result {
+                        component.log_batch_failure(
+                            format_args!("Reliable delivery submit staged batch={batch_id:?} message={message_id}"),
+                            error,
+                        );
+                    }
+                    let result = result.map(|()| ReliableDeliveryBatchHandle {
+                        provider: component.actor_ref(),
+                        id: batch_id,
+                    });
+                    reply_to.tell(ReliableDeliveryStageResult {
+                        correlation_id,
+                        result,
+                    });
+                    Handled::OK
+                })
+            }
         }
     }
 }
@@ -1286,16 +1374,111 @@ impl Require<TransportRouteDiscoveryPort> for ReliableDeliveryComponent {
 }
 
 impl Actor for ReliableDeliveryComponent {
-    type Message = Never;
+    type Message = ReliableDeliveryMessage;
 
-    fn receive_local(&mut self, _msg: Self::Message) -> HandlerResult {
-        unreachable!("Message type cannot be instantiated");
+    fn receive_local(&mut self, message: Self::Message) -> HandlerResult {
+        let ReliableDeliveryMessage {
+            batch_id,
+            reply,
+            operation,
+        } = message;
+        match operation {
+            batch::Operation::Stage { submit } => {
+                let message_id = submit.envelope.header.message_id;
+                let admission = self.outbound.admit_staged(message_id);
+                Handled::block_on(self, async move |mut component| {
+                    let component = &mut *component;
+                    let outbound = &mut component.outbound;
+                    let result = match admission {
+                        Err(error) => {
+                            outbound
+                                .batch_staging_registry
+                                .reject_stage(outbound.store.as_ref(), batch_id, error)
+                                .await
+                        }
+                        Ok(()) => {
+                            outbound
+                                .stage_admitted(&component.shared.security, batch_id, submit)
+                                .await
+                        }
+                    };
+                    if let Err(error) = &result {
+                        component.log_batch_failure(
+                            format_args!(
+                                "Reliable delivery stage batch={batch_id:?} message={message_id}"
+                            ),
+                            error,
+                        );
+                    }
+                    let _ = reply.fulfil(result);
+                    Handled::OK
+                })
+            }
+            batch::Operation::Discard => Handled::block_on(self, async move |mut component| {
+                let outbound = &mut component.outbound;
+                let result = outbound
+                    .batch_staging_registry
+                    .discard(outbound.store.as_ref(), batch_id)
+                    .await;
+                if let Err(error) = &result {
+                    component.log_batch_failure(
+                        format_args!("Reliable delivery discard batch={batch_id:?}"),
+                        error,
+                    );
+                }
+                let _ = reply.fulfil(result);
+                Handled::OK
+            }),
+            batch::Operation::Publish => Handled::block_on(self, async move |mut component| {
+                let outbound = &mut component.outbound;
+                let result = outbound
+                    .batch_staging_registry
+                    .publish(outbound.store.as_ref(), batch_id)
+                    .await;
+                match result {
+                    Ok(metadata) => {
+                        for item in metadata {
+                            component
+                                .register_outbound(item, PendingRouteReason::ReachabilityUnknown);
+                        }
+                        let _ = reply.fulfil(Ok(()));
+                        component.submit_ready_outbound_attempts().await
+                    }
+                    Err(error) => {
+                        if let ReliableDeliveryBatchError::Unresolved { source, .. } = &error {
+                            let cause = Arc::clone(source);
+                            let _ = reply.fulfil(Err(error));
+                            return Err(cause).whatever_unrecoverable(
+                                    format!("Reliable delivery must recover after unresolved publication of batch={batch_id:?}"),
+                                );
+                        }
+                        component.log_batch_failure(
+                            format_args!("Reliable delivery publish batch={batch_id:?}"),
+                            &error,
+                        );
+                        let _ = reply.fulfil(Err(error));
+                        Handled::OK
+                    }
+                }
+            }),
+        }
     }
 }
 
 type TransportReliableDeliveryInboundPort = ReliableDeliveryInboundPort<TransportRouteKey>;
 type TransportRouteDiscoveryPort = RouteDiscoveryPort<TransportRouteKey>;
 type TransportDiscoveryRouteUpdate = super::contracts::DiscoveryRouteUpdate<TransportRouteKey>;
+
+/// Returns true when the sealing failure allows retrying the submission.
+fn sealing_can_retry(
+    error: &DeliverySecurityError,
+    store_classification: Option<ErrorClassification>,
+) -> bool {
+    match store_classification {
+        Some(classification) => store_failure_can_retry_later(classification),
+        None => error.is_retryable(),
+    }
+}
 
 /// Return whether reliable delivery may repeat already-retained idempotent store work later.
 const fn store_failure_can_retry_later(classification: ErrorClassification) -> bool {
@@ -1486,3 +1669,6 @@ fn select_best_direct_route(
         .filter(|route| route.sharing == RouteSharingKind::Exclusive)
         .max_by_key(|route| route.preference_rank)
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

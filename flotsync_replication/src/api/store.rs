@@ -709,6 +709,25 @@ pub trait ReplicationStoreReadTransaction: Send {
         group_id: &'a GroupId,
     ) -> BoxFuture<'a, Result<Option<PendingGroupActivationRecord>, StoreError>>;
 
+    /// Load locally initiated setup distributions into `batch`.
+    ///
+    /// Returns an error if a distributing group lacks matching distribution work.
+    fn load_pending_group_distributions_into<'a>(
+        &'a mut self,
+        cursor: &'a mut PageCursor<()>,
+        batch: &'a mut dyn PageBatch<Input = OwnedPageBatchInput<PendingGroupDistribution>, Metadata = ()>,
+    ) -> BoxFuture<'a, Result<(), PageError>>;
+
+    /// Load the outstanding distribution for `group_id`.
+    ///
+    /// Returns `Some` with the setup inputs for a matching distributing group,
+    /// or `None` if the group has no distribution work and is not distributing.
+    /// Inconsistent group or work state is an error.
+    fn load_pending_group_distribution<'a>(
+        &'a mut self,
+        group_id: &'a GroupId,
+    ) -> BoxFuture<'a, Result<Option<PendingGroupDistribution>, StoreError>>;
+
     /// Load group material regardless of whether the group is active yet.
     fn load_replication_group_material<'a>(
         &'a mut self,
@@ -804,10 +823,14 @@ pub trait ReplicationStoreTransaction: ReplicationStoreReadTransaction {
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Mark stored group material active at the supplied initial progress.
+    ///
+    /// When using [`GroupActivationMode::Distributing`], the caller must also
+    /// insert or promote the corresponding distribution before committing.
     fn activate_replication_group(
         &mut self,
         group_id: GroupId,
         version_vector: VersionVector,
+        mode: GroupActivationMode,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Insert encrypted local-private key material or confirm it is already stored unchanged.
@@ -876,7 +899,10 @@ pub trait ReplicationStoreTransaction: ReplicationStoreReadTransaction {
         update_id: UpdateId,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
 
-    /// Insert or replace one unresolved listener-mediated group decision.
+    /// Insert or refresh one unresolved listener-mediated group decision.
+    ///
+    /// A replay must match the existing work definition. It cannot reset an
+    /// accepted activation or change the original inputs to a distribution.
     fn upsert_pending_group_decision(
         &mut self,
         record: PendingGroupDecisionRecord,
@@ -892,7 +918,10 @@ pub trait ReplicationStoreTransaction: ReplicationStoreReadTransaction {
         key: PendingGroupWorkKey,
     ) -> BoxFuture<'_, Result<bool, StoreError>>;
 
-    /// Insert or replace one accepted group activation that is not externally active yet.
+    /// Record one accepted group activation that is not externally active yet.
+    ///
+    /// A replay of a locally initiated activation that requires distribution
+    /// must preserve the original setup inputs.
     fn upsert_pending_group_activation(
         &mut self,
         record: PendingGroupActivationRecord,
@@ -902,16 +931,50 @@ pub trait ReplicationStoreTransaction: ReplicationStoreReadTransaction {
     ///
     /// The returned boolean is `true` when a pending activation with `key`
     /// existed and was removed. It is `false` when the activation had already
-    /// completed or never existed.
+    /// completed, never existed, or must be kept for distribution. A locally
+    /// initiated activation that requires distribution can be removed after
+    /// the target has activated in [`GroupActivationMode::Open`].
     fn remove_pending_group_activation(
         &mut self,
         key: PendingGroupWorkKey,
     ) -> BoxFuture<'_, Result<bool, StoreError>>;
 
+    /// Store the original creation invitation for a locally initiated distributing group.
+    ///
+    /// The caller must activate the group and embed the initial snapshot in
+    /// this transaction. A matching replay preserves the original inputs.
+    fn insert_pending_group_creation_distribution(
+        &mut self,
+        invitation: GroupInvitation,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Promote an accepted local replacement proposal without changing its encoded payload.
+    ///
+    /// The caller must activate the successor as distributing, embed its
+    /// initial snapshot and close the predecessor at the accepted cut in this
+    /// transaction before promoting the proposal.
+    fn promote_pending_group_replacement_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Open a distributing group and remove its matching distribution work atomically.
+    ///
+    /// The caller must complete publication before calling this method. A
+    /// missing or mismatched distribution or a group that is no longer
+    /// distributing is an error. The caller must roll back this transaction
+    /// if completion fails. After an uncertain commit, the caller must read
+    /// the current state before retrying.
+    fn complete_pending_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
     /// Remove inactive material after its pending work is rejected.
     ///
     /// Returns `true` when inactive material existed and was removed. Active
-    /// group material is never removed by this operation.
+    /// group material and material needed for outgoing distribution are never
+    /// removed by this operation.
     fn remove_inactive_replication_group_material(
         &mut self,
         group_id: GroupId,

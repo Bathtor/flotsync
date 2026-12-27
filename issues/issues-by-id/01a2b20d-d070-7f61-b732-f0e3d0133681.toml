@@ -1,0 +1,29 @@
+id = "01a2b20d-d070-7f61-b732-f0e3d0133681"
+ref = "flotsync-p13.3.3"
+title = "Reconstruct original group setup submissions for distribution"
+body = """
+Reconstruct original group setup submissions for distribution. Keep this as one task, estimated 560–910 LOC including tests. Share the logical dispatch path between fresh creation, fresh membership replacement and recovery. No new staging, publication, lifecycle changes, retries or Kompact communication in reconstruction.
+
+A. DeliverySecurity reopens the existing encrypted group secret for the target ID. Recover the exact original ordered member-key references. Check the provisioned local identity and fingerprint. Validate permission for each exact remote key in ReplicationRuntime scope even for fingerprint-only messages. Load full remote bundles only for inline representation. Recompute the representation from current configuration, sharing setup construction with fresh preparation. Never generate replacement keys, reselect identities, change the existing reliable transport key policy or persist plaintext keys.
+
+B. Replace PreparedMembershipDispatch and separate submission loops with PreparedGroupDispatch. Keep the target group ID independent of envelope scope. Share the original invitation or proposal encoding between initial preparation and reconstruction. Encode both replacement payloads once unconditionally. Use the original snapshot, cut, schema, resolved name and message. Derive added recipients from immutable predecessor membership using common classification. Yield one ReliableDeliverySubmit at a time with a fresh message ID and shared Bytes. Skip self and removed members. Creation invitations use the new group, continuing member proposals the predecessor, added member migration invitations the successor. Avoid keeping plaintext setup alive just to enumerate members. Existing production callers continue ordinary Submit at the same points.
+
+C. Reconstruct from supplied records for both active PendingGroupDistribution and locally accepted replacement awaiting activation. Validate target, local initiator, ordered membership, schema and predecessor identity and cut. Share replacement construction for ReadOnly and Closed predecessors. Preserve contextual typed failures and underlying store/security classifications. Never mutate stored state or substitute missing or denied keys. Callers own loading a consistent view, releasing the read transaction before security lookups, checkpoint-specific lifecycle decisions, startup scans and orchestration in flotsync-p13.4 and flotsync-p13.5.
+
+D. Test real SQLite reopen, semantic equivalence of decoded original and recovered submissions, mixed replacement at both checkpoints, identity and original key references, threshold changes both directions, denied and unavailable exact keys, inconsistent inputs, empty recipient sets, scopes, payload sharing and fresh IDs. Preserve existing runtime creation and replacement behaviour."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 2
+assignee = "codex"
+blocked_by = ["01a2b20d-d035-7102-b528-53516c275b7c"]
+parent = "01a2ad1b-ba0e-7b12-8779-b69f220d79da"
+created_at = "2026-12-26T11:12:59.504722Z"
+updated_at = "2026-12-26T13:35:20.323765Z"
+closed_at = "2026-12-26T13:35:20.323765Z"
+
+[[comments]]
+id = "01a2b290-2303-7f41-9891-089a20182f32"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-26T13:35:20.323765Z"

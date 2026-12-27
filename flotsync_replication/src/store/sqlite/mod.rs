@@ -13,7 +13,10 @@ use crate::{
         EncryptedGroupSecurityMaterial,
         EncryptedLocalMemberPrivateKeys,
         EncryptedStoreSecret,
+        GroupActivationMode,
         GroupDatasetSchemaRef,
+        GroupInvitation,
+        GroupInvitationSource,
         GroupMemberKeys,
         GroupSchema,
         LocalIdentityProvisioningStore,
@@ -32,6 +35,7 @@ use crate::{
         PageLimit,
         PendingGroupActivationRecord,
         PendingGroupDecisionRecord,
+        PendingGroupDistribution,
         PendingGroupWorkKey,
         ReplicationGroupLifecycle,
         ReplicationGroupMaterialRecord,
@@ -62,18 +66,22 @@ use crate::{
         WritableReplicationGroupVersionRecord,
         ensure_matching_transition_dataset_references,
         invalid_default_group_security_material,
+        requires_setup_distribution,
     },
     codecs::{
         messages::{UpdateMessageProtoSource, VersionVectorCodecError, VersionVectorProtoCodec},
         pending_group::{
             PendingGroupPayloadKind,
-            decode_pending_group_activation_payload,
             decode_pending_group_decision_payload,
             encode_pending_group_activation_payload,
             encode_pending_group_decision_payload,
         },
     },
     delivery::contracts::{
+        CommitUncertainSnafu,
+        NotCommittedSnafu,
+        ReliableDeliveryBatchId,
+        ReliableDeliveryPublishError,
         ReliableDeliveryReadSession,
         ReliableDeliveryStore,
         StoredReliableDeliveryWork,
@@ -105,7 +113,7 @@ use sqlx::{
     Sqlite,
     SqliteConnection,
     SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{
     collections::HashMap,
@@ -167,6 +175,9 @@ impl SqliteReplicationStoreProvisioner {
 
     /// Create one new disk-backed `SQLite` store provisioner.
     ///
+    /// The store uses write-ahead logging. The database's parent must allow SQLite to create
+    /// the adjacent `-wal` and `-shm` files.
+    ///
     /// # Errors
     ///
     /// See `StoreError` for failure conditions.
@@ -178,26 +189,18 @@ impl SqliteReplicationStoreProvisioner {
             .open(&path)
             .with_context(|_| CreateDatabaseFileSnafu { path: path.clone() })?;
         drop(reserved_file);
-        let connect_options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        Self::from_connect_options(connect_options).await
+        Self::from_connect_options(Self::file_connect_options(path)).await
     }
 
     /// Open one existing disk-backed `SQLite` store provisioner.
+    ///
+    /// Uses the same write-ahead log and sidecar files as [`Self::create_file`].
     ///
     /// # Errors
     ///
     /// See `StoreError` for failure conditions.
     pub async fn open_file(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let connect_options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        Self::from_connect_options(connect_options).await
+        Self::from_connect_options(Self::file_connect_options(path)).await
     }
 
     /// Close every SQLite connection before releasing this provisioner.
@@ -227,6 +230,17 @@ impl SqliteReplicationStoreProvisioner {
             local_member,
             pool: self.pool,
         })
+    }
+
+    /// Configure concurrent startup writes while application reconciliation holds a read snapshot.
+    fn file_connect_options(path: impl AsRef<Path>) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
     }
 
     /// Build a provisioner from fully configured `SQLite` connection options.
@@ -400,12 +414,7 @@ impl ReliableDeliveryStore for SqliteReplicationStore {
     ) -> BoxFuture<'_, Result<Option<StoredReliableDeliveryWork>, StoreError>> {
         let pool = &self.pool;
         async move {
-            pool.ensure_open()?;
-            let mut connection = pool
-                .connections
-                .acquire()
-                .await
-                .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+            let mut connection = pool.acquire_connection().await?;
             load_reliable_delivery_work(&mut connection, message_id).await
         }
         .boxed()
@@ -417,12 +426,7 @@ impl ReliableDeliveryStore for SqliteReplicationStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let pool = &self.pool;
         async move {
-            pool.ensure_open()?;
-            let mut connection = pool
-                .connections
-                .acquire()
-                .await
-                .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+            let mut connection = pool.acquire_connection().await?;
             store_reliable_delivery_work(&mut connection, &work).await
         }
         .boxed()
@@ -434,13 +438,74 @@ impl ReliableDeliveryStore for SqliteReplicationStore {
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         let pool = &self.pool;
         async move {
-            pool.ensure_open()?;
-            let mut connection = pool
-                .connections
-                .acquire()
-                .await
-                .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+            let mut connection = pool.acquire_connection().await?;
             remove_reliable_delivery_work(&mut connection, message_id).await
+        }
+        .boxed()
+    }
+
+    fn stage_reliable_delivery_work(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        work: StoredReliableDeliveryWork,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            let mut connection = self.pool.acquire_connection().await?;
+            reliable_delivery::stage_reliable_delivery_work(&mut connection, batch, &work).await
+        }
+        .boxed()
+    }
+
+    fn publish_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        expected_count: u64,
+    ) -> BoxFuture<'_, Result<(), ReliableDeliveryPublishError>> {
+        async move {
+            self.pool.ensure_open().context(NotCommittedSnafu)?;
+            let mut transaction = self
+                .pool
+                .connections
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .context(SQLX_BEGIN_TRANSACTION_SNAFU)
+                .map_err(StoreError::from)
+                .context(NotCommittedSnafu)?;
+            // Dropping the transaction on error makes SQLx queue a rollback.
+            reliable_delivery::promote_reliable_delivery_batch(
+                &mut transaction,
+                batch,
+                expected_count,
+            )
+            .await
+            .context(NotCommittedSnafu)?;
+            transaction
+                .commit()
+                .await
+                .context(SQLX_COMMIT_TRANSACTION_SNAFU)
+                .map_err(StoreError::from)
+                .context(CommitUncertainSnafu)
+        }
+        .boxed()
+    }
+
+    fn discard_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        async move {
+            let mut connection = self.pool.acquire_connection().await?;
+            reliable_delivery::discard_reliable_delivery_batch(&mut connection, batch).await
+        }
+        .boxed()
+    }
+
+    fn discard_all_unpublished_reliable_delivery_work(
+        &self,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            let mut connection = self.pool.acquire_connection().await?;
+            reliable_delivery::discard_all_unpublished_reliable_delivery_work(&mut connection).await
         }
         .boxed()
     }
@@ -575,6 +640,17 @@ impl SqliteStorePool {
     fn ensure_open(&self) -> Result<(), StoreError> {
         ensure!(self.state() == SqliteStoreState::Open, ClosedSnafu);
         Ok(())
+    }
+
+    /// Acquire a connection for an operation on an open store.
+    async fn acquire_connection(&self) -> Result<sqlx::pool::PoolConnection<Sqlite>, StoreError> {
+        self.ensure_open()?;
+        let connection = self
+            .connections
+            .acquire()
+            .await
+            .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+        Ok(connection)
     }
 
     /// Load and decode the state value written only by this type.
@@ -920,6 +996,31 @@ impl ReplicationStoreReadTransaction for SqliteReplicationStoreTransaction {
         .boxed()
     }
 
+    fn load_pending_group_distributions_into<'a>(
+        &'a mut self,
+        cursor: &'a mut PageCursor<()>,
+        batch: &'a mut OwnedNoMetadataPageBatch<'a, PendingGroupDistribution>,
+    ) -> BoxFuture<'a, Result<(), PageError>> {
+        let transaction_id = self.transaction_id;
+        async move {
+            let page = cursor.begin_page::<SqliteTextPageContinuation, _>(transaction_id, batch)?;
+            pending_groups::load_pending_group_distributions_into(
+                self.assert_open_connection(),
+                page,
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn load_pending_group_distribution<'a>(
+        &'a mut self,
+        group_id: &'a GroupId,
+    ) -> BoxFuture<'a, Result<Option<PendingGroupDistribution>, StoreError>> {
+        async move { load_pending_group_distribution(self.assert_open_connection(), group_id).await }
+            .boxed()
+    }
+
     fn release(mut self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>> {
         async move {
             let connection = self
@@ -958,10 +1059,16 @@ impl ReplicationStoreTransaction for SqliteReplicationStoreTransaction {
         &mut self,
         group_id: GroupId,
         version_vector: VersionVector,
+        mode: GroupActivationMode,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         async move {
-            activate_replication_group(self.assert_open_connection(), group_id, &version_vector)
-                .await
+            activate_replication_group(
+                self.assert_open_connection(),
+                group_id,
+                &version_vector,
+                mode,
+            )
+            .await
         }
         .boxed()
     }
@@ -1087,6 +1194,35 @@ impl ReplicationStoreTransaction for SqliteReplicationStoreTransaction {
             .boxed()
     }
 
+    fn insert_pending_group_creation_distribution(
+        &mut self,
+        invitation: GroupInvitation,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            insert_pending_group_creation_distribution(self.assert_open_connection(), invitation)
+                .await
+        }
+        .boxed()
+    }
+
+    fn promote_pending_group_replacement_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move {
+            promote_pending_group_replacement_distribution(self.assert_open_connection(), key).await
+        }
+        .boxed()
+    }
+
+    fn complete_pending_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        async move { complete_pending_group_distribution(self.assert_open_connection(), key).await }
+            .boxed()
+    }
+
     fn remove_inactive_replication_group_material(
         &mut self,
         group_id: GroupId,
@@ -1136,6 +1272,7 @@ type SqliteStoreTransaction = sqlx::Transaction<'static, Sqlite>;
 type OwnedNoMetadataPageBatch<'a, Record> =
     dyn PageBatch<Input = OwnedPageBatchInput<Record>, Metadata = ()> + 'a;
 
+const GROUP_LIFECYCLE_DISTRIBUTING_SQL: &str = "distributing";
 const GROUP_LIFECYCLE_OPEN_SQL: &str = "open";
 const GROUP_LIFECYCLE_READ_ONLY_SQL: &str = "read_only";
 const GROUP_LIFECYCLE_CLOSED_SQL: &str = "closed";
@@ -1146,9 +1283,15 @@ const REPLICATION_GROUPS_SCHEMA_STATEMENT: &str = concat!(
     "\nCREATE TABLE IF NOT EXISTS replication_groups (\n",
     "    group_id TEXT PRIMARY KEY NOT NULL,\n",
     "    version_vector BLOB NOT NULL,\n",
-    "    lifecycle TEXT NOT NULL CHECK (lifecycle IN ('open', 'read_only', 'closed')),\n",
+    "    lifecycle TEXT NOT NULL,\n",
     "    successor_group_id TEXT,\n",
     "    final_versions BLOB,\n",
+    "    CHECK (\n",
+    "        (lifecycle IN ('distributing', 'open')\n",
+    "            AND successor_group_id IS NULL AND final_versions IS NULL)\n",
+    "        OR (lifecycle IN ('read_only', 'closed')\n",
+    "            AND successor_group_id IS NOT NULL AND final_versions IS NOT NULL)\n",
+    "    ),\n",
     "    FOREIGN KEY (group_id) REFERENCES replication_group_material(group_id) ON DELETE CASCADE\n",
     ");\n",
 );
@@ -1287,9 +1430,19 @@ CREATE TABLE IF NOT EXISTS reliable_delivery_work (
 );
 ",
     "
+CREATE TABLE IF NOT EXISTS staged_reliable_delivery_work (
+    batch_id INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    first_submitted_at TEXT NOT NULL,
+    encoded_envelope BLOB NOT NULL,
+    PRIMARY KEY (batch_id, message_id)
+);
+",
+    "
 CREATE TABLE IF NOT EXISTS pending_group_work (
     new_group_id TEXT PRIMARY KEY NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('decision', 'activation')),
+    state TEXT NOT NULL CHECK (state IN ('decision', 'activation', 'distribution')),
     work_kind TEXT NOT NULL,
     old_group_id TEXT,
     payload BLOB NOT NULL,

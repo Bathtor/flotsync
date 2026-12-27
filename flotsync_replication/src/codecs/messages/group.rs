@@ -150,6 +150,20 @@ pub(crate) struct GroupSetupMessage {
 }
 
 impl GroupSetupMessage {
+    /// Build bootstrap setup for the runtime's supported group cipher suite.
+    pub(crate) fn from_group_key(
+        members: Vec<MemberIdentity>,
+        member_keys: TrieMap<BootstrapMemberKeyMessage>,
+        group_key: GroupKey,
+    ) -> Result<Self, RuntimeMessageError> {
+        Self::new(
+            members,
+            member_keys,
+            GROUP_CIPHER_SUITE_CHACHA20_POLY1305,
+            GroupSetupKey::from_group_key(group_key),
+        )
+    }
+
     /// Build setup material whose member list and member-key map cover
     /// exactly the same identities.
     ///
@@ -303,6 +317,15 @@ pub(crate) struct BootstrapMemberKeyMessage {
 }
 
 impl BootstrapMemberKeyMessage {
+    /// Represent a selected key according to the current bootstrap configuration.
+    pub(crate) fn from_selected_key(public_keys: &PublicMemberKeys, inline: bool) -> Self {
+        if inline {
+            Self::from_public_keys(public_keys)
+        } else {
+            Self::from_fingerprint(public_keys.fingerprint())
+        }
+    }
+
     /// Build a fingerprint-only bootstrap member-key reference.
     pub(crate) const fn from_fingerprint(fingerprint: KeyFingerprint) -> Self {
         Self {

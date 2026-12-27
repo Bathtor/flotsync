@@ -1,13 +1,27 @@
 //! Replication runtime component, host, and runtime protocol support.
 
-use kompact::{KompactLogger, config::UsizeValue, kompact_config, prelude::*};
+use kompact::{
+    KompactLogger,
+    config::{DurationValue, UsizeValue},
+    kompact_config,
+    prelude::*,
+};
+use std::time::Duration;
 
 /// Default maximum group size for inlining public key bundles in bootstrap messages.
 pub const DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES: usize = 10;
 
+const DEFAULT_GROUP_DISTRIBUTION_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 /// Kompact configuration keys consumed by the replication runtime.
 pub mod config_keys {
-    use super::{DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES, UsizeValue, kompact_config};
+    use super::{
+        DEFAULT_GROUP_DISTRIBUTION_RETRY_DELAY,
+        DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES,
+        DurationValue,
+        UsizeValue,
+        kompact_config,
+    };
 
     kompact_config! {
         BOOTSTRAP_MAX_INLINE_PUBLIC_KEY_BUNDLES,
@@ -15,6 +29,15 @@ pub mod config_keys {
         type = UsizeValue,
         default = DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES,
         doc = "Maximum group size for including inline public key bundles in bootstrap messages. Larger groups carry fingerprints only. Set to 0 to always elide inline bundles.",
+        version = "0.1.0"
+    }
+
+    kompact_config! {
+        GROUP_DISTRIBUTION_RETRY_DELAY,
+        key = "flotsync.replication.runtime.group-distribution.retry-delay",
+        type = DurationValue,
+        default = DEFAULT_GROUP_DISTRIBUTION_RETRY_DELAY,
+        doc = "Delay before retrying a transient failure while distributing setup for an already active group.",
         version = "0.1.0"
     }
 }

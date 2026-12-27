@@ -1,6 +1,7 @@
 //! Inbound-delivery support local to the runtime component.
 
 use super::*;
+use crate::delivery::{reliable_delivery::ReliableMessageHeader, shared::MessageId};
 
 /// Source-specific sender validation for an inbound update.
 pub(super) enum InboundUpdateOrigin {
@@ -10,7 +11,8 @@ pub(super) enum InboundUpdateOrigin {
     Forwarder { sender: MemberIdentity },
 }
 
-/// Result of processing one inbound update.
+/// Result of processing one inbound update. The default describes an ignored update.
+#[derive(Default)]
 pub(super) struct InboundUpdateOutcome {
     /// Listener batches produced by updates that became newly applicable.
     pub(super) event_batches: ListenerDataChangeBatches,

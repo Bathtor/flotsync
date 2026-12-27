@@ -163,9 +163,9 @@ pub enum PublishGroupRejection {
     /// The runtime does not host the target group. Verify the target group.
     #[snafu(display("The runtime does not host this group."))]
     UnknownGroup,
-    /// The group is read-only or closed. Reconcile pending changes against a
-    /// justified successor and a valid write base when available.
-    #[snafu(display("The group no longer accepts local updates."))]
+    /// The group is distributing its setup, read-only, or closed. Check the current group
+    /// lifecycle before retrying or reconciling changes against an accepted successor.
+    #[snafu(display("The group does not currently accept local updates."))]
     GroupNotWritable,
     /// The read token belongs to another group. Use the read position from
     /// which the changes to the target group were prepared.

@@ -116,21 +116,6 @@ pub(super) fn test_public_keys(member: &MemberIdentity) -> PublicMemberKeys {
     test_public_member_keys(member)
 }
 
-/// Build the deterministic exact member-key id used by runtime store fixtures.
-pub(super) fn test_member_key_id(member_id: MemberIdentity) -> MemberKeyId {
-    let fingerprint = test_public_keys(&member_id).fingerprint();
-    MemberKeyId {
-        member_id,
-        fingerprint,
-    }
-}
-
-/// Convert ordered member identities into exact member-key groups for store fixtures.
-pub(super) fn test_group_member_keys(members: Vec<MemberIdentity>) -> GroupMemberKeys {
-    GroupMemberKeys::from_ordered_member_keys(members.into_iter().map(test_member_key_id))
-        .expect("test group members should build")
-}
-
 pub(super) fn bootstrap_member_keys(
     entries: impl IntoIterator<Item = (MemberIdentity, BootstrapMemberKeyMessage)>,
 ) -> TrieMap<BootstrapMemberKeyMessage> {
@@ -280,12 +265,12 @@ pub(super) fn store_pending_group_decision(
     store: &dyn ReplicationStore,
     record: PendingGroupDecisionRecord,
 ) {
-    let group_record = inactive_group_record(
+    let material = pending_group_material(
+        store,
         record.group_id(),
         record.proposed_members().to_vec(),
         record.group_schema().clone(),
     );
-    let (material, _) = group_record.into_parts();
     wait_for_test_future(async {
         let mut transaction = store
             .begin_transaction()
@@ -311,12 +296,12 @@ pub(super) fn store_pending_group_activation(
     record: PendingGroupActivationRecord,
 ) {
     let activation = record.clone().into_activation_record();
-    let group_record = inactive_group_record(
+    let material = pending_group_material(
+        store,
         activation.group_id,
         activation.proposed_members,
         activation.group_schema,
     );
-    let (material, _) = group_record.into_parts();
     wait_for_test_future(async {
         let mut transaction = store
             .begin_transaction()
@@ -335,6 +320,24 @@ pub(super) fn store_pending_group_activation(
             .await
             .expect("transaction should commit");
     });
+}
+
+/// Builds pending material with the local index determined by the proposed member order.
+fn pending_group_material(
+    store: &dyn ReplicationStore,
+    group_id: GroupId,
+    members: Vec<MemberIdentity>,
+    group_schema: GroupSchema,
+) -> ReplicationGroupMaterialRecord {
+    let mut group_record = inactive_group_record(group_id, members, group_schema);
+    let local_member = wait_for_test_reply(store.local_member_identity()).unwrap();
+    let local_index = group_record
+        .member_keys
+        .member_ids()
+        .position(|member| member == &local_member)
+        .expect("pending group should include the local member");
+    group_record.local_member_index = MemberIndex::new(u32::try_from(local_index).unwrap());
+    group_record.into_parts().0
 }
 
 pub(super) fn store_inactive_group_material(
@@ -1377,6 +1380,20 @@ pub(super) fn persist_group_lifecycle(
     wait_for_test_reply(transaction.update_replication_group_lifecycle(group_id, lifecycle))
         .expect("group lifecycle should store");
     wait_for_test_reply(transaction.commit()).expect("transaction should commit");
+}
+
+/// Change a test group's lifecycle in storage and refresh it in the already started runtime.
+pub(super) fn set_live_group_lifecycle(
+    runtime: &ReplicationRuntime,
+    store: &dyn ReplicationStore,
+    group_id: GroupId,
+    members: &GroupMembers,
+    lifecycle: ReplicationGroupLifecycle,
+) {
+    persist_group_lifecycle(store, &group_id, lifecycle);
+    runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("runtime should publish the updated lifecycle");
 }
 
 pub(super) fn inactive_group_record(

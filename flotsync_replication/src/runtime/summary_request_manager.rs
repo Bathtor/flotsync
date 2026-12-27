@@ -1,11 +1,19 @@
-//! Application and route-triggered summary request protocol management.
+//! Application and automatic summary request protocol management.
 
 use super::{
     errors::{InboundDeliveryError, InboundFailureAction, inbound},
+    group_state::SharedGroupState,
     reply_api,
 };
 use crate::{
-    api::{Summary, SummaryError, SummaryFailure, SummaryRequest, summary_failure},
+    api::{
+        ReplicationGroupSnapshot,
+        Summary,
+        SummaryError,
+        SummaryFailure,
+        SummaryRequest,
+        summary_failure,
+    },
     codecs::messages::{
         RuntimeMessage,
         RuntimeMessageDecodeContext,
@@ -27,7 +35,12 @@ use crate::{
         shared::{MessageId, PlaintextPayload, ReliableMessageScope},
     },
 };
-use flotsync_core::{GroupId, MemberIdentity, member::TrieSet, membership::SharedGroupMemberships};
+use flotsync_core::{
+    GroupId,
+    MemberIdentity,
+    member::TrieSet,
+    membership::{GroupMemberships, SharedGroupMemberships},
+};
 use flotsync_messages::proto::{DecodeProtoViewWith, EncodeProto};
 use flotsync_routes::{DiscoveryRouteUpdate, RouteDiscoveryPort, TransportRouteKey};
 use flotsync_utils::{KClaimablePromise, OptionExt as _};
@@ -46,6 +59,11 @@ use uuid::Uuid;
 pub(super) enum SummaryRequestManagerMessage {
     /// Ask one group member for its current group version vector.
     RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
+    /// Restart catch-up for a group that has opened after distributing its setup.
+    GroupOpened {
+        /// Identifies the group whose new lifecycle has been published.
+        group_id: GroupId,
+    },
 }
 
 /// Validate the requested group and target against current local membership.
@@ -70,7 +88,7 @@ pub(super) fn validate_summary_membership(
     Ok(())
 }
 
-/// Route-triggered summary operations indexed by semantic target and operation UUID.
+/// Internal summary operations indexed by semantic target and operation UUID.
 type InternalSummaryRequests = BiHashMap<InternalSummaryRequest, RandomState>;
 
 /// Outstanding application summary request waiting for a matching runtime reply.
@@ -81,19 +99,19 @@ struct PendingSummaryRequest {
     timeout_timer: ScheduledTimer,
 }
 
-/// One group and peer whose route-triggered summary operation is tracked.
+/// One group and peer whose internal summary operation is tracked.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct InternalSummaryTarget {
     group_id: GroupId,
     peer: MemberIdentity,
 }
 
-/// Identity and timeout state for one route-triggered summary operation.
+/// Identity and timeout state for one internal summary operation.
 ///
 /// A missing `timeout_timer` means that the last attempt timed out and may be
-/// resubmitted after a later route transition. `operation_id` is both its wire
+/// resubmitted when a route transition or group opening schedules it. `operation_id` is both its wire
 /// correlation and reliable-delivery message identity, so a continuation cannot
-/// create distinct retained work for the same semantic operation.
+/// create distinct reliable-delivery requests for the same operation.
 struct InternalSummaryRequest {
     /// Semantic group and peer key used to suppress duplicate operations.
     target: InternalSummaryTarget,
@@ -172,7 +190,7 @@ impl SummaryInboundFailure {
 /// Kompact component that owns summary request/response protocol state.
 ///
 /// Besides application requests, the component observes direct-route transitions
-/// and starts summary-based synchronisation for shared hosted groups. It tracks
+/// and group openings and starts summary-based synchronisation. It tracks
 /// those internal operations independently of current route availability so route
 /// flapping cannot accumulate duplicate reliable-delivery work.
 #[derive(ComponentDefinition)]
@@ -181,10 +199,10 @@ pub(super) struct SummaryRequestManagerComponent {
     reliable_delivery_port: RequiredPort<ReliableDeliveryPort>,
     route_discovery_port: RequiredPort<RouteDiscoveryPort<TransportRouteKey>>,
     local_member: MemberIdentity,
-    group_memberships: Arc<dyn SharedGroupMemberships>,
+    group_state: Arc<SharedGroupState>,
     request_timeout: Duration,
     pending_summaries: HashMap<Uuid, PendingSummaryRequest>,
-    /// Route-triggered operations with atomic semantic-target and correlation indexes.
+    /// Internal operations with atomic semantic-target and correlation indexes.
     internal_summaries: InternalSummaryRequests,
     /// Peers whose latest complete direct-route snapshot was non-empty.
     available_direct_peers: TrieSet,
@@ -193,7 +211,7 @@ pub(super) struct SummaryRequestManagerComponent {
 impl SummaryRequestManagerComponent {
     pub(super) fn new(
         local_member: MemberIdentity,
-        group_memberships: Arc<dyn SharedGroupMemberships>,
+        group_state: Arc<SharedGroupState>,
         request_timeout: Duration,
     ) -> Self {
         Self {
@@ -201,7 +219,7 @@ impl SummaryRequestManagerComponent {
             reliable_delivery_port: RequiredPort::uninitialised(),
             route_discovery_port: RequiredPort::uninitialised(),
             local_member,
-            group_memberships,
+            group_state,
             request_timeout,
             pending_summaries: HashMap::new(),
             internal_summaries: BiHashMap::with_hasher(RandomState::new()),
@@ -240,33 +258,26 @@ impl SummaryRequestManagerComponent {
             ));
     }
 
-    /// Submit or retry one route-triggered summary operation.
+    /// Submit or retry an internal summary when a route becomes available or a group opens.
     fn submit_internal_summary_request(
         &mut self,
-        group_id: GroupId,
-        target: MemberIdentity,
+        target: &InternalSummaryTarget,
     ) -> Result<(), HandlerError> {
-        let target = InternalSummaryTarget {
-            group_id,
-            peer: target,
-        };
         let existing = self
             .internal_summaries
-            .get1(&target)
+            .get1(target)
             .map(|request| (request.operation_id, request.timeout_timer.is_none()));
         match existing {
-            None => self.start_internal_summary_request(&target),
-            Some((operation_id, true)) => {
-                self.retry_internal_summary_request(&target, operation_id)
-            }
+            None => self.start_internal_summary_request(target),
+            Some((operation_id, true)) => self.retry_internal_summary_request(target, operation_id),
             Some((_, false)) => {
-                // The current attempt is still pending, so this route snapshot adds no work.
+                // The current attempt is still pending, so this trigger adds no work.
                 Ok(())
             }
         }
     }
 
-    /// Start tracking and submit a new route-triggered summary operation.
+    /// Start tracking and submit a new internal summary operation.
     fn start_internal_summary_request(
         &mut self,
         target: &InternalSummaryTarget,
@@ -317,7 +328,7 @@ impl SummaryRequestManagerComponent {
         })
     }
 
-    /// Submit one internal request with its retained operation identity.
+    /// Submit one internal request with the operation identity already assigned to it.
     fn submit_internal_summary_message(
         &mut self,
         target: &InternalSummaryTarget,
@@ -334,14 +345,43 @@ impl SummaryRequestManagerComponent {
         );
     }
 
-    /// Start summary-based reconciliation for every hosted group shared with `peer`.
+    /// Request a summary from each currently reachable member of the opened group.
+    fn handle_group_opened(&mut self, group_id: GroupId) -> HandlerResult {
+        let snapshot = self.group_state.runtime_snapshot();
+        if let Some(group) = snapshot
+            .group(&group_id)
+            .filter(|group| group.lifecycle().accepts_inbound_replication())
+        {
+            for peer in group.members() {
+                if self.available_direct_peers.contains(&peer) {
+                    // Distribution precedes the first opening and cannot start internal requests.
+                    // Existing work here can only have started after opening on a route event.
+                    self.submit_internal_summary_request(&InternalSummaryTarget {
+                        group_id,
+                        peer,
+                    })?;
+                }
+            }
+        }
+        Handled::OK
+    }
+
+    /// Reconcile groups that share `peer` and accept inbound replication.
     fn synchronise_with_available_peer(
         &mut self,
         peer: &MemberIdentity,
     ) -> Result<(), HandlerError> {
-        let memberships = self.group_memberships.snapshot();
-        for group_id in memberships.groups_with_member(peer) {
-            self.submit_internal_summary_request(group_id, peer.clone())?;
+        let snapshot = self.group_state.runtime_snapshot();
+        for group_id in snapshot.groups_with_member(peer) {
+            if snapshot
+                .group(&group_id)
+                .is_some_and(|group| group.lifecycle().accepts_inbound_replication())
+            {
+                self.submit_internal_summary_request(&InternalSummaryTarget {
+                    group_id,
+                    peer: peer.clone(),
+                })?;
+            }
         }
         Ok(())
     }
@@ -390,7 +430,8 @@ impl SummaryRequestManagerComponent {
         Ok(())
     }
 
-    /// Complete matching route-triggered work and retain mismatched responses.
+    /// Complete a matching internal summary operation. Ignore mismatched responses and leave
+    /// the operation pending.
     fn fulfil_internal_summary(
         &mut self,
         correlation_id: Uuid,
@@ -508,7 +549,7 @@ impl SummaryRequestManagerComponent {
 
     fn handle_reliable_delivery(&mut self, deliver: ReliableDeliveryDeliver) -> HandlerResult {
         let context = SummaryInboundContext::reliable(&deliver.envelope.header);
-        let memberships = self.group_memberships.snapshot();
+        let memberships = self.group_state.runtime_snapshot();
         let decode_context = RuntimeMessageDecodeContext::new(memberships.as_ref());
         let message_res = RuntimeMessage::decode_proto_view_from_slice_with(
             &deliver.envelope.payload.bytes,
@@ -542,7 +583,7 @@ impl SummaryRequestManagerComponent {
         ask: Ask<SummaryRequest, Result<Summary, SummaryError>>,
     ) -> HandlerResult {
         let (promise, request) = ask.take();
-        if let Err(error) = validate_summary_membership(self.group_memberships.as_ref(), &request) {
+        if let Err(error) = validate_summary_membership(self.group_state.as_ref(), &request) {
             reply_api(self.log(), promise, Err(error.into()));
             return Handled::OK;
         }
@@ -593,6 +634,9 @@ impl Actor for SummaryRequestManagerComponent {
     fn receive_local(&mut self, msg: Self::Message) -> HandlerResult {
         match msg {
             SummaryRequestManagerMessage::RequestSummary(ask) => self.handle_request_summary(ask),
+            SummaryRequestManagerMessage::GroupOpened { group_id } => {
+                self.handle_group_opened(group_id)
+            }
         }
     }
 }
@@ -617,7 +661,16 @@ fn handled_after_inbound_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestGroupMemberships;
+    use crate::{
+        api::{
+            ApplicationSchemas,
+            ReplicationGroupLifecycle,
+            ReplicationGroupRecord,
+            current_slice_placeholder_group_security_material,
+        },
+        runtime::group_state::RuntimeGroupStateSnapshot,
+        test_support::{TestGroupMemberships, test_group_member_keys},
+    };
     use flotsync_core::{membership::GroupMembers, versions::VersionVector};
     use flotsync_io::{
         kompact::shutdown_system_bounded,
@@ -647,6 +700,25 @@ mod tests {
 
     fn group_members(members: impl IntoIterator<Item = MemberIdentity>) -> GroupMembers {
         GroupMembers::from_ordered_members(members).expect("test group members should build")
+    }
+
+    fn group_record(
+        group_id: GroupId,
+        members: &GroupMembers,
+        local_member: &MemberIdentity,
+    ) -> ReplicationGroupRecord {
+        ReplicationGroupRecord {
+            group_id,
+            member_keys: test_group_member_keys(members.ordered_members()),
+            local_member_index: members
+                .member_index(local_member)
+                .expect("test group includes local member"),
+            version_vector: VersionVector::initial(
+                NonZeroUsize::new(members.len()).expect("test group has members"),
+            ),
+            security_material: current_slice_placeholder_group_security_material(group_id),
+            ..Default::default()
+        }
     }
 
     fn test_route(port: u16) -> SendRouteCandidate<TransportRouteKey> {
@@ -680,33 +752,38 @@ mod tests {
         reliable_delivery: Arc<Component<PortTesterComponent<ReliableDeliveryPort>>>,
         /// Manager route-discovery port used for direct indication injection.
         route_discovery: RequiredRef<RouteDiscoveryPort<TransportRouteKey>>,
-        /// Membership snapshot used to decode submitted runtime messages.
-        group_memberships: Arc<dyn SharedGroupMemberships>,
+        /// Shared state used by the manager and to decode its submitted messages.
+        group_state: Arc<SharedGroupState>,
         /// First reliable-delivery request not yet consumed by the test.
         reliable_delivery_cursor: Cell<usize>,
     }
 
     impl SummaryRequestManagerHarness {
-        fn new(
-            local_member: MemberIdentity,
-            group_memberships: Arc<dyn SharedGroupMemberships>,
-        ) -> Self {
+        fn new(local_member: MemberIdentity, group_memberships: &dyn GroupMemberships) -> Self {
             Self::with_request_timeout(local_member, group_memberships, Duration::from_secs(1))
         }
 
         fn with_request_timeout(
             local_member: MemberIdentity,
-            group_memberships: Arc<dyn SharedGroupMemberships>,
+            group_memberships: &dyn GroupMemberships,
             request_timeout: Duration,
         ) -> Self {
             let system = build_delivery_test_system();
-            let manager_memberships = group_memberships.clone();
-            let manager = system.create(move || {
-                SummaryRequestManagerComponent::new(
-                    local_member,
-                    manager_memberships,
-                    request_timeout,
+            let records = group_memberships
+                .groups()
+                .map(|(group_id, members)| group_record(group_id, members, &local_member));
+            let group_state = Arc::new(SharedGroupState::new(ApplicationSchemas::EMPTY));
+            group_state.replace(
+                RuntimeGroupStateSnapshot::from_records(
+                    &local_member,
+                    ApplicationSchemas::EMPTY,
+                    records,
                 )
+                .expect("test group state should build"),
+            );
+            let manager_state = group_state.clone();
+            let manager = system.create(move || {
+                SummaryRequestManagerComponent::new(local_member, manager_state, request_timeout)
             });
             let reliable_delivery = system.create(ReliableDeliveryPort::tester_component_sidecar);
             let route_discovery =
@@ -723,7 +800,7 @@ mod tests {
                 manager,
                 reliable_delivery,
                 route_discovery,
-                group_memberships,
+                group_state,
                 reliable_delivery_cursor: Cell::new(0),
             }
         }
@@ -741,8 +818,10 @@ mod tests {
                 .expect("summary request should be submitted")
                 .expect("reliable-delivery probe should stay live");
             self.reliable_delivery_cursor.set(observed.index() + 1);
-            let ReliableDeliveryPortRequest::Submit(submit) = observed.request();
-            let memberships = self.group_memberships.snapshot();
+            let ReliableDeliveryPortRequest::Submit(submit) = observed.request() else {
+                panic!("summary request should use ordinary reliable delivery");
+            };
+            let memberships = self.group_state.runtime_snapshot();
             let decode_context = RuntimeMessageDecodeContext::new(memberships.as_ref());
             let message = RuntimeMessage::decode_proto_view_from_slice_with(
                 &submit.envelope.payload.bytes,
@@ -838,7 +917,7 @@ mod tests {
                 manager: _,
                 reliable_delivery: _,
                 route_discovery: _,
-                group_memberships: _,
+                group_state: _,
                 reliable_delivery_cursor: _,
             } = self;
             shutdown_system_bounded(system, WAIT_TIMEOUT, false);
@@ -854,11 +933,10 @@ mod tests {
         let memberships = TestGroupMemberships::from_groups([(
             group_id,
             group_members([alice.clone(), bob.clone()]),
-        )])
-        .shared();
+        )]);
         let harness = SummaryRequestManagerHarness::with_request_timeout(
             alice.clone(),
-            memberships,
+            &memberships,
             WAIT_TIMEOUT,
         );
         let request = SummaryRequest {
@@ -911,9 +989,8 @@ mod tests {
                 unshared_group,
                 group_members([alice.clone(), carol.clone()]),
             ),
-        ])
-        .shared();
-        let harness = SummaryRequestManagerHarness::new(alice.clone(), memberships);
+        ]);
+        let harness = SummaryRequestManagerHarness::new(alice.clone(), &memberships);
 
         harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
             peer: bob.clone(),
@@ -960,9 +1037,8 @@ mod tests {
         let memberships = TestGroupMemberships::from_groups([(
             group_id,
             group_members([alice.clone(), bob.clone()]),
-        )])
-        .shared();
-        let harness = SummaryRequestManagerHarness::new(alice, memberships);
+        )]);
+        let harness = SummaryRequestManagerHarness::new(alice, &memberships);
 
         harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
             peer: bob.clone(),
@@ -994,6 +1070,55 @@ mod tests {
     }
 
     #[test]
+    fn distributing_group_skips_route_sync_and_opening_does_not_duplicate_it() {
+        let alice = member("alice");
+        let bob = member("bob");
+        let group_id = GroupId(Uuid::from_u128(9));
+        let members = group_members([alice.clone(), bob.clone()]);
+        let memberships = TestGroupMemberships::from_groups([(group_id, members.clone())]);
+        let harness = SummaryRequestManagerHarness::new(alice.clone(), &memberships);
+        let publish_lifecycle = |lifecycle| {
+            let mut record = group_record(group_id, &members, &alice);
+            record.lifecycle = lifecycle;
+            harness.group_state.replace(
+                RuntimeGroupStateSnapshot::from_records(
+                    &alice,
+                    ApplicationSchemas::EMPTY,
+                    [record],
+                )
+                .expect("test group state should build"),
+            );
+        };
+        publish_lifecycle(ReplicationGroupLifecycle::Distributing);
+        harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
+            peer: bob.clone(),
+            routes: vec![test_route(10_012)],
+        });
+        eventually_component_state(
+            WAIT_TIMEOUT,
+            &harness.manager,
+            |component| component.knows_direct_route(&bob),
+            "the peer should be available before opening",
+        );
+        harness.expect_no_summary_request();
+
+        publish_lifecycle(ReplicationGroupLifecycle::Open);
+        // A route event may observe the published lifecycle before the opening message arrives.
+        harness.manager.on_definition(|component| {
+            component
+                .synchronise_with_available_peer(&bob)
+                .expect("route synchronisation should start");
+        });
+        harness
+            .manager
+            .actor_ref()
+            .tell(SummaryRequestManagerMessage::GroupOpened { group_id });
+        assert_eq!(harness.receive_summary_request().recipient, bob);
+        harness.expect_no_summary_request();
+        harness.shutdown();
+    }
+
+    #[test]
     fn completed_internal_summary_permits_later_reconnect_request() {
         let alice = member("alice");
         let bob = member("bob");
@@ -1001,9 +1126,8 @@ mod tests {
         let memberships = TestGroupMemberships::from_groups([(
             group_id,
             group_members([alice.clone(), bob.clone()]),
-        )])
-        .shared();
-        let harness = SummaryRequestManagerHarness::new(alice, memberships);
+        )]);
+        let harness = SummaryRequestManagerHarness::new(alice, &memberships);
 
         harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
             peer: bob.clone(),
@@ -1040,11 +1164,10 @@ mod tests {
         let memberships = TestGroupMemberships::from_groups([(
             group_id,
             group_members([alice.clone(), bob.clone()]),
-        )])
-        .shared();
+        )]);
         let harness = SummaryRequestManagerHarness::with_request_timeout(
             alice,
-            memberships,
+            &memberships,
             Duration::from_millis(25),
         );
 
@@ -1075,10 +1198,8 @@ mod tests {
 
     #[test]
     fn missing_internal_summary_retry_is_unrecoverable() {
-        let harness = SummaryRequestManagerHarness::new(
-            member("alice"),
-            TestGroupMemberships::default().shared(),
-        );
+        let harness =
+            SummaryRequestManagerHarness::new(member("alice"), &TestGroupMemberships::default());
         let missing_target = InternalSummaryTarget {
             group_id: GroupId(Uuid::from_u128(7)),
             peer: member("bob"),

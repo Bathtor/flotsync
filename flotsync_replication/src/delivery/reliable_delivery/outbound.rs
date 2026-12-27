@@ -23,8 +23,13 @@ use super::{
     StoredReliableDeliveryWorkMetadata,
     TransportRouteKey,
     WorkScopeKey,
+    batch::{
+        BatchStagingRegistry,
+        ReliableDeliveryBatchError,
+        reliable_delivery_batch_error::DuplicateSnafu,
+    },
 };
-use crate::api::StoreError;
+use crate::{api::StoreError, delivery::contracts::ReliableDeliveryBatchId};
 use bytes::Bytes;
 use flotsync_core::member::TrieMap;
 use flotsync_io::prelude::{EgressAsyncWriter, PayloadWriter as _};
@@ -48,6 +53,8 @@ use std::{
 
 /// Sender-side admission, persistence, queueing, and cleanup state.
 pub(super) struct OutboundState {
+    /// Stores active unpublished batches.
+    pub(super) batch_staging_registry: BatchStagingRegistry,
     /// Storage access for envelopes that passed security admission.
     pub(super) store: Arc<dyn ReliableDeliveryStore>,
     /// Submissions that have not yet produced a persisted encrypted envelope.
@@ -63,9 +70,34 @@ pub(super) struct OutboundState {
 }
 
 impl OutboundState {
+    /// Rejects a staged submission that collides with existing ordinary work.
+    pub(super) fn admit_staged(
+        &self,
+        message_id: MessageId,
+    ) -> Result<(), ReliableDeliveryBatchError> {
+        snafu::ensure!(
+            !self.message_id_is_in_use(message_id),
+            DuplicateSnafu { message_id }
+        );
+        Ok(())
+    }
+
+    /// Seals and stores a submission that passed staged admission.
+    pub(super) async fn stage_admitted(
+        &mut self,
+        security: &DeliverySecurity,
+        batch_id: ReliableDeliveryBatchId,
+        submit: ReliableDeliverySubmit,
+    ) -> Result<(), ReliableDeliveryBatchError> {
+        self.batch_staging_registry
+            .stage(self.store.as_ref(), security, batch_id, submit)
+            .await
+    }
+
     /// Build empty outbound state around its persistence boundary.
     pub(super) fn new(store: Arc<dyn ReliableDeliveryStore>) -> Self {
         Self {
+            batch_staging_registry: BatchStagingRegistry::default(),
             store,
             unpersisted_submissions: HashMap::new(),
             work_items: HashMap::new(),
@@ -75,10 +107,18 @@ impl OutboundState {
         }
     }
 
-    /// Return whether the message id belongs to any live or cleanup-pending outbound work.
+    /// Returns true if the ID belongs to live, cleanup-pending or unpersisted work.
     pub(super) fn contains_message(&self, message_id: MessageId) -> bool {
         self.work_items.contains_key(&message_id)
             || self.unpersisted_submissions.contains_key(&message_id)
+    }
+
+    /// Checks admission for collisions with ordinary work and asserts staged ID freshness in tests.
+    pub(super) fn message_id_is_in_use(&self, message_id: MessageId) -> bool {
+        #[cfg(test)]
+        self.batch_staging_registry
+            .assert_fresh_message_id(message_id);
+        self.contains_message(message_id)
     }
 
     /// Seal one plaintext submission and build the exact work value persisted across retries.

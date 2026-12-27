@@ -2,7 +2,12 @@
 
 use super::{
     group_broadcast::{GroupBroadcastDeliver, GroupBroadcastSubmit},
-    reliable_delivery::{ReliableDeliveryDeliver, ReliableDeliverySubmit},
+    reliable_delivery::{
+        ReliableDeliveryBatchError,
+        ReliableDeliveryBatchHandle,
+        ReliableDeliveryDeliver,
+        ReliableDeliverySubmit,
+    },
     shared::MessageId,
 };
 use crate::api::{OwnedPageBatchInput, PageBatch, PageCursor, PageError, StoreError, VecPageBatch};
@@ -10,8 +15,10 @@ use bytes::Bytes;
 use flotsync_core::MemberIdentity;
 use flotsync_utils::BoxFuture;
 use futures_util::FutureExt as _;
-use kompact::prelude::Port;
+use kompact::prelude::{Port, Recipient};
+use snafu::Snafu;
 use std::time::SystemTime;
+use uuid::Uuid;
 
 pub use flotsync_routes::DiscoveryRouteUpdate;
 
@@ -46,9 +53,33 @@ impl Port for ReliableDeliveryPort {
 }
 
 /// Requests sent into the reliable-delivery component.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReliableDeliveryPortRequest {
+    /// Submits one message for ordinary delivery. The message ID must be fresh.
     Submit(ReliableDeliverySubmit),
+    /// Stages the first message of a new batch and sends a private reply.
+    ///
+    /// Success confirms that the first message was sealed and stored. It is
+    /// eligible for scheduling only after publication.
+    /// The caller must connect the required port to exactly one provider and
+    /// remain able to process the private actor reply.
+    SubmitStaged {
+        /// Contains the first message to stage, which must have a fresh message ID.
+        submit: ReliableDeliverySubmit,
+        /// Contains an opaque identifier chosen by the caller and echoed in the reply.
+        correlation_id: Uuid,
+        /// Receives the batch handle or the staging failure.
+        reply_to: Recipient<ReliableDeliveryStageResult>,
+    },
+}
+
+/// Reports the outcome of staging the first message of a batch.
+#[derive(Debug)]
+pub struct ReliableDeliveryStageResult {
+    /// Echoes the caller's correlation ID as supplied in the request.
+    pub correlation_id: Uuid,
+    /// Returns the batch handle on success or the cause of the staging failure.
+    pub result: Result<ReliableDeliveryBatchHandle, ReliableDeliveryBatchError>,
 }
 
 /// Indications emitted by the reliable-delivery component.
@@ -80,6 +111,41 @@ pub struct StoredReliableDeliveryWork {
     pub metadata: StoredReliableDeliveryWorkMetadata,
     /// Canonically encoded reliable-delivery endpoint envelope.
     pub encoded_envelope: Bytes,
+}
+
+/// Identifies one unpublished batch within the delivery component's ownership of the store.
+///
+/// The owner assigns ascending IDs from zero. It may reset the sequence only after
+/// exclusive cleanup and invalidation of all previously issued batch handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReliableDeliveryBatchId(
+    /// Holds the sequential batch number assigned by the delivery component.
+    pub i64,
+);
+
+/// Reports whether a failed batch publication may have committed.
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(crate)))]
+#[non_exhaustive]
+pub enum ReliableDeliveryPublishError {
+    /// The publication did not commit.
+    #[snafu(display("Reliable delivery publication failed: {source}"))]
+    NotCommitted {
+        /// Describes the classified store failure before commit.
+        source: StoreError,
+        /// Identifies the store call site reporting this failure.
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    /// The commit result could not be established.
+    #[snafu(display("Reliable delivery publication commit is uncertain: {source}"))]
+    CommitUncertain {
+        /// Describes the classified store failure reported by commit.
+        source: StoreError,
+        /// Identifies the store call site reporting this failure.
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
 }
 
 /// Narrow persistence capability required by reliable delivery.
@@ -138,6 +204,47 @@ pub trait ReliableDeliveryStore: Send + Sync {
         &self,
         message_id: MessageId,
     ) -> BoxFuture<'_, Result<bool, StoreError>>;
+
+    /// Store one sealed envelope in a batch without exposing it as live work.
+    ///
+    /// An identical retry is a no-op. Changing the recipient, submission time or
+    /// envelope for the same batch and message ID returns an error.
+    /// The owner must serialise changes for each batch and count unique successful stages.
+    fn stage_reliable_delivery_work(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        work: StoredReliableDeliveryWork,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Atomically publish and remove the staged work for this batch.
+    ///
+    /// The expected count must be positive and match the number of staged rows.
+    /// A collision with live work fails publication. The owner must prevent
+    /// reuse of a batch after publication or discard until the next exclusive reset.
+    fn publish_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        expected_count: u64,
+    ) -> BoxFuture<'_, Result<(), ReliableDeliveryPublishError>>;
+
+    /// Delete only unpublished work from this batch and return the number of rows deleted.
+    ///
+    /// After an uncertain publication, the sole owner may use a single discard to
+    /// resolve the outcome if it confirmed the complete nonempty batch and still
+    /// excludes all competing discards and cleanup. The full count indicates failed
+    /// publication, zero indicates successful publication, and a partial count
+    /// indicates corruption. A failed discard must not be repeated to infer publication.
+    fn discard_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+    ) -> BoxFuture<'_, Result<u64, StoreError>>;
+
+    /// Delete all unpublished work.
+    ///
+    /// The owner must run this exclusively at startup before admitting new stages.
+    fn discard_all_unpublished_reliable_delivery_work(
+        &self,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
 }
 
 /// Consistent read view of outstanding reliable-delivery scheduling metadata.

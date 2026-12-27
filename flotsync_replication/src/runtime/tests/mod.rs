@@ -64,13 +64,13 @@ use crate::{
         ErrorClassification,
         ErrorResolution,
         ErrorScope,
+        GroupActivationMode,
         GroupCreationStatus,
         GroupDatasetSchemaRef,
         GroupInvitation,
         GroupInvitationPolicy,
         GroupInvitationResponder,
         GroupInvitationSource,
-        GroupMemberKeys,
         GroupNameUpdate,
         GroupReadToken,
         GroupSchema,
@@ -105,6 +105,7 @@ use crate::{
         PageLimit,
         PendingGroupActivationRecord,
         PendingGroupDecisionRecord,
+        PendingGroupDistribution,
         PendingGroupWorkKey,
         PermissionDenialReason,
         PolicyDecision,
@@ -182,6 +183,8 @@ use crate::{
     },
     delivery::{
         contracts::{
+            ReliableDeliveryBatchId,
+            ReliableDeliveryPublishError,
             ReliableDeliveryReadSession,
             ReliableDeliveryStore,
             StoredReliableDeliveryWork,
@@ -199,6 +202,8 @@ use crate::{
         provision_test_security as provision_shared_test_security,
         provisioned_sqlite_store,
         test_group_key,
+        test_group_member_keys,
+        test_member_key_id,
         test_public_member_keys,
         test_replication_security_secrets,
         wait_for_test_future,
@@ -239,6 +244,7 @@ use futures_util::FutureExt;
 use kompact::prelude::{Fulfillable as _, KFuture, KPromise, promise};
 use snafu::ResultExt;
 use std::{
+    assert_matches,
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     num::NonZeroUsize,
@@ -354,7 +360,8 @@ pub(super) struct ReplicationUpdateLoadRequest {
     pub(super) limit: Option<NonZeroUsize>,
 }
 
-/// This pause lets the test hold a read operation at a defined boundary.
+/// This pause lets the test hold a store operation at a defined boundary.
+#[derive(Debug)]
 struct PendingTestCompletion {
     /// Signals that the operation has reached the controlled boundary.
     entered: mpsc::Sender<()>,
@@ -371,6 +378,21 @@ struct TestCompletionGate {
 }
 
 impl TestCompletionGate {
+    /// Create a completion gate and its matching store-side pause.
+    fn new() -> (Self, PendingTestCompletion) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_future) = promise();
+        let gate = Self {
+            entered,
+            release: Some(release),
+        };
+        let pause = PendingTestCompletion {
+            entered: entered_tx,
+            release: release_future,
+        };
+        (gate, pause)
+    }
+
     /// Wait for the operation to reach the pause, with the usual test timeout.
     fn wait_until_entered(&self) {
         self.entered
@@ -416,6 +438,8 @@ enum ReadTransactionFailure {
     Disabled,
     /// Wait for the next transaction which commits an activation.
     AfterNextActivationCommit,
+    /// Wait for the next transaction which opens a distributing group.
+    AfterNextOpeningCommit,
     /// Fail the next read transaction, then disable the injection.
     NextReadTransaction,
     /// Fail the activation handler's next read. The handler starts opening it in the same poll
@@ -449,6 +473,24 @@ enum CommitReplyFault {
     PendingGroupCommit,
     /// Fail after a successful commit that activates accepted group work.
     Activation,
+}
+
+/// Controls the next commit for a selected distribution checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DistributionWrite {
+    Creation,
+    Acceptance,
+    Activation,
+    Opening,
+}
+
+/// Simulates an ambiguous commit with and without a successful underlying write.
+#[derive(Clone, Copy)]
+pub(super) enum DistributionCommitFault {
+    Rollback,
+    Committed {
+        readback_failure: Option<ErrorClassification>,
+    },
 }
 
 /// Tracks when a read-only update-ID scan is paused and writes must be rejected.
@@ -485,7 +527,8 @@ struct FailingStoreControlState {
     fail_next_apply_dataset_row_patch: Option<DatasetId>,
     /// Selected exact update lookup and its one-shot injected outcome.
     exact_update_load_fault: Option<(UpdateId, ExactUpdateLoadFault)>,
-    fail_next_activate_replication_group: bool,
+    /// Supplies a one-shot failure when activating the next group.
+    activation_failure: Option<ErrorClassification>,
     /// Fail the next cleanup after a decision has been removed within its transaction.
     inactive_group_cleanup_failure: Option<ErrorClassification>,
     /// A one-shot error to report after a matching underlying commit succeeds.
@@ -520,6 +563,20 @@ struct FailingStoreControlState {
     hide_next_group_lookup: Option<GroupId>,
     /// Records a scheduled or active read-only update-ID scan pause.
     update_id_read_pause: UpdateIdReadPause,
+    /// Holds the next reliable delivery batch publication before it accesses the store.
+    batch_publication_pause: Option<PendingTestCompletion>,
+    /// Supplies a one-shot failure before promotion of the next batch.
+    batch_publication_failure: Option<ErrorClassification>,
+    /// Supplies a one-shot failure when discarding a batch.
+    batch_discard_failure: Option<ErrorClassification>,
+    /// Fails this one-based stage attempt and clears the fault.
+    batch_stage_failure: Option<(usize, ErrorClassification)>,
+    /// Records stage requests, including unsuccessful attempts, in submission order.
+    batch_stage_requests: Vec<MessageId>,
+    /// Applies to the next commit writing the selected distribution checkpoint.
+    distribution_commit_fault: Option<(DistributionWrite, DistributionCommitFault)>,
+    /// Fails one distribution lookup during local commit reconciliation.
+    distribution_readback_failure: Option<ErrorClassification>,
 }
 
 /// Test-only store wrapper that can fail selected future writes while
@@ -552,21 +609,55 @@ impl<S> FailingStore<S> {
 
     /// Pauses the next read-only update-ID scan and rejects writes while it waits.
     fn gate_next_update_id_read(&self) -> TestCompletionGate {
-        let (entered_tx, entered) = mpsc::channel();
-        let (release, release_future) = promise();
+        let (gate, pause) = TestCompletionGate::new();
         let mut control = Self::lock_control(&self.control);
         assert!(matches!(
             control.update_id_read_pause,
             UpdateIdReadPause::Disabled
         ));
-        control.update_id_read_pause = UpdateIdReadPause::Waiting(PendingTestCompletion {
-            entered: entered_tx,
-            release: release_future,
-        });
-        TestCompletionGate {
-            entered,
-            release: Some(release),
-        }
+        control.update_id_read_pause = UpdateIdReadPause::Waiting(pause);
+        gate
+    }
+
+    /// Pause the next delivery batch publication before the store publishes any messages.
+    fn gate_next_batch_publication(&self) -> TestCompletionGate {
+        let (gate, pause) = TestCompletionGate::new();
+        let previous = Self::lock_control(&self.control)
+            .batch_publication_pause
+            .replace(pause);
+        assert_matches!(previous, None);
+        gate
+    }
+
+    /// Fail promotion of the next batch with the given classification.
+    fn fail_next_batch_publication(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).batch_publication_failure = Some(classification);
+    }
+
+    /// Leave an unpublished batch on disk by failing discard.
+    fn fail_next_batch_discard(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).batch_discard_failure = Some(classification);
+    }
+
+    /// Fail a selected stage write, counting from one.
+    fn fail_batch_stage(&self, attempt: usize, classification: ErrorClassification) {
+        Self::lock_control(&self.control).batch_stage_failure = Some((attempt, classification));
+    }
+
+    /// Return the message IDs submitted for staging.
+    fn batch_stage_requests(&self) -> Vec<MessageId> {
+        Self::lock_control(&self.control)
+            .batch_stage_requests
+            .clone()
+    }
+
+    /// Change the outcome reported by the selected checkpoint's next commit.
+    pub(super) fn fault_distribution_commit(
+        &self,
+        checkpoint: DistributionWrite,
+        fault: DistributionCommitFault,
+    ) {
+        Self::lock_control(&self.control).distribution_commit_fault = Some((checkpoint, fault));
     }
 
     /// Configure this wrapper to emulate an unsupported store that exposes an identity without
@@ -638,7 +729,17 @@ impl<S> FailingStore<S> {
     }
 
     fn fail_next_activate_replication_group(&self) {
-        Self::lock_control(&self.control).fail_next_activate_replication_group = true;
+        self.fail_next_activation_with(
+            STORE_UNKNOWN
+                .with_scope(ErrorScope::Transaction)
+                .with_class(ErrorClass::ConcurrentAccess)
+                .with_resolution(ErrorResolution::Retry),
+        );
+    }
+
+    /// Fail the next group activation using the selected recovery classification.
+    fn fail_next_activation_with(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).activation_failure = Some(classification);
     }
 
     /// Fail the next read transaction opened after this call.
@@ -653,11 +754,11 @@ impl<S> FailingStore<S> {
             ReadTransactionFailure::AfterNextActivationCommit;
     }
 
-    /// Hold the next post-activation read failure so the test can inspect concurrent delivery.
-    fn pause_activation_read_failure(&self) -> KPromise<()> {
+    /// Hold the next post-opening read failure so the test can inspect concurrent delivery.
+    fn pause_opening_read_failure(&self) -> KPromise<()> {
         let (release, resume) = promise();
         let mut control = Self::lock_control(&self.control);
-        control.read_transaction_failure = ReadTransactionFailure::AfterNextActivationCommit;
+        control.read_transaction_failure = ReadTransactionFailure::AfterNextOpeningCommit;
         control.activation_read_failure_release = Some(resume);
         release
     }
@@ -765,6 +866,7 @@ where
                 provider_scan: None,
                 wrote_pending_group_work: false,
                 removed_pending_group_activation: false,
+                distribution_write: None,
             }) as Box<dyn ReplicationStoreTransaction>)
         }
         .boxed()
@@ -818,6 +920,7 @@ where
                 provider_scan: None,
                 wrote_pending_group_work: false,
                 removed_pending_group_activation: false,
+                distribution_write: None,
             }) as Box<dyn ReplicationStoreReadTransaction>)
         }
         .boxed()
@@ -853,6 +956,90 @@ where
         message_id: MessageId,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         self.inner.remove_reliable_delivery_work(message_id)
+    }
+
+    fn stage_reliable_delivery_work(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        work: StoredReliableDeliveryWork,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let failure = {
+            let mut control = Self::lock_control(&self.control);
+            control.batch_stage_requests.push(work.metadata.message_id);
+            if control
+                .batch_stage_failure
+                .is_some_and(|(attempt, _)| attempt == control.batch_stage_requests.len())
+            {
+                control
+                    .batch_stage_failure
+                    .take()
+                    .map(|(_, classification)| classification)
+            } else {
+                None
+            }
+        };
+        if let Some(classification) = failure {
+            let source = std::io::Error::other("injected staged write failure");
+            futures_util::future::ready(Err(StoreError::new(classification, source))).boxed()
+        } else {
+            self.inner.stage_reliable_delivery_work(batch, work)
+        }
+    }
+
+    fn publish_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+        expected_count: u64,
+    ) -> BoxFuture<'_, Result<(), ReliableDeliveryPublishError>> {
+        async move {
+            let (pause, failure) = {
+                let mut control = Self::lock_control(&self.control);
+                (
+                    control.batch_publication_pause.take(),
+                    control.batch_publication_failure.take(),
+                )
+            };
+            if let Some(pause) = pause {
+                let _entered = pause.entered.send(());
+                pause
+                    .release
+                    .await
+                    .expect("test should release the publication pause");
+            }
+            if let Some(classification) = failure {
+                let source = std::io::Error::other("injected batch publication failure");
+                Err(ReliableDeliveryPublishError::NotCommitted {
+                    source: StoreError::new(classification, source),
+                    location: snafu::location!(),
+                })
+            } else {
+                self.inner
+                    .publish_reliable_delivery_batch(batch, expected_count)
+                    .await
+            }
+        }
+        .boxed()
+    }
+
+    fn discard_reliable_delivery_batch(
+        &self,
+        batch: ReliableDeliveryBatchId,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        let failure = Self::lock_control(&self.control)
+            .batch_discard_failure
+            .take();
+        if let Some(classification) = failure {
+            let source = std::io::Error::other("injected batch discard failure");
+            futures_util::future::ready(Err(StoreError::new(classification, source))).boxed()
+        } else {
+            self.inner.discard_reliable_delivery_batch(batch)
+        }
+    }
+
+    fn discard_all_unpublished_reliable_delivery_work(
+        &self,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner.discard_all_unpublished_reliable_delivery_work()
     }
 }
 
@@ -928,6 +1115,8 @@ struct FailingStoreTransaction {
     wrote_pending_group_work: bool,
     /// Whether this transaction removed a pending activation before committing.
     removed_pending_group_activation: bool,
+    /// Records a distribution checkpoint written by this transaction.
+    distribution_write: Option<DistributionWrite>,
 }
 
 impl FailingStoreTransaction {
@@ -1493,6 +1682,35 @@ impl ReplicationStoreReadTransaction for FailingStoreTransaction {
             .load_replication_group_material(group_id)
     }
 
+    fn load_pending_group_distributions_into<'a>(
+        &'a mut self,
+        cursor: &'a mut PageCursor<()>,
+        batch: &'a mut dyn PageBatch<Input = OwnedPageBatchInput<PendingGroupDistribution>, Metadata = ()>,
+    ) -> BoxFuture<'a, Result<(), PageError>> {
+        self.inner
+            .as_mut()
+            .expect("failing store transaction must remain open during delegated reads")
+            .load_pending_group_distributions_into(cursor, batch)
+    }
+
+    fn load_pending_group_distribution<'a>(
+        &'a mut self,
+        group_id: &'a GroupId,
+    ) -> BoxFuture<'a, Result<Option<PendingGroupDistribution>, StoreError>> {
+        let failure = Self::lock_control(&self.control)
+            .distribution_readback_failure
+            .take();
+        if let Some(classification) = failure {
+            let source = std::io::Error::other("injected distribution readback failure");
+            futures_util::future::ready(Err(StoreError::new(classification, source))).boxed()
+        } else {
+            self.inner
+                .as_mut()
+                .expect("failing store transaction must remain open during delegated reads")
+                .load_pending_group_distribution(group_id)
+        }
+    }
+
     fn release(self: Box<Self>) -> BoxFuture<'static, Result<(), StoreError>> {
         let Self {
             inner,
@@ -1561,27 +1779,19 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         &mut self,
         group_id: GroupId,
         version_vector: VersionVector,
+        mode: GroupActivationMode,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let should_fail = {
-            let mut control = Self::lock_control(&self.control);
-            std::mem::take(&mut control.fail_next_activate_replication_group)
-        };
-        if should_fail {
+        let failure = Self::lock_control(&self.control).activation_failure.take();
+        if let Some(classification) = failure {
             return async move {
                 let source =
                     std::io::Error::other("failing store intentionally rejected group activation");
-                Err(StoreError::new(
-                    STORE_UNKNOWN
-                        .with_scope(ErrorScope::Transaction)
-                        .with_class(ErrorClass::ConcurrentAccess)
-                        .with_resolution(ErrorResolution::Retry),
-                    source,
-                ))
+                Err(StoreError::new(classification, source))
             }
             .boxed();
         }
         self.write_transaction()
-            .activate_replication_group(group_id, version_vector)
+            .activate_replication_group(group_id, version_vector, mode)
     }
 
     fn ensure_local_member_private_keys(
@@ -1711,6 +1921,9 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         record: PendingGroupActivationRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         self.wrote_pending_group_work = true;
+        if matches!(record, PendingGroupActivationRecord::MigrationProposal(_)) {
+            self.distribution_write = Some(DistributionWrite::Acceptance);
+        }
         self.write_transaction()
             .upsert_pending_group_activation(record)
     }
@@ -1720,8 +1933,41 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         key: PendingGroupWorkKey,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         self.removed_pending_group_activation = true;
+        if matches!(key, PendingGroupWorkKey::MigrationProposal { .. }) {
+            self.distribution_write = Some(DistributionWrite::Activation);
+        }
         self.write_transaction()
             .remove_pending_group_activation(key)
+    }
+
+    fn insert_pending_group_creation_distribution(
+        &mut self,
+        invitation: GroupInvitation,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.wrote_pending_group_work = true;
+        self.distribution_write = Some(DistributionWrite::Creation);
+        self.write_transaction()
+            .insert_pending_group_creation_distribution(invitation)
+    }
+
+    fn promote_pending_group_replacement_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.wrote_pending_group_work = true;
+        self.distribution_write = Some(DistributionWrite::Activation);
+        self.write_transaction()
+            .promote_pending_group_replacement_distribution(key)
+    }
+
+    fn complete_pending_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.wrote_pending_group_work = true;
+        self.distribution_write = Some(DistributionWrite::Opening);
+        self.write_transaction()
+            .complete_pending_group_distribution(key)
     }
 
     fn remove_inactive_replication_group_material(
@@ -1750,20 +1996,55 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
             control,
             wrote_pending_group_work,
             removed_pending_group_activation,
+            distribution_write,
             ..
         } = *self;
         async move {
-            inner
+            let distribution_fault = {
+                let mut control = Self::lock_control(&control);
+                if control
+                    .distribution_commit_fault
+                    .is_some_and(|(checkpoint, _)| Some(checkpoint) == distribution_write)
+                {
+                    control
+                        .distribution_commit_fault
+                        .take()
+                        .map(|(_, fault)| fault)
+                } else {
+                    None
+                }
+            };
+            let transaction = inner
                 .expect("failing store transaction must remain open until commit")
-                .into_write()
-                .commit()
-                .await?;
+                .into_write();
+            if matches!(distribution_fault, Some(DistributionCommitFault::Rollback)) {
+                transaction.rollback().await?;
+            } else {
+                transaction.commit().await?;
+            }
+            if let Some(distribution_fault) = distribution_fault {
+                if let DistributionCommitFault::Committed { readback_failure } = distribution_fault
+                {
+                    Self::lock_control(&control).distribution_readback_failure = readback_failure;
+                }
+                let classification = STORE_UNKNOWN
+                    .with_scope(ErrorScope::Transaction)
+                    .with_resolution(ErrorResolution::Retry);
+                let source = std::io::Error::other("injected distribution commit failure");
+                return Err(StoreError::new(classification, source));
+            }
             let failure = {
                 let mut control = Self::lock_control(&control);
-                if removed_pending_group_activation
-                    && control.read_transaction_failure
-                        == ReadTransactionFailure::AfterNextActivationCommit
-                {
+                let ready_to_fail_read = match control.read_transaction_failure {
+                    ReadTransactionFailure::AfterNextActivationCommit => {
+                        removed_pending_group_activation
+                    }
+                    ReadTransactionFailure::AfterNextOpeningCommit => {
+                        distribution_write == Some(DistributionWrite::Opening)
+                    }
+                    _ => false,
+                };
+                if ready_to_fail_read {
                     control.read_transaction_failure =
                         ReadTransactionFailure::NextActivationRead(std::thread::current().id());
                 }
@@ -2394,6 +2675,7 @@ pub(in crate::runtime) fn provider_test_read_transaction(
         }),
         wrote_pending_group_work: false,
         removed_pending_group_activation: false,
+        distribution_write: None,
     };
     (Box::new(transaction), state)
 }

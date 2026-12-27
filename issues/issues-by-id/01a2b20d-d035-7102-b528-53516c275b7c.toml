@@ -1,0 +1,30 @@
+id = "01a2b20d-d035-7102-b528-53516c275b7c"
+ref = "flotsync-p13.3.2"
+title = "Persist distribution inputs and guard group activation and opening"
+body = """
+Persist replication-owned distribution work in pending_group_work using a distribution state. Reuse the original encoded creation GroupInvitation or replacement MigrationProposal with its snapshot, cut, schema, resolved name and message. Use existing encrypted secret and ordered key references. Never store raw setup keys. Model PendingGroupDistribution as typed creation or replacement with the existing work key.
+
+Infer outgoing replacement work from successor material. The setup sender is always member zero, so local index zero and more than one member require distribution. Document this invariant in one domain helper. Incoming invitations and remote proposals never trigger outgoing work. Keep the existing activation variants. Recompute the inline bundle choice using current configuration during reconstruction in flotsync-p13.3.3. Store neither bootstrap mode nor origin.
+
+Extend the transaction interfaces and SQLite implementation with a single load, paged distribution loads, insertion for creation, promotion of an accepted local proposal in place without rewriting the snapshot, and strict completion. Keep decisions, activations and distributions disjoint. Protect original local activation and distribution payloads against metadata refresh, downgrade and ordinary removal. Reject conflicting definitions, invalid payload keys and inconsistent state with typed errors.
+
+Use GroupActivationMode (Open or Distributing) for activation. Keep the generic lifecycle setter and runtime validation. Within caller-owned transactions support creation with distribution, acceptance with the read-only predecessor and original inputs, and activation with snapshot embedding, predecessor closure and promotion. Incoming and no-recipient cases open directly. Completion conditionally opens only a matching distributing group and deletes exactly its matching work in the same transaction. Reject stale, repeated or mismatched completion. Callers reconcile uncertain commits. Production orchestration and listener sequencing remain in flotsync-p13.4 and flotsync-p13.5.
+
+Test round trips, paging, origin inference, replay protection, malformed state, rollback and real SQLite reopen at each checkpoint. Verify promotion preserves bytes and invalid completion never reopens a closed group. Keep as one task, estimated 500–800 LOC including tests."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 2
+assignee = "codex"
+blocked_by = ["01a2b20d-cffd-7602-8341-ee82e4df803c"]
+blocks = ["01a2b20d-d070-7f61-b732-f0e3d0133681"]
+parent = "01a2ad1b-ba0e-7b12-8779-b69f220d79da"
+created_at = "2026-12-26T11:12:59.445468Z"
+updated_at = "2026-12-26T12:37:44.890477Z"
+closed_at = "2026-12-26T12:37:44.890477Z"
+
+[[comments]]
+id = "01a2b25b-693a-7552-b025-8d8c04b1d9c2"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-26T12:37:44.890477Z"

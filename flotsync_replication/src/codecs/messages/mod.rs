@@ -70,10 +70,11 @@ mod versions;
 pub(crate) use common::*;
 pub(crate) use control::RuntimeMessage;
 pub(crate) use encoding::*;
+#[cfg(test)]
+pub(crate) use group::GroupSetupKey;
 pub(crate) use group::{
     BootstrapMemberKeyMessage,
     GroupInvitationMessage,
-    GroupSetupKey,
     GroupSetupMessage,
     MigrationProposalMessage,
     validate_bootstrap_public_key_bundle_matches_fingerprint,

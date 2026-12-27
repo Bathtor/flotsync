@@ -1,6 +1,7 @@
 //! Group, pending-group, invitation, and lifecycle API types.
 
 use super::{load_security_error::LocalStoreSecretSnafu, *};
+use crate::delivery::reliable_delivery::ReliableDeliveryBatchError;
 use flotsync_utils::FutureResult;
 use std::convert::Infallible;
 
@@ -373,6 +374,14 @@ pub enum GroupInvitationError {
 }
 
 impl GroupInvitation {
+    /// Return the store key for work represented by this invitation.
+    pub(crate) const fn work_key(&self) -> PendingGroupWorkKey {
+        PendingGroupWorkKey::GroupInvitation {
+            group_id: self.group_id,
+            source: self.source,
+        }
+    }
+
     /// Returns the author of this invitation.
     ///
     /// For invitations delivered by the runtime, including invitations replayed
@@ -526,6 +535,13 @@ impl fmt::Debug for MigrationProposal {
 }
 
 impl MigrationProposal {
+    /// Return the store key for work represented by this proposal.
+    pub(crate) const fn work_key(&self) -> PendingGroupWorkKey {
+        PendingGroupWorkKey::MigrationProposal {
+            migration_id: self.migration_id,
+        }
+    }
+
     /// Returns the author of this proposal.
     ///
     /// For proposals delivered by the runtime, including proposals replayed
@@ -553,19 +569,19 @@ impl MigrationProposal {
     }
 }
 
-/// Stable identity for pending group decision or activation work.
+/// Stable identity for pending group decisions, activations and distributions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PendingGroupWorkKey {
-    /// Decision for a group invitation.
+    /// Identifies work represented by a group invitation.
     GroupInvitation {
-        /// Group being invited or activated.
+        /// Identifies the target group for the invitation.
         group_id: GroupId,
-        /// Local source perspective for the invitation.
+        /// Distinguishes an ordinary group invitation from a migration invitation.
         source: GroupInvitationSource,
     },
-    /// Decision for an old-group migration proposal.
+    /// Identifies work represented by a proposal to replace an existing group.
     MigrationProposal {
-        /// Old-to-new group migration being proposed.
+        /// Identifies the predecessor and successor in the proposal.
         migration_id: MigrationId,
     },
 }
@@ -595,13 +611,8 @@ impl PendingGroupDecisionRecord {
     #[must_use]
     pub const fn key(&self) -> PendingGroupWorkKey {
         match self {
-            Self::GroupInvitation(invitation) => PendingGroupWorkKey::GroupInvitation {
-                group_id: invitation.group_id,
-                source: invitation.source,
-            },
-            Self::MigrationProposal(proposal) => PendingGroupWorkKey::MigrationProposal {
-                migration_id: proposal.migration_id,
-            },
+            Self::GroupInvitation(invitation) => invitation.work_key(),
+            Self::MigrationProposal(proposal) => proposal.work_key(),
         }
     }
 
@@ -708,13 +719,8 @@ impl PendingGroupActivationRecord {
     #[must_use]
     pub const fn key(&self) -> PendingGroupWorkKey {
         match self {
-            Self::GroupInvitation(invitation) => PendingGroupWorkKey::GroupInvitation {
-                group_id: invitation.group_id,
-                source: invitation.source,
-            },
-            Self::MigrationProposal(proposal) => PendingGroupWorkKey::MigrationProposal {
-                migration_id: proposal.migration_id,
-            },
+            Self::GroupInvitation(invitation) => invitation.work_key(),
+            Self::MigrationProposal(proposal) => proposal.work_key(),
         }
     }
 
@@ -766,6 +772,32 @@ impl PendingGroupActivationRecord {
                 initial_snapshot: proposal.initial_snapshot,
             },
         }
+    }
+}
+
+/// Identifies a locally initiated group and holds its original setup inputs for distribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingGroupDistribution {
+    /// Holds the original creation invitation to distribute to the new group's other members.
+    Creation(GroupInvitation),
+    /// Holds the original proposal to distribute for a locally initiated membership replacement.
+    Replacement(MigrationProposal),
+}
+
+impl PendingGroupDistribution {
+    /// Return the stable key identifying the setup work.
+    #[must_use]
+    pub const fn key(&self) -> PendingGroupWorkKey {
+        match self {
+            Self::Creation(invitation) => invitation.work_key(),
+            Self::Replacement(proposal) => proposal.work_key(),
+        }
+    }
+
+    /// Return the group whose setup is awaiting distribution.
+    #[must_use]
+    pub const fn group_id(&self) -> GroupId {
+        self.key().group_id()
     }
 }
 
@@ -910,6 +942,18 @@ pub enum GroupCreationStatus {
         /// This identifies the group whose commit outcome must be reconciled.
         group_id: GroupId,
     },
+    /// The group committed locally and still needs to finish opening for writes.
+    /// Use the group ID to check its lifecycle while the runtime manages recovery.
+    Distributing {
+        /// This identifies the committed group.
+        group_id: GroupId,
+    },
+    /// The group committed locally and the result of opening it for writes is uncertain.
+    /// Use the group ID to check its lifecycle and reconcile it from the store if necessary.
+    OpeningUncertain {
+        /// This identifies the committed group whose opening must be reconciled.
+        group_id: GroupId,
+    },
     /// The group committed and is accessible locally. Recover the application view.
     Created {
         /// This identifies the created group.
@@ -951,7 +995,14 @@ pub enum CreateGroupFailure {
         /// This is the diagnostic source of the preparation failure.
         source: BoxError,
     },
-    /// The store failed before the new group's commit was attempted.
+    /// The runtime could not stage all outgoing invitations before creating the group.
+    #[snafu(display("Failed to stage group creation invitations: {source}"))]
+    Staging {
+        /// This reports the delivery batch failure.
+        #[snafu(source(from(ReliableDeliveryBatchError, Box::new)))]
+        source: Box<ReliableDeliveryBatchError>,
+    },
+    /// The store failed and the new group was confirmed absent or its commit was never attempted.
     #[snafu(display("Replication-store access failed during group creation: {source}"))]
     StoreAccess {
         /// This reports the store failure and its classification.
@@ -973,7 +1024,44 @@ pub enum CreateGroupFailure {
         /// This reports the commit failure and its classification.
         source: StoreError,
     },
-    /// The group committed and invitations were initiated, but the listener failed.
+    /// The group committed locally and publication of its invitation batch failed or was uncertain.
+    #[snafu(display(
+        "Group {group_id} was created and still needs to finish distributing: {source}"
+    ))]
+    DistributionPublication {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports whether publication failed or its result was uncertain.
+        #[snafu(source(from(ReliableDeliveryBatchError, Box::new)))]
+        source: Box<ReliableDeliveryBatchError>,
+    },
+    /// The invitation batch was published but the store failed before opening committed.
+    #[snafu(display("Failed to open distributing group {group_id}: {source}"))]
+    OpeningStoreAccess {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports the classified store failure.
+        source: StoreError,
+    },
+    /// The invitation batch was published and preparing the open live state failed.
+    #[snafu(display("Failed to prepare open live state for group {group_id}: {source}"))]
+    OpeningInstallation {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports why preparing the open live state failed.
+        source: BoxError,
+    },
+    /// The group committed locally and a failed opening commit could not be reconciled.
+    #[snafu(display(
+        "The opening commit for group {group_id} is uncertain. Reload and reconcile this group from the store: {source}"
+    ))]
+    OpeningCommitUncertain {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports the classified opening commit failure.
+        source: StoreError,
+    },
+    /// The group opened locally and the listener failed to process its introduction.
     #[snafu(display(
         "Group {group_id} was created. Recover its application view after the listener failure: {source}"
     ))]
@@ -995,11 +1083,22 @@ impl CreateGroupFailure {
             | Self::InvalidMembers { .. }
             | Self::KeySelection { .. }
             | Self::Preparation { .. }
+            | Self::Staging { .. }
             | Self::StoreAccess { .. }
             | Self::Installation { .. } => GroupCreationStatus::NotCreated,
             Self::CommitUncertain { group_id, .. } => GroupCreationStatus::CreationUncertain {
                 group_id: *group_id,
             },
+            Self::DistributionPublication { group_id, .. }
+            | Self::OpeningStoreAccess { group_id, .. }
+            | Self::OpeningInstallation { group_id, .. } => GroupCreationStatus::Distributing {
+                group_id: *group_id,
+            },
+            Self::OpeningCommitUncertain { group_id, .. } => {
+                GroupCreationStatus::OpeningUncertain {
+                    group_id: *group_id,
+                }
+            }
             Self::Listener { group_id, .. } => GroupCreationStatus::Created {
                 group_id: *group_id,
             },
@@ -1028,10 +1127,26 @@ impl CreateGroupFailure {
             } => source_classification
                 .unwrap_or(BASE)
                 .with_operation(BASE.operation),
+            Self::Staging { source } => source
+                .error_classification()
+                .unwrap_or(BASE)
+                .with_operation(BASE.operation),
             Self::Installation { .. } => BASE,
             Self::StoreAccess { source } => source.classification().with_operation(BASE.operation),
             Self::CommitUncertain { source, .. } => BASE
                 .with_scope(ErrorScope::Request)
+                .with_class(source.classification().class)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::DistributionPublication { source, .. } => distribution_recovery_advice(
+                source.error_classification().unwrap_or(BASE),
+                BASE.operation,
+            ),
+            Self::OpeningStoreAccess { source, .. } => {
+                distribution_recovery_advice(source.classification(), BASE.operation)
+            }
+            Self::OpeningInstallation { .. } => distribution_recovery_advice(BASE, BASE.operation),
+            Self::OpeningCommitUncertain { source, .. } => BASE
+                .with_scope(ErrorScope::Group)
                 .with_class(source.classification().class)
                 .with_resolution(ErrorResolution::Reconcile),
             Self::Listener { .. } => BASE
@@ -1047,6 +1162,23 @@ impl ErrorClassificationSource for CreateGroupFailure {
     }
 }
 
+/// Give advice for a group whose setup distribution is being managed by the runtime.
+fn distribution_recovery_advice(
+    classification: ErrorClassification,
+    operation: ErrorOperation,
+) -> ErrorClassification {
+    let resolution = match classification.resolution {
+        ErrorResolution::Repair | ErrorResolution::Reconfigure | ErrorResolution::FixBug => {
+            classification.resolution
+        }
+        _ => ErrorResolution::Reconcile,
+    };
+    classification
+        .with_scope(ErrorScope::Group)
+        .with_operation(operation)
+        .with_resolution(resolution)
+}
+
 /// Reports an unsuccessful group membership replacement request.
 pub type ChangeGroupMembershipError = ApiError<ChangeGroupMembershipFailure>;
 
@@ -1054,28 +1186,40 @@ pub type ChangeGroupMembershipError = ApiError<ChangeGroupMembershipFailure>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MembershipReplacementStatus {
-    /// This attempt made no change to the stored or live groups.
-    NotStaged,
-    /// The staging commit returned an error before remote setup submission. Reload and check the
-    /// store for the accepted direction before deciding whether another request is appropriate.
-    StagingUncertain {
-        /// This identifies the proposed replacement whose staging must be checked.
+    /// This attempt did not accept a replacement direction.
+    NotAccepted,
+    /// The acceptance commit returned an error and its outcome could not be confirmed. Reload and
+    /// check the store for the accepted direction before deciding whether to submit another request.
+    AcceptanceUncertain {
+        /// This identifies the proposed replacement whose acceptance must be checked.
         migration_id: MigrationId,
     },
-    /// Staging committed and the predecessor became read-only. Reload to resume local activation.
-    /// This attempt stopped before remote setup submission.
+    /// Acceptance committed and the predecessor became read-only. The runtime can resume
+    /// activation of the existing replacement.
     ActivationPending {
-        /// This identifies the staged replacement.
+        /// This identifies the accepted replacement.
         migration_id: MigrationId,
     },
-    /// Staging committed, and the activation commit returned an error before remote setup
-    /// submission. Reload to reconcile group state and recover the application view.
+    /// Acceptance committed and the outcome of activation could not be confirmed. Reload to
+    /// reconcile group state and recover the application view.
     ActivationUncertain {
         /// This identifies the replacement whose activation must be checked.
         migration_id: MigrationId,
     },
-    /// The predecessor closed and the successor became locally active. Remote setup was submitted.
-    /// Recover the application view for the existing successor.
+    /// The predecessor closed and the successor still needs to finish opening for writes.
+    /// Use the successor's ID to check its lifecycle while the runtime manages recovery.
+    Distributing {
+        /// This identifies the locally active replacement.
+        migration_id: MigrationId,
+    },
+    /// The predecessor closed and the result of opening the successor for writes is uncertain.
+    /// Use the successor's ID to check its lifecycle and reconcile it from the store if necessary.
+    OpeningUncertain {
+        /// This identifies the replacement whose opening must be reconciled.
+        migration_id: MigrationId,
+    },
+    /// The predecessor closed and the successor opened locally. Recover the application view
+    /// for the existing successor.
     Activated {
         /// This identifies the completed local replacement.
         migration_id: MigrationId,
@@ -1099,10 +1243,10 @@ pub enum ChangeGroupMembershipFailure {
         /// This identifies the requested predecessor.
         group_id: GroupId,
     },
-    /// The predecessor is read-only or closed.
-    #[snafu(display("Group {group_id} no longer accepts membership changes."))]
+    /// The predecessor is distributing its setup, read-only, or closed.
+    #[snafu(display("Group {group_id} does not currently accept membership changes."))]
     GroupNotWritable {
-        /// This identifies the predecessor that already has an accepted direction.
+        /// This identifies the predecessor requested for replacement.
         group_id: GroupId,
     },
     /// The requested change would remove the local member.
@@ -1123,7 +1267,7 @@ pub enum ChangeGroupMembershipFailure {
         /// This describes the member, authority scope and selection failure.
         source: security::PermittedKeySelectionFailure,
     },
-    /// The runtime could not prepare the replacement for staging.
+    /// The runtime could not prepare the replacement.
     #[snafu(display("Failed to prepare membership replacement: {source}"))]
     Preparation {
         /// This is the source's recovery advice, or `None` if it supplies no classification.
@@ -1131,39 +1275,102 @@ pub enum ChangeGroupMembershipFailure {
         /// This is the diagnostic source of the preparation failure.
         source: BoxError,
     },
-    /// The store failed before the staging commit was attempted.
+    /// The runtime could not stage all outgoing setup messages before accepting the replacement.
+    #[snafu(display("Failed to stage membership replacement setup: {source}"))]
+    Staging {
+        /// This reports the delivery batch failure.
+        #[snafu(source(from(ReliableDeliveryBatchError, Box::new)))]
+        source: Box<ReliableDeliveryBatchError>,
+    },
+    /// The predecessor changed or another replacement was accepted while setup was staged.
+    /// Recheck the predecessor before retrying.
     #[snafu(display(
-        "Replication-store access failed before staging membership replacement: {source}"
+        "The predecessor changed before replacement {migration_id} could be accepted."
+    ))]
+    AcceptanceConflict {
+        /// This identifies the replacement that could not be accepted.
+        migration_id: MigrationId,
+    },
+    /// The store failed before acceptance or the replacement was confirmed to be uncommitted.
+    #[snafu(display(
+        "Replication-store access failed before accepting membership replacement: {source}"
     ))]
     StoreAccess {
         /// This reports the store failure and its classification.
         source: StoreError,
     },
-    /// The staging commit returned an error and may already have accepted the replacement.
+    /// The acceptance commit returned an error and its outcome could not be confirmed.
     #[snafu(display(
-        "Staging membership replacement {migration_id} has an uncertain commit outcome: {source}"
+        "Acceptance of membership replacement {migration_id} has an uncertain commit outcome: {source}"
     ))]
-    StagingUncertain {
-        /// This identifies the replacement whose staging must be checked.
+    AcceptanceUncertain {
+        /// This identifies the replacement whose acceptance must be checked.
         migration_id: MigrationId,
-        /// This reports the staging commit failure and its classification.
+        /// This reports the acceptance commit failure and its classification.
         source: StoreError,
     },
-    /// Staging committed, but activation failed before commit or returned a commit error.
+    /// Acceptance committed, and activation failed or its commit outcome could not be confirmed.
     #[snafu(display(
-        "Activation of staged membership replacement {migration_id} returned an error ({commit_status}): {source}"
+        "Activation of accepted membership replacement {migration_id} returned an error ({commit_status}): {source}"
     ))]
     Activation {
-        /// This identifies the staged replacement.
+        /// This identifies the accepted replacement.
         migration_id: MigrationId,
-        /// This records whether the activation commit was attempted.
+        /// This records whether activation may have committed.
         commit_status: CommitStatus,
         /// This is the source's classification, or `None` if it supplies no classification.
         source_classification: Option<ErrorClassification>,
         /// This is the diagnostic source of the activation failure.
         source: BoxError,
     },
-    /// Activation and remote setup submission succeeded, but opening the listener's row
+    /// Acceptance committed, and the store confirmed that activation did not commit.
+    #[snafu(display(
+        "Activation of accepted membership replacement {migration_id} rolled back: {source}"
+    ))]
+    ActivationRolledBack {
+        /// This identifies the accepted replacement.
+        migration_id: MigrationId,
+        /// This reports the activation commit error.
+        source: StoreError,
+    },
+    /// The successor became active and publication of its setup batch failed or was uncertain.
+    #[snafu(display(
+        "Membership replacement {migration_id} still needs to finish distributing: {source}"
+    ))]
+    DistributionPublication {
+        /// This identifies the locally active replacement.
+        migration_id: MigrationId,
+        /// This reports whether publication failed or its result was uncertain.
+        #[snafu(source(from(ReliableDeliveryBatchError, Box::new)))]
+        source: Box<ReliableDeliveryBatchError>,
+    },
+    /// The setup batch was published and a store failure prevented the successor from opening.
+    #[snafu(display("Failed to open the successor of replacement {migration_id}: {source}"))]
+    OpeningStoreAccess {
+        /// This identifies the locally active replacement.
+        migration_id: MigrationId,
+        /// This reports the classified store failure.
+        source: StoreError,
+    },
+    /// The setup batch was published and the runtime could not prepare the open live state.
+    #[snafu(display("Failed to prepare open live state for replacement {migration_id}: {source}"))]
+    OpeningInstallation {
+        /// This identifies the locally active replacement.
+        migration_id: MigrationId,
+        /// This reports why preparing the open live state failed.
+        source: BoxError,
+    },
+    /// The successor became active and a failed opening commit could not be reconciled.
+    #[snafu(display(
+        "The opening commit for replacement {migration_id} is uncertain. Reload and reconcile it from the store: {source}"
+    ))]
+    OpeningUncertain {
+        /// This identifies the replacement whose opening must be reconciled.
+        migration_id: MigrationId,
+        /// This reports the classified opening commit failure.
+        source: StoreError,
+    },
+    /// The successor opened locally, but opening the listener's row
     /// transaction failed. Recreate the runtime and resynchronise the application rows.
     #[snafu(display(
         "Membership replacement {migration_id} activated, but listener preparation failed: {source}"
@@ -1175,7 +1382,7 @@ pub enum ChangeGroupMembershipFailure {
         #[snafu(source(from(StoreError, Arc::new)))]
         source: Arc<StoreError>,
     },
-    /// Activation and remote setup submission succeeded, but the listener failed. Recover the
+    /// The successor opened locally, but the listener failed. Recover the
     /// application view for the successor.
     #[snafu(display(
         "Membership replacement {migration_id} activated, but the listener failed: {source}"
@@ -1189,7 +1396,7 @@ pub enum ChangeGroupMembershipFailure {
 }
 
 impl ChangeGroupMembershipFailure {
-    /// Return the known local checkpoint. The application must recover any staged replacement
+    /// Return the known local checkpoint. The application must recover any accepted replacement
     /// using the existing direction.
     #[must_use]
     pub fn status(&self) -> MembershipReplacementStatus {
@@ -1202,9 +1409,11 @@ impl ChangeGroupMembershipFailure {
             | Self::InvalidMembers { .. }
             | Self::KeySelection { .. }
             | Self::Preparation { .. }
-            | Self::StoreAccess { .. } => MembershipReplacementStatus::NotStaged,
-            Self::StagingUncertain { migration_id, .. } => {
-                MembershipReplacementStatus::StagingUncertain {
+            | Self::Staging { .. }
+            | Self::AcceptanceConflict { .. }
+            | Self::StoreAccess { .. } => MembershipReplacementStatus::NotAccepted,
+            Self::AcceptanceUncertain { migration_id, .. } => {
+                MembershipReplacementStatus::AcceptanceUncertain {
                     migration_id: *migration_id,
                 }
             }
@@ -1212,9 +1421,12 @@ impl ChangeGroupMembershipFailure {
                 migration_id,
                 commit_status: CommitStatus::NotAttempted,
                 ..
-            } => MembershipReplacementStatus::ActivationPending {
-                migration_id: *migration_id,
-            },
+            }
+            | Self::ActivationRolledBack { migration_id, .. } => {
+                MembershipReplacementStatus::ActivationPending {
+                    migration_id: *migration_id,
+                }
+            }
             Self::Activation {
                 migration_id,
                 commit_status: CommitStatus::Uncertain,
@@ -1222,6 +1434,18 @@ impl ChangeGroupMembershipFailure {
             } => MembershipReplacementStatus::ActivationUncertain {
                 migration_id: *migration_id,
             },
+            Self::DistributionPublication { migration_id, .. }
+            | Self::OpeningStoreAccess { migration_id, .. }
+            | Self::OpeningInstallation { migration_id, .. } => {
+                MembershipReplacementStatus::Distributing {
+                    migration_id: *migration_id,
+                }
+            }
+            Self::OpeningUncertain { migration_id, .. } => {
+                MembershipReplacementStatus::OpeningUncertain {
+                    migration_id: *migration_id,
+                }
+            }
             Self::ListenerPreparation { migration_id, .. }
             | Self::Listener { migration_id, .. } => MembershipReplacementStatus::Activated {
                 migration_id: *migration_id,
@@ -1247,6 +1471,9 @@ impl ChangeGroupMembershipFailure {
             | Self::LocalMemberMissing { .. } => INVALID_REQUEST.with_scope(ErrorScope::Request),
             Self::UnknownGroup { .. } => INVALID_REQUEST.with_scope(ErrorScope::Group),
             Self::GroupNotWritable { .. } => GROUP_CONFLICT.with_scope(ErrorScope::Group),
+            Self::AcceptanceConflict { .. } => GROUP_CONFLICT
+                .with_scope(ErrorScope::Group)
+                .with_resolution(ErrorResolution::Retry),
             Self::KeySelection { .. } => GROUP_CONFLICT.with_scope(ErrorScope::Record),
             Self::Preparation {
                 source_classification,
@@ -1254,8 +1481,12 @@ impl ChangeGroupMembershipFailure {
             } => source_classification
                 .unwrap_or(BASE)
                 .with_operation(BASE.operation),
+            Self::Staging { source } => source
+                .error_classification()
+                .unwrap_or(BASE)
+                .with_operation(BASE.operation),
             Self::StoreAccess { source } => source.classification().with_operation(BASE.operation),
-            Self::StagingUncertain { source, .. } => BASE
+            Self::AcceptanceUncertain { source, .. } => BASE
                 .with_scope(ErrorScope::Request)
                 .with_class(source.classification().class)
                 .with_resolution(ErrorResolution::Reconcile),
@@ -1266,6 +1497,19 @@ impl ChangeGroupMembershipFailure {
                 .with_scope(ErrorScope::Group)
                 .with_class(source_classification.unwrap_or(BASE).class)
                 .with_resolution(ErrorResolution::Reconcile),
+            Self::ActivationRolledBack { source, .. } | Self::OpeningUncertain { source, .. } => {
+                BASE.with_scope(ErrorScope::Group)
+                    .with_class(source.classification().class)
+                    .with_resolution(ErrorResolution::Reconcile)
+            }
+            Self::DistributionPublication { source, .. } => distribution_recovery_advice(
+                source.error_classification().unwrap_or(BASE),
+                BASE.operation,
+            ),
+            Self::OpeningStoreAccess { source, .. } => {
+                distribution_recovery_advice(source.classification(), BASE.operation)
+            }
+            Self::OpeningInstallation { .. } => distribution_recovery_advice(BASE, BASE.operation),
             Self::ListenerPreparation { source, .. } => BASE
                 .with_scope(ErrorScope::Runtime)
                 .with_class(source.classification().class)
@@ -1691,17 +1935,19 @@ pub trait ReplicationApi: Send + Sync {
     ///
     /// The request must include the local member. The runtime normalises the member order
     /// to place the creator first. It trims names and rejects an empty result.
-    /// Invitation messages are carried verbatim, may be empty, and are discarded after
-    /// activation. New groups start empty.
+    /// Invitation messages are carried verbatim and may be empty. New groups start empty.
     ///
     /// Calling this method submits creation. Await the optional observer to learn the outcome.
     /// Dropping the observer leaves the submitted work in flight.
     ///
-    /// Once the group is accessible locally, the runtime initiates invitations for every remote
-    /// member before calling [`ReplicationEventListener`], even if the listener rejects the event.
-    /// Success confirms that the listener accepted the empty [`ReplicationEvent::DataChanged`]
-    /// with [`DataChangeLineage::GroupIntroduced`] and the group's initial read position.
-    /// Invitation persistence, delivery and acceptance remain unconfirmed.
+    /// For groups with remote members, the runtime stores the group as
+    /// [`ReplicationGroupLifecycle::Distributing`], publishes the invitation batch to the
+    /// reliable delivery scheduler and then opens the group for writes. Invitation transport
+    /// and recipient acceptance may still be pending. A group with only the local member opens
+    /// directly in its creation transaction.
+    /// Success also confirms that [`ReplicationEventListener`] accepted the empty
+    /// [`ReplicationEvent::DataChanged`] with [`DataChangeLineage::GroupIntroduced`]
+    /// and the group's initial read position.
     /// The listener must process the introduction as specified by
     /// [`ReplicationEvent::DataChanged`], including applying its position to the application's
     /// stored [`ApplicationReadToken`] before publishing the first changes.
@@ -1713,15 +1959,24 @@ pub trait ReplicationApi: Send + Sync {
     /// dispatch. [`ApiError::ReplyLost`] leaves the outcome unknown without a group ID.
     /// [`CreateGroupFailure::status`] reports what is known when creation returns an operation
     /// failure. The application must reload and reconcile from the store after a lost reply or
-    /// uncertain commit before deciding whether to create again. If the listener failed, recover
-    /// the application view for the existing group. A new request creates a different group.
+    /// uncertain creation commit before deciding whether to create again. If the group has
+    /// committed, use its ID to inspect the existing group or recover its application view.
+    /// A new creation request allocates a different group.
+    ///
+    /// The observer receives the first postcommit failure. Only the runtime can resume
+    /// distribution. It retries transient failures at a fixed delay controlled by
+    /// `flotsync.replication.runtime.group-distribution.retry-delay` (60 seconds by default).
+    /// After a permanent failure, correct the reported cause and restart the runtime to resume
+    /// the stored work. If the group opens after a retry in the same session, the runtime still
+    /// sends the listener its introduction. For groups recovered after restart, application
+    /// reconciliation supplies the application view at startup and subsequent opening updates
+    /// the runtime lifecycle.
     fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, CreateGroupError>;
 
     /// Submit a membership replacement for an existing replication group.
     ///
-    /// The runtime derives the migration state from `req.group_id`, creates and
-    /// locally activates a new group for the requested member set, and submits
-    /// recipient-protected setup messages. The runtime prepares the initial snapshot.
+    /// Calling this method submits the replacement. The runtime prepares the initial snapshot
+    /// from `req.group_id` and creates a successor for the requested member set.
     /// Dropping the optional result observer leaves the submitted work running.
     ///
     /// Continuing remote members receive old-group-scoped migration proposals;
@@ -1731,9 +1986,8 @@ pub trait ReplicationApi: Send + Sync {
     /// Row providers for continuing members include row correspondence and the predecessor's final
     /// versions. Row providers for newly added members indicate that the predecessor is unavailable.
     /// [`GroupNameUpdate`] is resolved locally before those messages are built;
-    /// replacement names are trimmed and rejected if empty. The optional
-    /// message is never inherited, is carried verbatim while setup is pending, and is discarded
-    /// after activation.
+    /// replacement names are trimmed and rejected if empty. Setup carries the supplied optional
+    /// message verbatim.
     ///
     /// Receiver-side mediation is governed by [`GroupInvitationPolicy`] and
     /// [`GroupMigrationPolicy`].
@@ -1743,21 +1997,36 @@ pub trait ReplicationApi: Send + Sync {
     /// remain available to the replication protocol for bounded catch-up, but
     /// no longer interact with the application.
     ///
-    /// Success returns the replacement ID after local activation, remote setup submission and
-    /// listener acceptance of the local replacement event. Submission confirms that messages
-    /// were handed to the delivery component. Persistence, delivery and recipient acceptance
-    /// remain unconfirmed. Startup can resume local activation and leaves any missing remote setup
-    /// submissions outstanding.
+    /// The runtime stages all remote setup messages before accepting the replacement. The
+    /// predecessor can still receive writes while staging is in progress. Acceptance requires
+    /// the predecessor to remain open at the same final versions used to prepare the replacement
+    /// and to have no competing accepted direction. On
+    /// [`ChangeGroupMembershipFailure::AcceptanceConflict`], check whether the predecessor
+    /// still accepts membership changes before retrying.
+    ///
+    /// The runtime publishes
+    /// the batch after local activation commits with the successor in
+    /// [`ReplicationGroupLifecycle::Distributing`]. The successor opens for writes after
+    /// publication. A successor with only the local member opens in the activation transaction.
+    /// Success returns the replacement ID after the successor opens and the listener accepts the
+    /// local replacement event. Delivery and recipient acceptance may still be pending.
     ///
     /// # Errors
     ///
     /// [`ChangeGroupMembershipFailure::status`] reports what is known about local progress after
-    /// an operation failure. The application must resume or recover any staged replacement
-    /// without repeating the request. After an uncertain staging outcome or [`ApiError::ReplyLost`],
+    /// an operation failure. The application must use the existing direction to recover any
+    /// accepted replacement. After an uncertain acceptance outcome or [`ApiError::ReplyLost`],
     /// the application must reload and reconcile group and row state before deciding whether another
     /// request is appropriate. A lost reply leaves the successor ID unknown.
     /// [`ApiError::RuntimeUnavailable`] and [`ApiError::RuntimeLifecyclePoisoned`] occur before
     /// dispatch.
+    ///
+    /// The observer receives the first failure after acceptance. The runtime retries transient
+    /// activation and distribution failures using the same fixed delay as
+    /// [`Self::create_group`]. After a permanent failure, correct the reported cause and restart
+    /// the runtime to resume the stored work. Startup resumes accepted replacements and pending
+    /// distribution. If startup finds the successor already distributing, the application
+    /// reconciles the replacement during startup and subsequent opening updates its lifecycle.
     fn change_group_membership(
         &self,
         req: ChangeGroupMembershipRequest,
@@ -1893,9 +2162,22 @@ impl PartialEq for GroupMemberKeys {
 
 impl Eq for GroupMemberKeys {}
 
+/// Selects the application-access lifecycle to install when a group activates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupActivationMode {
+    /// The group opens immediately for local writes and replication.
+    Open,
+    /// The group remains readable while its setup is distributed.
+    Distributing,
+}
+
 /// Application-access lifecycle for one hosted replication group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicationGroupLifecycle {
+    /// The group can be read while the runtime distributes its setup to other members.
+    /// Local publication and membership replacement are disabled. The runtime ignores inbound
+    /// updates during distribution and starts catch-up for missed updates when the group opens.
+    Distributing,
     /// The group accepts application reads, writes, and membership changes.
     Open,
     /// Local writes are disabled while accepted migration activation completes.
@@ -1930,25 +2212,25 @@ impl ReplicationGroupLifecycle {
     /// Return whether newly applied remote rows should reach the listener.
     #[must_use]
     pub const fn emits_data_changes(&self) -> bool {
-        self.is_readable()
+        matches!(self, Self::Open | Self::ReadOnly { .. })
     }
 
-    /// Return the immutable migration cut for a non-open group.
+    /// Return the immutable migration cut if the group has accepted a successor.
     #[must_use]
     pub const fn final_versions(&self) -> Option<&VersionVector> {
         match self {
-            Self::Open => None,
+            Self::Distributing | Self::Open => None,
             Self::ReadOnly { final_versions, .. } | Self::Closed { final_versions, .. } => {
                 Some(final_versions)
             }
         }
     }
 
-    /// Return the accepted successor for a non-open group.
+    /// Return the successor if the group has accepted one.
     #[must_use]
     pub const fn successor_group_id(&self) -> Option<GroupId> {
         match self {
-            Self::Open => None,
+            Self::Distributing | Self::Open => None,
             Self::ReadOnly {
                 successor_group_id, ..
             }
@@ -1965,6 +2247,11 @@ impl ReplicationGroupLifecycle {
             Some(final_versions) => versions.greatest_lower_bound(final_versions),
             None => versions.clone(),
         }
+    }
+
+    /// Return whether the group can process inbound updates and use peer summaries for catch-up.
+    pub(crate) const fn accepts_inbound_replication(&self) -> bool {
+        !matches!(self, Self::Distributing)
     }
 }
 
@@ -2190,6 +2477,15 @@ impl ReplicationGroupMaterialRecord {
             security_material: self.security_material,
         }
     }
+}
+
+/// Return whether this group makes the local member responsible for setup distribution.
+///
+/// The setup sender is always member zero in the new group. A setup needs
+/// outgoing distribution exactly when that sender is local and there is at
+/// least one other member.
+pub(crate) fn requires_setup_distribution(local_index: MemberIndex, member_count: usize) -> bool {
+    local_index == MemberIndex::new(0) && member_count > 1
 }
 
 impl fmt::Debug for ReplicationGroupMaterialRecord {

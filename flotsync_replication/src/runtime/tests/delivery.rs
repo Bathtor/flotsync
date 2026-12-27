@@ -12,6 +12,7 @@ use crate::{
 };
 use flotsync_messages::proto::EncodeProto as _;
 use kompact::prelude::{ActorRefFactory as _, CoreContainer as _, LockingRequireRef as _};
+use std::assert_matches;
 
 #[test]
 fn pending_apply_need_retries_after_route_appears() {
@@ -309,24 +310,7 @@ fn observed_summary_finishes_read_before_admitting_update_batch() {
     wait_for_test_reply(reply)
         .expect("runtime should answer the batch")
         .expect("summary read must finish before the batch opens its writes");
-    fixture.listener.wait_for_data_change_count(2);
-    assert_eq!(
-        fixture.listener.captured_data_changes(),
-        vec![
-            CapturedDataChange {
-                rows: vec![CapturedRowChange::Upsert {
-                    row_id: row_id.clone(),
-                    title: "first".to_owned()
-                }]
-            },
-            CapturedDataChange {
-                rows: vec![CapturedRowChange::Upsert {
-                    row_id,
-                    title: "second".to_owned()
-                }]
-            },
-        ]
-    );
+    assert_consecutive_title_changes(&fixture.listener, &row_id);
     assert_eq!(
         group_read_token(fixture.runtime.as_ref(), group_id)
             .version()
@@ -732,6 +716,125 @@ fn migrated_group_updates_follow_read_only_and_closed_application_visibility() {
             .version_at(0),
         2
     );
+}
+
+#[test]
+fn distributing_group_ignores_updates_and_catches_up_when_it_opens() {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    let alice = alice_member();
+    let bob = bob_member();
+    let group_id = GroupId(Uuid::from_u128(50_704));
+    let dataset_id = docs_dataset_id();
+    let members = GroupMembers::from_ordered_members([alice.clone(), bob.clone()])
+        .expect("group should build");
+    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust();
+    let alice_runtime = &alice_fixture.runtime;
+    alice_runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("source group should install");
+
+    let bob_runtime = &bob_fixture.runtime;
+    let bob_store = bob_fixture.store.as_ref();
+    let listener = &bob_fixture.listener;
+    bob_runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("target group should install");
+    // This test supplies lifecycle changes while the runtime is live. Startup recovery
+    // requires an original, locally initiated distribution with persisted setup work.
+    set_live_group_lifecycle(
+        bob_runtime,
+        bob_store,
+        group_id,
+        &members,
+        ReplicationGroupLifecycle::Distributing,
+    );
+    let initial_versions = VersionVector::initial(NonZeroUsize::new(2).unwrap());
+    publish_direct_peer_routes(alice_runtime, &alice, bob_runtime, &bob);
+    assert!(bob_runtime.knows_direct_peer_route_for_test(&alice));
+    let summary = wait_for_test_reply(bob_runtime.request_summary(SummaryRequest {
+        group_id,
+        target: alice.clone(),
+    }))
+    .expect("distributing group should permit an application summary from a peer");
+    assert_eq!(summary.has_versions, initial_versions);
+
+    // Seed Alice's log and catch-up manager without broadcasting either update on the live path.
+    let (row_id, update, second) =
+        consecutive_title_update_messages(group_id, dataset_id.clone(), 50_705);
+    let update_id = update.update_id;
+    let second_id = second.update_id;
+    alice_runtime
+        .apply_update_batch_for_test(
+            alice.clone(),
+            UpdateBatchMessage {
+                group_id,
+                updates: vec![update.clone(), second.clone()],
+            },
+        )
+        .expect("both source updates should persist");
+    bob_runtime
+        .apply_update_for_test(alice.clone(), update.clone())
+        .expect("individual update should be ignored");
+    bob_runtime
+        .apply_update_batch_for_test(
+            alice.clone(),
+            UpdateBatchMessage {
+                group_id,
+                updates: vec![update, second],
+            },
+        )
+        .expect("catch-up batch should be ignored");
+
+    assert_eq!(
+        load_persisted_group(bob_store, group_id).version_vector,
+        initial_versions
+    );
+    assert_matches!(load_persisted_update(bob_store, group_id, update_id), None);
+    assert_matches!(load_persisted_update(bob_store, group_id, second_id), None);
+    let rows = load_persisted_row_slice(bob_store, group_id, &dataset_id, [row_id.row_key]);
+    assert!(loaded_state_row(&rows, &row_id.row_key).is_none());
+    assert_eq!(listener.captured_data_changes(), []);
+
+    set_live_group_lifecycle(
+        bob_runtime,
+        bob_store,
+        group_id,
+        &members,
+        ReplicationGroupLifecycle::Open,
+    );
+    assert_consecutive_title_changes(listener, &row_id);
+    assert!(bob_runtime.knows_direct_peer_route_for_test(&alice));
+    let persisted = load_persisted_group(bob_store, group_id);
+    assert_eq!(
+        persisted.version_vector,
+        initial_versions
+            .with_update_applied(update_id)
+            .with_update_applied(second_id)
+    );
+    for id in [update_id, second_id] {
+        let source = load_persisted_update(alice_fixture.store.as_ref(), group_id, id)
+            .expect("source update should persist");
+        assert!(source.applied_locally);
+        assert_eq!(load_persisted_update(bob_store, group_id, id), Some(source));
+    }
+    assert_eq!(
+        snapshot_string_field(bob_store, group_id, &dataset_id, &row_id, "title"),
+        "second"
+    );
+    wait_for_test_reply(bob_runtime.shutdown()).expect("target runtime should shut down");
+}
+
+/// Check that both updates to the same row were reported in version order.
+fn assert_consecutive_title_changes(listener: &ListenerStub, row_id: &RowId) {
+    listener.wait_for_data_change_count(2);
+    let expected = ["first", "second"].map(|title| CapturedDataChange {
+        rows: vec![CapturedRowChange::Upsert {
+            row_id: row_id.clone(),
+            title: title.to_owned(),
+        }],
+    });
+    assert_eq!(listener.captured_data_changes(), expected);
 }
 
 #[test]

@@ -87,30 +87,12 @@ impl PreparedGroupSetup {
 
 /// Locally prepared membership migration before outbound reliable messages are sent.
 pub(super) struct PreparedMembershipMigration {
-    pub(super) migration_id: MigrationId,
-    pub(super) final_versions: VersionVector,
-    pub(super) group_schema: GroupSchema,
-    pub(super) initial_snapshot: InitialSnapshot,
+    /// This is the original proposal used to encode dispatch and stage local activation.
+    pub(super) proposal: MigrationProposal,
+    /// This supplies the successor key material for storage and dispatch.
     pub(super) prepared_setup: PreparedGroupSetup,
-    /// Sparse proposed-member indices for newly added recipients.
-    pub(super) added_member_indices: RoaringBitmap,
-    pub(super) group_name: Option<String>,
-    pub(super) message: Option<String>,
-}
-
-/// Proposed member set plus recipient classifications for a membership change.
-pub(super) struct ProposedMembershipChange {
-    pub(super) proposed_members: GroupMembers,
-    pub(super) added_member_indices: RoaringBitmap,
-}
-
-/// Encoded migration payloads and sparse recipient classes ready for fan-out.
-pub(super) struct PreparedMembershipDispatch {
-    pub(super) migration_id: MigrationId,
-    pub(super) group_setup: Arc<GroupSetupMessage>,
-    pub(super) migration_payload: bytes::Bytes,
-    pub(super) invitation_payload: bytes::Bytes,
-    pub(super) added_member_indices: RoaringBitmap,
+    /// These are the predecessor members used to classify proposal and invitation recipients.
+    pub(super) predecessor_members: GroupMembers,
 }
 
 /// Result of activating accepted group work into externally readable row state.
@@ -122,6 +104,7 @@ pub(super) struct PendingGroupActivationOutcome {
 }
 
 /// Describes the committed activation whose row provider has yet to be opened.
+#[derive(Debug)]
 pub(super) struct CommittedPendingGroupActivation {
     /// This identifies the activated work and the listener event's lineage.
     pub(super) key: PendingGroupWorkKey,
@@ -145,10 +128,20 @@ pub(super) struct ValidatedInboundGroupSetup {
 pub(super) enum MigrationProposalArrival {
     /// The old group is open and may collect this undecided candidate.
     Candidate,
+    /// The old group is distributing and the proposal must be retried after it opens.
+    DeferredWhileDistributing,
     /// The proposal exactly replays the already accepted successor and cut.
     AcceptedReplay,
     /// A different direction was accepted, so this proposal is terminally processed and rejected.
     RejectedConflict,
+}
+
+/// Tells reliable delivery whether the runtime finished processing pending-group work.
+pub(super) enum PendingGroupDeliveryOutcome {
+    /// The delivery can be acknowledged because processing finished.
+    Processed,
+    /// The delivery must be retried because the predecessor is still distributing.
+    DeferredWhileDistributing,
 }
 
 /// Changes prepared by processing a pending group decision.

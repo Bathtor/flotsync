@@ -4,17 +4,20 @@
 //! `SQLx` lifecycle and protocol failures, and SQLite primary or extended result codes. Query
 //! modules attach an operation phase but do not make independent retry or repair decisions.
 
-use crate::api::{
-    DatasetId,
-    ErrorClass,
-    ErrorClassification,
-    ErrorClassificationSource,
-    ErrorResolution,
-    ErrorScope,
-    PageError,
-    RowKey,
-    STORE_UNKNOWN,
-    StoreError,
+use crate::{
+    api::{
+        DatasetId,
+        ErrorClass,
+        ErrorClassification,
+        ErrorClassificationSource,
+        ErrorResolution,
+        ErrorScope,
+        PageError,
+        RowKey,
+        STORE_UNKNOWN,
+        StoreError,
+    },
+    delivery::contracts::ReliableDeliveryBatchId,
 };
 use flotsync_core::{GroupId, MemberIdentity, member::IdentifierParseError, versions::UpdateId};
 use snafu::Snafu;
@@ -248,6 +251,31 @@ pub(super) enum SqliteStoreError {
     /// A caller supplied a submission time outside the supported storage range.
     #[snafu(display("Reliable-delivery submission timestamp is out of range: {source}"))]
     SubmissionTimestampOutOfRange { source: jiff::Error },
+    /// The caller attempted to publish a batch without any confirmed rows.
+    #[snafu(display("Reliable-delivery batch {} must have a positive publication count.", batch.0))]
+    EmptyReliableDeliveryBatch {
+        /// Identifies the batch being published.
+        batch: ReliableDeliveryBatchId,
+        /// Identifies the failed validation's call site.
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    /// A statement during publication affected an unexpected number of rows.
+    #[snafu(display(
+        "Reliable-delivery batch {} expected {expected} rows, but affected {actual} at {location}.",
+        batch.0
+    ))]
+    ReliableDeliveryBatchCount {
+        /// Identifies the batch being published.
+        batch: ReliableDeliveryBatchId,
+        /// Records the count supplied by the batch owner.
+        expected: u64,
+        /// Records the number of rows affected by the statement.
+        actual: u64,
+        /// Identifies the failed validation's call site.
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
     /// Stored row-creation provenance populated only one of its two columns.
     #[snafu(display(
         "Stored row {row_key} creation provenance must contain both the member index and version, or neither."
@@ -282,6 +310,9 @@ pub(super) enum SqliteStoreError {
         "Stored pending work for target group '{group_id}' conflicts with requested work."
     ))]
     ConflictingPendingGroupWork { group_id: GroupId },
+    /// Group state is incompatible with the expected outgoing setup distribution.
+    #[snafu(display("Group '{group_id}' has inconsistent setup distribution state."))]
+    InvalidPendingGroupDistribution { group_id: GroupId },
     /// A stored update payload names the wrong group.
     #[snafu(display(
         "Stored update belonged to group '{actual_group_id}', expected '{expected_group_id}'."
@@ -406,11 +437,14 @@ impl SqliteStoreError {
             | Self::InvalidDefaultGroupSecurityMaterial { .. }
             | Self::ActiveVersionMemberCountMismatch { .. }
             | Self::SubmissionTimestampOutOfRange { .. }
+            | Self::EmptyReliableDeliveryBatch { .. }
+            | Self::ReliableDeliveryBatchCount { .. }
             | Self::LifecycleVersionMemberCountMismatch { .. }
             | Self::InvalidDatasetRowPatchContext { .. } => contract(ErrorScope::Operation),
             Self::ConflictingMemberSecurityMaterial { .. }
             | Self::ConflictingGroupMaterial { .. }
             | Self::ConflictingPendingGroupWork { .. }
+            | Self::InvalidPendingGroupDistribution { .. }
             | Self::MissingStoredGroup { .. }
             | Self::InvalidDatasetRowStateTransition { .. }
             | Self::MissingStoredUpdate { .. } => conflicting_state(ErrorScope::Record),

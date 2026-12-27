@@ -269,7 +269,7 @@ enum GroupSetupCause {
     },
 }
 
-/// Attach available source advice to an error before staging is committed.
+/// Attach available source advice to an error before acceptance is committed.
 pub(super) struct MembershipPreparationContext<E> {
     /// This selects the source type supplied by the operation.
     source: NonOwningPhantomData<E>,
@@ -298,10 +298,10 @@ where
     }
 }
 
-/// Expose actionable store and group state failures while staging accepted migration work.
-pub(super) struct MembershipStagingContext;
+/// Translate store and group state errors that occur while accepting a replacement.
+pub(super) struct MembershipAcceptanceContext;
 
-impl IntoError<ChangeGroupMembershipFailure> for MembershipStagingContext {
+impl IntoError<ChangeGroupMembershipFailure> for MembershipAcceptanceContext {
     type Source = AcceptMigrationError;
 
     fn into_error(self, source: AcceptMigrationError) -> ChangeGroupMembershipFailure {
@@ -331,7 +331,7 @@ impl IntoError<ChangeGroupMembershipFailure> for MembershipStagingContext {
 
 /// Preserve the accepted replacement ID and distinguish an unconfirmed activation commit.
 pub(super) struct MembershipActivationContext {
-    /// This identifies the staged replacement whose activation failed.
+    /// This identifies the accepted replacement whose activation failed.
     pub(super) migration_id: MigrationId,
 }
 
@@ -368,16 +368,16 @@ impl IntoError<ChangeGroupMembershipFailure> for MembershipActivationContext {
     }
 }
 
-/// Classify a store failure while preparing or staging a replacement.
+/// Classify a store failure while preparing or accepting a replacement.
 pub(super) struct MembershipStoreContext {
-    /// This records the replacement when staging commit has been attempted.
+    /// This identifies the replacement when its acceptance commit outcome is unresolved.
     migration_id: Option<MigrationId>,
     /// This identifies the internal call site that encountered the failure.
     location: Location,
 }
 
 impl MembershipStoreContext {
-    /// Record a call site before staging commit is attempted.
+    /// Record a call site where acceptance has not committed.
     #[track_caller]
     pub(super) fn before_commit() -> Self {
         Self {
@@ -386,9 +386,9 @@ impl MembershipStoreContext {
         }
     }
 
-    /// Record the staging commit call site and the ID that may have been accepted.
+    /// Record the acceptance commit call site and the ID that may have been accepted.
     #[track_caller]
-    pub(super) fn staging_commit(migration_id: MigrationId) -> Self {
+    pub(super) fn acceptance_commit(migration_id: MigrationId) -> Self {
         Self {
             migration_id: Some(migration_id),
             location: snafu::location!(),
@@ -400,11 +400,11 @@ impl IntoError<ChangeGroupMembershipFailure> for MembershipStoreContext {
     type Source = StoreError;
 
     fn into_error(self, source: StoreError) -> ChangeGroupMembershipFailure {
-        use change_group_membership_failure::{StagingUncertainSnafu, StoreAccessSnafu};
+        use change_group_membership_failure::{AcceptanceUncertainSnafu, StoreAccessSnafu};
 
         log_membership_store_failure(&source, self.location);
         match self.migration_id {
-            Some(migration_id) => StagingUncertainSnafu { migration_id }.into_error(source),
+            Some(migration_id) => AcceptanceUncertainSnafu { migration_id }.into_error(source),
             None => StoreAccessSnafu.into_error(source),
         }
     }
@@ -450,6 +450,84 @@ impl IntoError<CreateGroupFailure> for GroupCreationInstallContext {
     }
 }
 
+/// Report an opening failure for a group that already committed.
+pub(super) struct GroupDistributionOpeningContext {
+    /// Identifies the committed group whose opening failed or could not be confirmed.
+    pub(super) group_id: GroupId,
+}
+
+impl IntoError<CreateGroupFailure> for GroupDistributionOpeningContext {
+    type Source = GroupInstallError;
+
+    fn into_error(self, source: GroupInstallError) -> CreateGroupFailure {
+        use create_group_failure::{
+            OpeningCommitUncertainSnafu,
+            OpeningInstallationSnafu,
+            OpeningStoreAccessSnafu,
+        };
+
+        match source {
+            GroupInstallError::StoreGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!(
+                    "Store access failed while opening group {group_id} at {location}: {source}"
+                );
+                OpeningStoreAccessSnafu { group_id }.into_error(source)
+            }
+            GroupInstallError::CommitGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!("Commit failed while opening group {group_id} at {location}: {source}");
+                OpeningCommitUncertainSnafu { group_id }.into_error(source)
+            }
+            source => OpeningInstallationSnafu {
+                group_id: self.group_id,
+            }
+            .into_error(source.into()),
+        }
+    }
+}
+
+/// Report a failure while opening the successor of an accepted replacement.
+pub(super) struct MembershipDistributionOpeningContext {
+    /// This identifies the replacement whose opening failed or could not be confirmed.
+    pub(super) migration_id: MigrationId,
+}
+
+impl IntoError<ChangeGroupMembershipFailure> for MembershipDistributionOpeningContext {
+    type Source = GroupInstallError;
+
+    fn into_error(self, source: GroupInstallError) -> ChangeGroupMembershipFailure {
+        use change_group_membership_failure::{
+            OpeningInstallationSnafu,
+            OpeningStoreAccessSnafu,
+            OpeningUncertainSnafu,
+        };
+
+        let migration_id = self.migration_id;
+        match source {
+            GroupInstallError::StoreGroup {
+                source, location, ..
+            } => {
+                log_membership_store_failure(&source, location);
+                OpeningStoreAccessSnafu { migration_id }.into_error(source)
+            }
+            GroupInstallError::CommitGroup {
+                source, location, ..
+            } => {
+                log_membership_store_failure(&source, location);
+                OpeningUncertainSnafu { migration_id }.into_error(source)
+            }
+            source => OpeningInstallationSnafu { migration_id }.into_error(source.into()),
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub(crate) enum GroupInstallError {
@@ -457,6 +535,23 @@ pub(crate) enum GroupInstallError {
     ConflictingExistingGroup { group_id: GroupId },
     #[snafu(display("Persisted group registry contains duplicate group {group_id}."))]
     DuplicateStoredGroup { group_id: GroupId },
+    /// The store omitted the active group the runtime expected to install in its live state.
+    #[snafu(display("The active group records omit installed group {group_id}."))]
+    MissingInstalledGroup {
+        /// Identifies the active group expected to be present.
+        group_id: GroupId,
+    },
+    /// The stored group or its setup work did not match the expected distribution checkpoint.
+    #[snafu(display(
+        "The store has an unexpected distribution checkpoint for group {group_id} at {location}."
+    ))]
+    InconsistentDistribution {
+        /// Identifies the target of the distribution.
+        group_id: GroupId,
+        /// Identifies the validation call site that found the unexpected checkpoint.
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
     #[snafu(display("Group members do not include the local member {local_member}."))]
     InstallMissingLocalMember { local_member: MemberIdentity },
     #[snafu(display(
@@ -514,7 +609,8 @@ pub(crate) enum GroupInstallError {
     #[snafu(display("Test group {group_id} security material could not be prepared: {source}"))]
     TestGroupSecurity {
         group_id: GroupId,
-        source: DeliverySecurityError,
+        #[snafu(source(from(DeliverySecurityError, Box::new)))]
+        source: Box<DeliverySecurityError>,
     },
 }
 
@@ -528,6 +624,8 @@ impl ErrorClassificationSource for GroupInstallError {
             Self::TestGroupSecurity { source, .. } => source.error_classification(),
             Self::ConflictingExistingGroup { .. }
             | Self::DuplicateStoredGroup { .. }
+            | Self::MissingInstalledGroup { .. }
+            | Self::InconsistentDistribution { .. }
             | Self::InstallMissingLocalMember { .. }
             | Self::InvalidPersistedMembers { .. }
             | Self::PersistedLocalMemberIndexMismatch { .. }

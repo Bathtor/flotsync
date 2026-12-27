@@ -1,0 +1,56 @@
+id = "01a2ad1b-ba0e-7b12-8779-b69f220d79da"
+ref = "flotsync-p13.3"
+title = "Introduce the distributing group lifecycle"
+body = """
+T3 of flotsync-p13. Keep locally committed groups readable while distribution is outstanding. Reconstruct the original logical dispatch after restart. Reliable delivery alone owns staging and publication. Creation orchestration, recovery and listener sequencing belong to flotsync-p13.4, replacement orchestration to flotsync-p13.5 and cross-component crash tests to flotsync-p13.6. No database migration or per-recipient progress tracking.
+
+The agreed split is sequential and totals 930–1,480 LOC including tests.
+
+flotsync-p13.3.1 — Enforce distributing group access and resume catch-up on opening
+
+Introduce fieldless ReplicationGroupLifecycle::Distributing. Persist as distributing in SQLite with no successor or final versions. Reject malformed combinations. Project it in snapshots and runtime state. Allow reads and requested summaries, prohibit local writes and replacement. Ignore individual and batched inbound updates before changing rows or versions, emitting events or scheduling ranges. Preserve bounded catch-up for ReadOnly and Closed and normal traffic for unrelated groups.
+
+Defer a proposal whose predecessor is distributing with an explicit outcome. Drop the processed handle without completing it so reliable delivery retries. Do not install pending work, notify policy or report a conflict. Preserve other replay and conflict outcomes.
+
+Skip internal summary synchronisation while distributing. On transition to Open explicitly start fresh synchronisation for already reachable peers. No stale request may suppress it. Provide a reusable opening hook for .4. Keep scheduling decisions visible in Kompact handlers.
+
+Test SQLite round trips, constraints and writable filtering, readable and blocked operations, individual and batch drops, deferred acknowledgement and retry after opening, and actual catch-up with a continuously connected peer. Use test setup for the transition. Distribution records, reconstruction and production orchestration follow separately. Estimate 250–400 LOC including tests.
+
+flotsync-p13.3.2 — Persist distribution inputs and guard group activation and opening
+
+Persist replication-owned distribution work in pending_group_work using a distribution state. Reuse the original encoded creation GroupInvitation or replacement MigrationProposal with its snapshot, cut, schema, resolved name and message. Use existing encrypted secret and ordered key references. Never store raw setup keys. Model PendingGroupDistribution as typed creation or replacement with the existing work key.
+
+Infer outgoing replacement work from successor material. The setup sender is always member zero, so local index zero and more than one member require distribution. Document this invariant in one domain helper. Incoming invitations and remote proposals never trigger outgoing work. Keep the existing activation variants. Recompute the inline bundle choice using current configuration during reconstruction in flotsync-p13.3.3. Store neither bootstrap mode nor origin.
+
+Extend the transaction interfaces and SQLite implementation with a single load, paged distribution loads, insertion for creation, promotion of an accepted local proposal in place without rewriting the snapshot, and strict completion. Keep decisions, activations and distributions disjoint. Protect original local activation and distribution payloads against metadata refresh, downgrade and ordinary removal. Reject conflicting definitions, invalid payload keys and inconsistent state with typed errors.
+
+Use GroupActivationMode (Open or Distributing) for activation. Keep the generic lifecycle setter and runtime validation. Within caller-owned transactions support creation with distribution, acceptance with the read-only predecessor and original inputs, and activation with snapshot embedding, predecessor closure and promotion. Incoming and no-recipient cases open directly. Completion conditionally opens only a matching distributing group and deletes exactly its matching work in the same transaction. Reject stale, repeated or mismatched completion. Callers reconcile uncertain commits. Production orchestration and listener sequencing remain in flotsync-p13.4 and flotsync-p13.5.
+
+Test round trips, paging, origin inference, replay protection, malformed state, rollback and real SQLite reopen at each checkpoint. Verify promotion preserves bytes and invalid completion never reopens a closed group. Keep as one task, estimated 500–800 LOC including tests.
+
+flotsync-p13.3.3 — Reconstruct original group setup submissions for distribution
+
+Use DeliverySecurity to reopen the encrypted group secret and recover ordered original member key references. Recompute the choice of fingerprints or permitted inline public keys using the current configured member-count threshold. Never regenerate keys or reselect identities. Report missing, inconsistent or unavailable material with typed failures.
+
+Share payload preparation between initial dispatch and recovery. Use the original snapshot and cut. Derive continuing and added members from immutable predecessor membership. Send creation invitations to remote members, scope continuing member proposals to the old group and added member migration invitations to the new group. Exclude self and removed members. Construct submissions only. Test real reopen, original keys, identity, recipient sets, scopes, changed configuration and missing material. Estimate 180–280 LOC including tests."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 2
+assignee = "codex"
+blocks = ["01a2ad1b-ba45-71b3-bfc0-d477df403037"]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+children = [
+    "01a2b20d-cffd-7602-8341-ee82e4df803c",
+    "01a2b20d-d035-7102-b528-53516c275b7c",
+    "01a2b20d-d070-7f61-b732-f0e3d0133681",
+]
+created_at = "2026-12-25T12:10:05.198843Z"
+updated_at = "2026-12-26T13:35:20.343774Z"
+closed_at = "2026-12-26T13:35:20.343774Z"
+
+[[comments]]
+id = "01a2b290-2317-7b52-9f56-9e49d2c66ca0"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-26T13:35:20.343774Z"

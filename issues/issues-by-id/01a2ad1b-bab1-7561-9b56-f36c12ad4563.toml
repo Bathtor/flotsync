@@ -1,0 +1,41 @@
+id = "01a2ad1b-bab1-7561-9b56-f36c12ad4563"
+ref = "flotsync-p13.6"
+title = "Verify group distribution recovery across runtime restarts"
+body = """
+T6 of flotsync-p13. Verify distribution recovery across restart against parent K and L. Use compositional verification plus real SQLite reopen and focused additions to existing tests. No new sockets, runtime instances, network tests, production behaviour, fault harness or crash simulator. Estimated 245–405 LOC.
+
+A. Audit complete. Existing runtime/component/distribution tests cover interruption during staging, lost publish replies, rollback and retry. Runtime tests cover uncertain commits, restart before and after activation, offline publication, write rejection, incoming proposal deferral, listener failure and replay. Delivery tests cover no early sends, ordinary traffic and byte-preserving retries, rollback, ambiguous promotion and startup cleanup. SQLite and dispatch tests cover atomic promotion, activation and reconstruction. Once local distribution commits, losing confirmation before opening requires the same recovery regardless of transport progress.
+
+C. Add one socket-free SQLite test alongside runtime/component/group_dispatch/tests.rs using the mixed replacement fixture. Use real sealing via narrow test support if needed. Persist a distributing replacement with continuing, added and removed members. Close and reopen the same database with staged work, both published, one deleted, both deleted, then Open. Apply startup cleanup, reload security and use production recover_group_distribution each time. Restage and publish after abandoned staging. Use the actual store removal operation to model acknowledgement cleanup and complete_pending_group_distribution to open. Verify original setup, snapshot, group key, bindings, roles, scopes and fresh IDs across attempts, no redistribution after Open, surviving published rows unchanged and unrelated work byte-identical throughout. Do not have production components inspect one another’s storage.
+
+D1. Extend seal_failure_invalidates_the_batch for permanent first-stage refusal, correlated reply, no publication and subsequent success.
+D2. Exercise 129 distinct rows in mixed replacement reconstruction, checking snapshot equivalence. No memory bound claim for unlimited inline preparation (flotsync-git-qsg).
+D3. Persist both consecutive updates at source in distributing_group_ignores_updates_and_catches_up_when_it_opens. Verify both recovered records, final versions, row and notifications after opening.
+D4. Explicitly check no staging, no pending distribution and Open in remote invitation and proposal startup activation tests. Ensure the fixtures really represent remote acceptance.
+D5. Extend create_group_resumes_original_distribution_after_sqlite_reopen with a distinct already open group and offline recipient. Verify its original published ID and sealed bytes survive, only pending work restages with a fresh ID, both groups open and no duplicate introduction.
+D6. While the existing creation listener is paused, verify persisted Open and no pending distribution.
+
+Validate affected tests repeatedly, all replication features, formatting and pedantic Clippy. Verify no added socket reservations or network runtime starts. Actor scheduling, arbitrary faults, process crashes and exhaustive concurrent restart scenarios belong to separate fuzzing work. See flotsync-p2t."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 2
+assignee = "codex"
+blocked_by = [
+    "01a2ad1b-ba45-71b3-bfc0-d477df403037",
+    "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a",
+]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.361626Z"
+updated_at = "2026-12-27T15:15:20.01856Z"
+closed_at = "2026-12-27T15:15:20.01856Z"
+
+[[links]]
+target = "01a2b808-51db-7112-a348-562cf75fd93c"
+label = "follow-up"
+
+[[comments]]
+id = "01a2b812-0b52-7832-abb2-1517fa16ea3c"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T15:15:20.01856Z"

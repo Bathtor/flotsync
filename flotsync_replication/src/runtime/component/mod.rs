@@ -1,6 +1,7 @@
 //! Main replication runtime component and its group, update, and API workflows.
 
 use super::{
+    DEFAULT_GROUP_DISTRIBUTION_RETRY_DELAY,
     DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES,
     catch_up_manager::{
         CatchUpManagerMessage,
@@ -16,16 +17,20 @@ use super::{
         GroupActivationError,
         GroupCreationInstallContext,
         GroupCreationSetupContext,
+        GroupDistributionOpeningContext,
         GroupInstallError,
         GroupLifecycleTransitionError,
         GroupSetupError,
         InboundDeliveryError,
         InboundFailureAction,
+        InconsistentDistributionSnafu,
+        MembershipAcceptanceContext,
         MembershipActivationContext,
+        MembershipDistributionOpeningContext,
         MembershipPreparationContext,
         MembershipSetupContext,
-        MembershipStagingContext,
         MembershipStoreContext,
+        MissingInstalledGroupSnafu,
         PendingGroupActivationResumeSnafu,
         PendingGroupPolicySnafu,
         PendingGroupResolutionSnafu,
@@ -43,7 +48,7 @@ use super::{
         group_setup_error,
         inbound,
     },
-    group_state::SharedGroupState,
+    group_state::{RuntimeGroupStateSnapshot, SharedGroupState},
     in_memory::{
         LoadedGroupMeta,
         PendingUpdateSet,
@@ -63,7 +68,7 @@ use super::{
     summary_request_manager::{SummaryRequestManagerMessage, validate_summary_membership},
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::test_support::{test_group_key, test_public_member_keys};
+use crate::test_support::{test_group_key, test_group_member_keys};
 use crate::{
     MAX_VERSION_VALUE,
     api::{
@@ -83,6 +88,7 @@ use crate::{
         DatasetRowStateWrite,
         DatasetUpdateRecord,
         EncryptedGroupSecurityMaterial,
+        GroupActivationMode,
         GroupDatasetSchemaRef,
         GroupDecisionError,
         GroupDecisionFailure,
@@ -121,6 +127,8 @@ use crate::{
         ReplicationGroupLifecycle,
         ReplicationGroupMaterialRecord,
         ReplicationGroupRecord,
+        ReplicationGroupSnapshot,
+        ReplicationGroupView,
         ReplicationStore,
         ReplicationStoreReadTransaction,
         ReplicationStoreTransaction,
@@ -143,6 +151,7 @@ use crate::{
         create_group_failure,
         group_decision_failure,
         providers::VecRowProvider,
+        requires_setup_distribution,
         security::{
             AssessPublicKeyBundleRequest,
             KnownMemberKeysError,
@@ -157,10 +166,7 @@ use crate::{
     },
     codecs::messages::{
         BootstrapMemberKeyMessage,
-        GroupInvitationMessage,
-        GroupSetupKey,
         GroupSetupMessage,
-        MigrationProposalMessage,
         RuntimeMessage,
         RuntimeMessageDecodeContext,
         SummaryMessage,
@@ -177,16 +183,16 @@ use crate::{
             ReliableDeliveryPort,
             ReliableDeliveryPortIndication,
             ReliableDeliveryPortRequest,
+            ReliableDeliveryStageResult,
         },
         group_broadcast::{GroupBroadcastDeliver, GroupMessageHeader},
         reliable_delivery::{
+            ReliableDeliveryBatchError,
+            ReliableDeliveryBatchHandle,
             ReliableDeliveryDeliver,
-            ReliableDeliverySubmit,
-            ReliableMessageEnvelope,
-            ReliableMessageHeader,
         },
         security::DeliverySecurity,
-        shared::{DeliveryClass, MessageId, PlaintextPayload, ReliableMessageScope},
+        shared::{DeliveryClass, ReliableMessageScope},
     },
 };
 use flotsync_core::{
@@ -199,7 +205,7 @@ use flotsync_core::{
 #[cfg(any(test, feature = "test-support"))]
 use flotsync_data_types::schema::datamodel::SchemaSource;
 use flotsync_messages::proto::{DecodeProtoViewWith, EncodeProto};
-use flotsync_security::{GROUP_CIPHER_SUITE_CHACHA20_POLY1305, PublicKeyBundle};
+use flotsync_security::PublicKeyBundle;
 use flotsync_utils::{
     BoxError,
     BoxFuture,
@@ -207,27 +213,57 @@ use flotsync_utils::{
     OptionExt as _,
     ResultExt as _,
     kompact_config::ConfigReadExt as _,
+    option_when,
 };
 use futures_util::FutureExt;
 use itertools::Itertools;
 use kompact::prelude::*;
-use roaring::RoaringBitmap;
 use smallvec::{SmallVec, smallvec};
-use snafu::prelude::*;
+use snafu::{IntoError as _, prelude::*};
 use std::{
-    collections::{HashMap, HashSet},
+    assert_matches,
+    collections::{HashMap, HashSet, hash_map::Entry},
     convert::Infallible,
     num::NonZeroUsize,
     sync::Arc,
+    time::Duration,
 };
+#[cfg(test)]
 use uuid::Uuid;
 
 mod activation_provider;
+mod distribution;
+mod group_dispatch;
 mod group_work;
 mod inbound_support;
 mod listeners;
+mod replacement;
 
 use activation_provider::StoreActivationRowProvider;
+use distribution::{
+    GroupCreationReply,
+    GroupDistributionAttempt,
+    GroupDistributionContinuation,
+    GroupDistributionIntroduction,
+    GroupDistributionOpeningCause,
+    GroupDistributionOpeningFailure,
+    GroupDistributionReconciliation,
+    GroupDistributionRetry,
+    GroupDistributionStageOutcome,
+    GroupReplacementReply,
+    PendingGroupDistributionFirstStage,
+    PreparedLocalGroupCreation,
+    group_distribution_batch_can_retry,
+    group_distribution_can_retry,
+    recover_group_distribution,
+    stage_remaining_group_distribution,
+};
+use group_dispatch::{
+    PreparedCreationDispatch,
+    PreparedGroupDispatch,
+    PreparedReplacementDispatch,
+    group_submission,
+};
 use group_work::{
     CommittedPendingGroupActivation,
     ComponentBackedPendingGroupResponder,
@@ -235,11 +271,10 @@ use group_work::{
     MigrationProposalArrival,
     PendingGroupActivationOutcome,
     PendingGroupDecisionOutcome,
+    PendingGroupDeliveryOutcome,
     PreparedCreatedGroup,
     PreparedGroupSetup,
-    PreparedMembershipDispatch,
     PreparedMembershipMigration,
-    ProposedMembershipChange,
     ValidatedInboundGroupSetup,
     creator_first_member_order,
 };
@@ -260,6 +295,13 @@ use listeners::{
     notify_listener_data_change,
     notify_listener_data_changes,
     notify_pending_activation_data_changes,
+};
+use replacement::{
+    LocalReplacementRetry,
+    PreparedLocalReplacement,
+    ReplacementCheckpoint,
+    load_replacement_checkpoint,
+    recover_accepted_replacement,
 };
 
 /// One local publish batch after local apply, encoding, and delivery-envelope preparation.
@@ -326,6 +368,11 @@ pub enum ReplicationRuntimeMessage {
     RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
     /// Create one new fixed-membership group through the component interface.
     CreateGroup(Ask<CreateGroupRequest, Result<GroupId, CreateGroupError>>),
+    /// Reports success or failure of a distribution attempt's first staged write.
+    ///
+    /// This message is reserved for the delivery provider replying to the private recipient
+    /// supplied with its stage request. The runtime panics on an unexpected or duplicate reply.
+    GroupDistributionFirstStageReply(ReliableDeliveryStageResult),
     /// Request one group-membership change through the component interface.
     ChangeGroupMembership(
         Ask<ChangeGroupMembershipRequest, Result<MigrationId, ChangeGroupMembershipError>>,
@@ -487,6 +534,10 @@ pub struct ReplicationRuntimeComponent {
     group_memberships: Arc<SharedGroupState>,
     summary_request_manager: ActorRefStrong<SummaryRequestManagerMessage>,
     catch_up_manager: ActorRefStrong<CatchUpManagerMessage>,
+    /// Records each group's outstanding distribution attempt until the attempt finishes.
+    group_distribution_attempts: HashMap<GroupId, GroupDistributionAttempt>,
+    /// Delay used for retries of committed setup distribution.
+    group_distribution_retry_delay: Duration,
     /// Resolved group-size limit for including inline public key bundles in bootstrap messages.
     max_inline_bootstrap_public_key_bundles: usize,
 }
@@ -538,6 +589,8 @@ impl ReplicationRuntimeComponent {
             group_memberships: identity.group_memberships,
             summary_request_manager: actors.summary_request_manager,
             catch_up_manager: actors.catch_up_manager,
+            group_distribution_attempts: HashMap::new(),
+            group_distribution_retry_delay: DEFAULT_GROUP_DISTRIBUTION_RETRY_DELAY,
             max_inline_bootstrap_public_key_bundles:
                 DEFAULT_MAX_INLINE_BOOTSTRAP_PUBLIC_KEY_BUNDLES,
         }
@@ -706,14 +759,17 @@ impl ReplicationRuntimeComponent {
 
     /// Build one opaque group read token from currently stored group progress.
     fn group_read_token_from_groups(
-        groups: impl IntoIterator<Item = ReplicationGroupRecord>,
+        groups: &[ReplicationGroupRecord],
         group_id: GroupId,
-    ) -> GroupReadToken {
+    ) -> Result<GroupReadToken, GroupInstallError> {
         let group = groups
-            .into_iter()
+            .iter()
             .find(|group| group.group_id == group_id)
-            .expect("installed group progress must include the activated group");
-        GroupReadToken::from_group_version(group_id, group.version_vector)
+            .context(MissingInstalledGroupSnafu { group_id })?;
+        Ok(GroupReadToken::from_group_version(
+            group_id,
+            group.version_vector.clone(),
+        ))
     }
 
     /// Return catch-up ranges required before an inbound update can apply.
@@ -751,7 +807,7 @@ impl ReplicationRuntimeComponent {
         Ok(ranges)
     }
 
-    /// Clamp producer ranges to the immutable replay cut of a non-open group.
+    /// Clamp producer ranges to the immutable replay cut if the group has accepted a successor.
     fn bound_update_ranges(
         lifecycle: &ReplicationGroupLifecycle,
         ranges: Vec<UpdateRangeMessage>,
@@ -1164,6 +1220,35 @@ impl ReplicationRuntimeComponent {
             });
     }
 
+    /// Publish committed group state and tell the summary manager which groups just opened.
+    fn publish_group_state(&self, mut next_group_state: RuntimeGroupStateSnapshot) {
+        for (group_id, attempt) in &self.group_distribution_attempts {
+            if matches!(
+                attempt,
+                GroupDistributionAttempt::Retry(_) | GroupDistributionAttempt::AwaitRestart
+            ) {
+                next_group_state.defer_distribution_opening(group_id);
+            }
+        }
+        let previous = self.group_memberships.application_snapshot();
+        let opened_groups = previous
+            .groups()
+            .filter(|group| matches!(group.lifecycle(), ReplicationGroupLifecycle::Distributing))
+            .map(ReplicationGroupView::group_id)
+            .filter(|group_id| {
+                next_group_state.group(group_id).is_some_and(|group| {
+                    matches!(group.lifecycle(), ReplicationGroupLifecycle::Open)
+                })
+            })
+            .collect_vec();
+        // The summary manager reads the published lifecycle before submitting requests.
+        self.group_memberships.replace(next_group_state);
+        for group_id in opened_groups {
+            self.summary_request_manager
+                .tell(SummaryRequestManagerMessage::GroupOpened { group_id });
+        }
+    }
+
     async fn load_summary_versions_from_store(
         store: Arc<dyn ReplicationStore>,
         group_id: GroupId,
@@ -1209,14 +1294,15 @@ impl ReplicationRuntimeComponent {
         }
     }
 
-    /// Persist one newly observed group definition.
+    /// Commit a group definition and install its live access state.
     ///
-    /// If the same group already exists with the same canonical membership
-    /// definition, this returns the stored record without mutating it.
+    /// An invitation requires a fresh group and makes it distributing. Without an
+    /// invitation, the group opens immediately or preserves a matching existing record.
     async fn store_new_replication_group(
         &mut self,
         record: ReplicationGroupRecord,
-    ) -> Result<ReplicationGroupRecord, GroupInstallError> {
+        distribution: Option<GroupInvitation>,
+    ) -> Result<GroupReadToken, GroupInstallError> {
         let group_id = record.group_id;
         let mut transaction = self
             .store
@@ -1227,32 +1313,124 @@ impl ReplicationRuntimeComponent {
             .load_replication_group(&group_id)
             .await
             .context(StoreGroupSnafu { group_id })?;
-        let persisted_group = if let Some(existing) = existing {
+        if let Some(existing) = existing {
             ensure!(
-                existing.matches_definition(&record),
+                distribution.is_none() && existing.matches_definition(&record),
                 ConflictingExistingGroupSnafu { group_id }
             );
-            existing
-        } else {
+        } else if let Some(invitation) = distribution {
+            let (material, active_state) = record.into_parts();
             transaction
-                .insert_replication_group(record.clone())
+                .ensure_replication_group_material(material)
                 .await
                 .context(StoreGroupSnafu { group_id })?;
-            record
-        };
-        let active_groups = transaction
-            .load_replication_groups()
+            transaction
+                .activate_replication_group(
+                    group_id,
+                    active_state.version_vector,
+                    GroupActivationMode::Distributing,
+                )
+                .await
+                .context(StoreGroupSnafu { group_id })?;
+            // Locally created groups have an empty initial snapshot.
+            transaction
+                .insert_pending_group_creation_distribution(invitation)
+                .await
+                .context(StoreGroupSnafu { group_id })?;
+        } else {
+            transaction
+                .insert_replication_group(record)
+                .await
+                .context(StoreGroupSnafu { group_id })?;
+        }
+        self.commit_group_installation(transaction, group_id).await
+    }
+
+    /// Open a group after its distribution batch was published.
+    async fn complete_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+    ) -> Result<GroupReadToken, GroupInstallError> {
+        let group_id = key.group_id();
+        let mut transaction = self
+            .store
+            .begin_transaction()
             .await
             .context(StoreGroupSnafu { group_id })?;
-        let next_group_state = self
-            .group_memberships
-            .build_runtime_state_from_active_records(&self.local_member, active_groups)?;
+        transaction
+            .complete_pending_group_distribution(key)
+            .await
+            .context(StoreGroupSnafu { group_id })?;
+        self.commit_group_installation(transaction, group_id).await
+    }
+
+    /// Prepare a live group snapshot and publish it only after the transaction commits.
+    async fn commit_group_installation(
+        &mut self,
+        mut transaction: Box<dyn ReplicationStoreTransaction>,
+        group_id: GroupId,
+    ) -> Result<GroupReadToken, GroupInstallError> {
+        let (next_group_state, read_token) = self
+            .prepare_group_installation(transaction.as_mut(), group_id)
+            .await?;
         transaction
             .commit()
             .await
             .context(CommitGroupSnafu { group_id })?;
-        self.group_memberships.replace(next_group_state);
-        Ok(persisted_group)
+        self.publish_group_state(next_group_state);
+        Ok(read_token)
+    }
+
+    /// Build the complete live state and installed group's read token from one store view.
+    async fn prepare_group_installation(
+        &mut self,
+        transaction: &mut dyn ReplicationStoreReadTransaction,
+        group_id: GroupId,
+    ) -> Result<(RuntimeGroupStateSnapshot, GroupReadToken), GroupInstallError> {
+        let active_groups = transaction
+            .load_replication_groups()
+            .await
+            .context(StoreGroupSnafu { group_id })?;
+        let read_token = Self::group_read_token_from_groups(&active_groups, group_id)?;
+        let next_group_state = self
+            .group_memberships
+            .build_runtime_state_from_active_records(&self.local_member, active_groups)?;
+        Ok((next_group_state, read_token))
+    }
+
+    /// Install an already committed checkpoint from a fresh consistent store view.
+    ///
+    /// Returns the installed group's read token, or `None` if the intended commit
+    /// did not take effect. An incompatible checkpoint or failed verification is an error.
+    async fn reconcile_group_installation(
+        &mut self,
+        checkpoint: GroupDistributionReconciliation<'_>,
+    ) -> Result<Option<GroupReadToken>, GroupInstallError> {
+        let group_id = checkpoint.group_id();
+        let mut transaction = self
+            .store
+            .begin_read_transaction()
+            .await
+            .context(StoreGroupSnafu { group_id })?;
+        let installation = if checkpoint.committed(transaction.as_mut()).await? {
+            let prepared = self
+                .prepare_group_installation(transaction.as_mut(), group_id)
+                .await?;
+            Some(prepared)
+        } else {
+            None
+        };
+        transaction
+            .release()
+            .await
+            .context(StoreGroupSnafu { group_id })?;
+        match installation {
+            Some((next_group_state, read_token)) => {
+                self.publish_group_state(next_group_state);
+                Ok(Some(read_token))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Apply current policy to unresolved decisions before resuming accepted activations.
@@ -1354,9 +1532,30 @@ impl ReplicationRuntimeComponent {
             .load_pending_group_activations()
             .await
             .context(StoreStartupSnafu)?;
+        let mut outgoing_replacements = Vec::new();
+        let mut direct_activations = Vec::new();
+        for activation in pending_activations {
+            let group_id = activation.group_id();
+            if let PendingGroupWorkKey::MigrationProposal { migration_id } = activation.key()
+                && transaction
+                    .load_replication_group_material(&group_id)
+                    .await
+                    .context(StoreStartupSnafu)?
+                    .is_some_and(|material| {
+                        requires_setup_distribution(
+                            material.local_member_index,
+                            material.member_keys.len(),
+                        )
+                    })
+            {
+                outgoing_replacements.push(migration_id);
+            } else {
+                direct_activations.push(activation);
+            }
+        }
         transaction.release().await.context(StoreStartupSnafu)?;
 
-        for activation in pending_activations {
+        for activation in direct_activations {
             let key = activation.key();
             let outcome = self
                 .activate_pending_group_record(activation)
@@ -1366,6 +1565,14 @@ impl ReplicationRuntimeComponent {
                 .await
                 .context(activation::NotifyListenerSnafu)
                 .context(PendingGroupActivationResumeSnafu { key })?;
+        }
+        for migration_id in outgoing_replacements {
+            self.schedule_group_distribution_retry(
+                migration_id.new_group_id,
+                GroupDistributionIntroduction::Reconciled,
+                GroupDistributionRetry::Replacement(LocalReplacementRetry::Recover(migration_id)),
+                Duration::ZERO,
+            );
         }
         Ok(())
     }
@@ -1384,16 +1591,24 @@ impl ReplicationRuntimeComponent {
                 group_id: old_group_id,
             })
             .context(accept_migration::LifecycleSnafu)?;
+        Self::save_accepted_migration_proposal(transaction, &old_group, proposal.clone()).await?;
+        Ok(PendingGroupActivationRecord::MigrationProposal(proposal))
+    }
+
+    /// Save a proposal and remove competing work after loading its predecessor in this transaction.
+    async fn save_accepted_migration_proposal(
+        transaction: &mut dyn ReplicationStoreTransaction,
+        old_group: &ReplicationGroupRecord,
+        proposal: MigrationProposal,
+    ) -> Result<(), AcceptMigrationError> {
+        let old_group_id = proposal.migration_id.old_group_id;
         let read_only = Self::accepted_read_only_lifecycle(
-            &old_group,
+            old_group,
             proposal.migration_id.new_group_id,
             &proposal.final_versions,
         )
         .context(accept_migration::LifecycleSnafu)?;
 
-        let chosen_key = PendingGroupWorkKey::MigrationProposal {
-            migration_id: proposal.migration_id,
-        };
         let pending_decisions = transaction
             .load_pending_group_decisions()
             .await
@@ -1407,11 +1622,8 @@ impl ReplicationRuntimeComponent {
             {
                 continue;
             }
-            let candidate_key = PendingGroupWorkKey::MigrationProposal {
-                migration_id: candidate.migration_id,
-            };
             transaction
-                .remove_pending_group_decision(candidate_key)
+                .remove_pending_group_decision(candidate.work_key())
                 .await
                 .context(accept_migration::StoreAccessSnafu)?;
             transaction
@@ -1424,12 +1636,10 @@ impl ReplicationRuntimeComponent {
             .await
             .context(accept_migration::StoreAccessSnafu)?;
         let activation = PendingGroupActivationRecord::MigrationProposal(proposal);
-        debug_assert_eq!(activation.key(), chosen_key);
         transaction
-            .upsert_pending_group_activation(activation.clone())
+            .upsert_pending_group_activation(activation)
             .await
-            .context(accept_migration::StoreAccessSnafu)?;
-        Ok(activation)
+            .context(accept_migration::StoreAccessSnafu)
     }
 
     /// Transition one matching listener decision into its accepted store state.
@@ -1521,7 +1731,7 @@ impl ReplicationRuntimeComponent {
             .commit()
             .await
             .context(DecisionContext::new(key, CommitStatus::Uncertain))?;
-        self.group_memberships.replace(next_group_state);
+        self.publish_group_state(next_group_state);
         if let PendingGroupDecisionOutcome::Activation(activation) = &outcome
             && let PendingGroupActivationRecord::MigrationProposal(proposal) = activation.as_ref()
         {
@@ -1549,132 +1759,155 @@ impl ReplicationRuntimeComponent {
         message: &RuntimeMessage,
     ) {
         let payload = message.encode_proto_to_bytes();
-        self.submit_reliable_runtime_payload(recipient, message.group_id(), payload);
-    }
-
-    /// Submit one already encoded runtime payload through reliable delivery.
-    fn submit_reliable_runtime_payload(
-        &mut self,
-        recipient: MemberIdentity,
-        scope_group_id: GroupId,
-        payload: bytes::Bytes,
-    ) {
+        let submission =
+            group_submission(&self.local_member, recipient, message.group_id(), payload);
         self.reliable_delivery
-            .trigger(ReliableDeliveryPortRequest::Submit(
-                ReliableDeliverySubmit {
-                    envelope: ReliableMessageEnvelope::<PlaintextPayload> {
-                        header: ReliableMessageHeader {
-                            sender: self.local_member.clone(),
-                            recipient,
-                            message_id: MessageId(Uuid::new_v4()),
-                            scope: ReliableMessageScope::Group {
-                                group_id: scope_group_id,
-                            },
-                        },
-                        payload: PlaintextPayload { bytes: payload },
-                    },
-                },
-            ));
+            .trigger(ReliableDeliveryPortRequest::Submit(submission));
     }
 
-    /// Fan one encoded creation invitation out to every remote target-group member.
-    fn submit_group_creation_invitation_messages(
+    /// Register a staging attempt and request its first delivery write.
+    ///
+    /// The dispatch must have remote recipients and the target must have no outstanding attempt.
+    fn start_group_distribution_staging(
+        &mut self,
+        dispatch: PreparedGroupDispatch,
+        continuation: GroupDistributionContinuation,
+    ) -> HandlerResult {
+        let group_id = dispatch.target_group_id();
+        let Entry::Vacant(attempt) = self.group_distribution_attempts.entry(group_id) else {
+            panic!("duplicate group distribution attempt for {group_id}");
+        };
+        let submit = dispatch
+            .submissions()
+            .next()
+            .expect("group distribution requires a remote recipient");
+        attempt.insert(GroupDistributionAttempt::First(Box::new(
+            PendingGroupDistributionFirstStage {
+                dispatch,
+                continuation,
+            },
+        )));
+        let reply_to = self
+            .ctx
+            .actor_ref()
+            .recipient_with(ReplicationRuntimeMessage::GroupDistributionFirstStageReply);
+        self.reliable_delivery
+            .trigger(ReliableDeliveryPortRequest::SubmitStaged {
+                submit,
+                correlation_id: group_id.0,
+                reply_to,
+            });
+        Handled::OK
+    }
+
+    /// Pipeline the remaining writes when the private first-stage reply succeeds.
+    fn handle_group_distribution_first_stage_reply(
+        &mut self,
+        reply: ReliableDeliveryStageResult,
+    ) -> HandlerResult {
+        let group_id = GroupId(reply.correlation_id);
+        let state = self
+            .group_distribution_attempts
+            .get_mut(&group_id)
+            .unwrap_or_else(|| panic!("unexpected first-stage reply for group {group_id}"));
+        let GroupDistributionAttempt::First(pending) =
+            std::mem::replace(state, GroupDistributionAttempt::Remaining)
+        else {
+            panic!("duplicate first-stage reply for group {group_id}");
+        };
+        let PendingGroupDistributionFirstStage {
+            dispatch,
+            continuation,
+        } = *pending;
+        match reply.result {
+            Ok(batch) => {
+                let staged = stage_remaining_group_distribution(&dispatch, batch);
+                self.spawn_local(async move |mut async_self| {
+                    let result = staged.await;
+                    async_self.handle_group_distribution_staged(group_id, continuation, result)
+                });
+                Handled::OK
+            }
+            Err(error) => self.handle_group_distribution_staged(group_id, continuation, Err(error)),
+        }
+    }
+
+    /// Pass the staging outcome to the local continuation while keeping the attempt registered.
+    fn handle_group_distribution_staged(
         &mut self,
         group_id: GroupId,
-        group_setup: &GroupSetupMessage,
-        payload: &bytes::Bytes,
-    ) {
-        // The current fire-and-forget delivery port cannot confirm that every
-        // invitation was persisted before group creation returns. A crash can
-        // therefore leave a locally created group with only a subset of its
-        // remote bootstrap invitations recorded for delivery.
-        let local_member = self.local_member.clone();
-        for recipient in group_setup
-            .members()
-            .iter()
-            .filter(|member| *member != &local_member)
-            .cloned()
-        {
-            self.submit_reliable_runtime_payload(recipient, group_id, payload.clone());
-        }
-    }
-
-    /// Send old-group migration proposals and new-group invitations for one change.
-    fn submit_membership_migration_messages(&mut self, dispatch: &PreparedMembershipDispatch) {
-        // The current fire-and-forget delivery port cannot confirm that every
-        // bootstrap message was persisted before this fan-out returns. A crash
-        // can therefore leave only a subset of the migration dispatch recorded.
-        let proposed_members = dispatch.group_setup.members();
-        // Index zero is the local member. Dispatch classifies only remote
-        // recipients; every remote index absent from `added_member_indices`
-        // necessarily names a continuing old-group member.
-        for (member_index, recipient) in proposed_members.iter().enumerate().skip(1) {
-            let member_index = u32::try_from(member_index).expect("group member indices fit u32");
-            if dispatch.added_member_indices.contains(member_index) {
-                self.submit_reliable_runtime_payload(
-                    recipient.clone(),
-                    dispatch.migration_id.new_group_id,
-                    dispatch.invitation_payload.clone(),
-                );
-            } else {
-                self.submit_reliable_runtime_payload(
-                    recipient.clone(),
-                    dispatch.migration_id.old_group_id,
-                    dispatch.migration_payload.clone(),
-                );
-            }
-        }
-    }
-
-    /// Encode one proposal and one invitation before local activation consumes the snapshot.
-    fn prepare_membership_dispatch(
-        prepared: &PreparedMembershipMigration,
-    ) -> PreparedMembershipDispatch {
-        let proposal = Self::prepared_migration_proposal(prepared);
-        let proposed_members = proposal.proposed_members.clone();
-        let proposal_message = MigrationProposalMessage::try_new(
-            proposal,
-            Arc::clone(&prepared.prepared_setup.group_setup),
-        )
-        .expect("prepared proposal members match prepared group setup");
-        let migration_payload =
-            RuntimeMessage::MigrationProposal(proposal_message).encode_proto_to_bytes();
-
-        let invitation = GroupInvitation::new_migration(
-            prepared.migration_id,
-            proposed_members,
-            prepared.group_schema.clone(),
-            prepared.initial_snapshot.clone(),
-            prepared.group_name.clone(),
-            prepared.message.clone(),
+        continuation: GroupDistributionContinuation,
+        result: GroupDistributionStageOutcome,
+    ) -> HandlerResult {
+        let attempt = self
+            .group_distribution_attempts
+            .get_mut(&group_id)
+            .unwrap_or_else(|| panic!("unexpected staging completion for group {group_id}"));
+        assert_matches!(
+            attempt,
+            GroupDistributionAttempt::Remaining,
+            "duplicate staging completion for group {group_id}"
         );
-        let invitation_message = GroupInvitationMessage::try_new(
-            invitation,
-            Arc::clone(&prepared.prepared_setup.group_setup),
-        )
-        .expect("prepared invitation members match prepared group setup");
-        let invitation_payload =
-            RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
-
-        PreparedMembershipDispatch {
-            migration_id: prepared.migration_id,
-            group_setup: Arc::clone(&prepared.prepared_setup.group_setup),
-            migration_payload,
-            invitation_payload,
-            added_member_indices: prepared.added_member_indices.clone(),
-        }
-    }
-
-    /// Build the proposal used for reliable delivery and activation recovery.
-    fn prepared_migration_proposal(prepared: &PreparedMembershipMigration) -> MigrationProposal {
-        MigrationProposal {
-            migration_id: prepared.migration_id,
-            final_versions: prepared.final_versions.clone(),
-            proposed_members: prepared.prepared_setup.group_setup.members().to_vec(),
-            group_schema: prepared.group_schema.clone(),
-            initial_snapshot: prepared.initial_snapshot.clone(),
-            group_name: prepared.group_name.clone(),
-            message: prepared.message.clone(),
+        *attempt = GroupDistributionAttempt::Finishing;
+        match continuation {
+            GroupDistributionContinuation::Create { creation, reply } => match result {
+                Ok(batch) => self.handle_staged_group_creation(*creation, reply, batch),
+                Err(source) => self.finish_group_distribution(
+                    group_id,
+                    GroupDistributionIntroduction::Created(Some(reply)),
+                    Err(create_group_failure::StagingSnafu.into_error(source)),
+                ),
+            },
+            GroupDistributionContinuation::AcceptReplacement { replacement, reply } => match result
+            {
+                Ok(batch) => Handled::block_on(self, async move |mut async_self| {
+                    async_self
+                        .accept_local_replacement(replacement, reply, Some(batch))
+                        .await
+                }),
+                Err(source) => {
+                    self.remove_finishing_group_distribution_attempt(group_id);
+                    reply_api(
+                        self.log(),
+                        reply,
+                        Err(membership_failure::StagingSnafu.into_error(source).into()),
+                    );
+                    Handled::OK
+                }
+            },
+            GroupDistributionContinuation::ActivateReplacement(replacement) => match result {
+                Ok(batch) => Handled::block_on(self, async move |mut async_self| {
+                    async_self
+                        .activate_local_replacement(replacement, None, Some(batch), false)
+                        .await
+                }),
+                Err(error) => {
+                    let migration_id = replacement.proposal.migration_id;
+                    let retry = group_distribution_batch_can_retry(&error);
+                    warn!(
+                        self.log(),
+                        "Could not stage accepted replacement {migration_id}: {error}"
+                    );
+                    self.defer_group_distribution(
+                        group_id,
+                        GroupDistributionIntroduction::Reconciled,
+                        option_when!(
+                            retry,
+                            GroupDistributionRetry::Replacement(LocalReplacementRetry::Recover(
+                                migration_id
+                            ))
+                        ),
+                    );
+                    Handled::OK
+                }
+            },
+            GroupDistributionContinuation::Publish { key, introduction } => match result {
+                Ok(batch) => {
+                    self.publish_group_distribution(key, introduction, batch);
+                    Handled::OK
+                }
+                Err(error) => self.fail_group_distribution_publication(key, introduction, error),
+            },
         }
     }
 
@@ -1731,22 +1964,20 @@ impl ReplicationRuntimeComponent {
             .public_keys_for_members(members)
             .await
             .context(group_setup_error::SecuritySnafu)?;
-        let inline_public_bundles = members.len() <= max_inline_public_key_bundles;
+        let inline_public_bundles = DeliverySecurity::should_inline_bootstrap_keys(
+            members.len(),
+            max_inline_public_key_bundles,
+        );
         let setup_member_keys = public_keys.map_values(|public_keys| {
-            if inline_public_bundles {
-                BootstrapMemberKeyMessage::from_public_keys(public_keys)
-            } else {
-                BootstrapMemberKeyMessage::from_fingerprint(public_keys.fingerprint())
-            }
+            BootstrapMemberKeyMessage::from_selected_key(public_keys, inline_public_bundles)
         });
         let security_material = security
             .seal_group_secret(group_id.0, &group_key)
             .context(group_setup_error::SecuritySnafu)?;
-        let group_setup = GroupSetupMessage::new(
+        let group_setup = GroupSetupMessage::from_group_key(
             members.ordered_members(),
             setup_member_keys,
-            GROUP_CIPHER_SUITE_CHACHA20_POLY1305,
-            GroupSetupKey::from_group_key(group_key),
+            group_key,
         )
         .context(group_setup_error::BuildGroupSetupSnafu)?;
         Ok(PreparedGroupSetup {
@@ -1755,14 +1986,13 @@ impl ReplicationRuntimeComponent {
         })
     }
 
-    /// Compute canonical proposed membership and outbound recipient classifications.
+    /// Compute canonical proposed membership, with the local initiator first.
     fn proposed_members_for_change(
         &self,
         current_members: &GroupMembers,
         req: &ChangeGroupMembershipRequest,
-    ) -> Result<ProposedMembershipChange, ChangeGroupMembershipFailure> {
-        let current_member_set = current_members.iter().collect::<HashSet<_>>();
-        let mut final_members = current_member_set.clone();
+    ) -> Result<GroupMembers, ChangeGroupMembershipFailure> {
+        let mut final_members = current_members.iter().collect::<HashSet<_>>();
         for member in &req.remove_members {
             final_members.remove(member);
         }
@@ -1777,21 +2007,9 @@ impl ReplicationRuntimeComponent {
 
         let mut proposed_member_list = Vec::with_capacity(final_members.len() + 1);
         proposed_member_list.push(self.local_member.clone());
-        let mut added_member_indices = RoaringBitmap::new();
-        for member in final_members {
-            let member_index = u32::try_from(proposed_member_list.len())
-                .expect("group member indices fit into u32");
-            if !current_member_set.contains(&member) {
-                added_member_indices.insert(member_index);
-            }
-            proposed_member_list.push(member);
-        }
-        let proposed_members = GroupMembers::from_ordered_members(proposed_member_list)
-            .context(membership_failure::InvalidMembersSnafu)?;
-        Ok(ProposedMembershipChange {
-            proposed_members,
-            added_member_indices,
-        })
+        proposed_member_list.extend(final_members);
+        GroupMembers::from_ordered_members(proposed_member_list)
+            .context(membership_failure::InvalidMembersSnafu)
     }
 
     /// Prepare local state and outbound payloads for a membership change request.
@@ -1817,7 +2035,8 @@ impl ReplicationRuntimeComponent {
                 group_id: old_group_id,
             })?;
         ensure!(
-            persisted_group.lifecycle.is_writable(),
+            persisted_group.lifecycle.is_writable()
+                && !self.group_distribution_attempts.contains_key(&old_group_id),
             membership_failure::GroupNotWritableSnafu {
                 group_id: old_group_id,
             }
@@ -1827,7 +2046,7 @@ impl ReplicationRuntimeComponent {
         let local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
                 .context(MembershipPreparationContext::new())?;
-        let proposed_change = self.proposed_members_for_change(&local_group.members, &req)?;
+        let proposed_members = self.proposed_members_for_change(&local_group.members, &req)?;
         let group_name = match req.group_name {
             GroupNameUpdate::Clear => None,
             GroupNameUpdate::Inherit => inherited_group_name,
@@ -1837,7 +2056,6 @@ impl ReplicationRuntimeComponent {
                 Some(name)
             }
         };
-        let final_versions = local_group.version_vector.clone();
         let initial_snapshot = pending_group::build_inline_initial_snapshot(
             transaction.as_mut(),
             old_group_id,
@@ -1854,7 +2072,7 @@ impl ReplicationRuntimeComponent {
             &self.security,
             self.max_inline_bootstrap_public_key_bundles,
             new_group_id,
-            &proposed_change.proposed_members,
+            &proposed_members,
         )
         .await
         .context(MembershipSetupContext)?;
@@ -1862,58 +2080,54 @@ impl ReplicationRuntimeComponent {
             old_group_id,
             new_group_id,
         };
-        Ok(PreparedMembershipMigration {
+        let proposal = MigrationProposal {
             migration_id,
-            final_versions,
+            final_versions: local_group.version_vector,
+            proposed_members: prepared_setup.group_setup.members().to_vec(),
             group_schema,
             initial_snapshot,
-            prepared_setup,
-            added_member_indices: proposed_change.added_member_indices,
             group_name,
             message: req.message,
+        };
+        Ok(PreparedMembershipMigration {
+            proposal,
+            prepared_setup,
+            predecessor_members: local_group.members,
         })
     }
 
-    /// Build the stored group record represented by prepared bootstrap material.
-    fn prepared_migration_group_record(
-        &self,
-        prepared: &PreparedMembershipMigration,
-    ) -> Result<ReplicationGroupRecord, GroupActivationError> {
-        let member_keys = GroupMemberKeys::from_ordered_member_keys(
-            prepared.prepared_setup.group_setup.ordered_member_key_ids(),
-        )
-        .context(activation::InvalidMembersSnafu)?;
-        Ok(self.build_replication_group_record(
-            prepared.migration_id.new_group_id,
-            prepared.group_name.clone(),
-            member_keys,
-            prepared.group_schema.clone(),
-            prepared.prepared_setup.security_material.clone(),
-        ))
-    }
-
-    /// Persist locally accepted migration work before target activation starts.
-    async fn stage_prepared_membership_migration(
+    /// Accept locally prepared work if the predecessor is still writable at the prepared cut.
+    async fn commit_local_replacement_acceptance(
         &mut self,
-        prepared: &PreparedMembershipMigration,
-    ) -> Result<PendingGroupActivationRecord, ChangeGroupMembershipFailure> {
-        let record = self
-            .prepared_migration_group_record(prepared)
-            .context(MembershipPreparationContext::new())?;
-        let (material, _) = record.into_parts();
-        let proposal = Self::prepared_migration_proposal(prepared);
+        replacement: &PreparedLocalReplacement,
+    ) -> Result<(), ChangeGroupMembershipFailure> {
+        let migration_id = replacement.proposal.migration_id;
+        let final_versions = &replacement.proposal.final_versions;
         let mut transaction = self
             .store
             .begin_transaction()
             .await
             .with_context(|_| MembershipStoreContext::before_commit())?;
+        let old_group = transaction
+            .load_replication_group(&migration_id.old_group_id)
+            .await
+            .with_context(|_| MembershipStoreContext::before_commit())?
+            .context(membership_failure::AcceptanceConflictSnafu { migration_id })?;
+        ensure!(
+            old_group.lifecycle.is_writable() && old_group.version_vector == *final_versions,
+            membership_failure::AcceptanceConflictSnafu { migration_id }
+        );
         transaction
-            .ensure_replication_group_material(material)
+            .ensure_replication_group_material(replacement.material.clone())
             .await
             .with_context(|_| MembershipStoreContext::before_commit())?;
-        let activation = Self::accept_migration_proposal(transaction.as_mut(), proposal)
-            .await
-            .context(MembershipStagingContext)?;
+        Self::save_accepted_migration_proposal(
+            transaction.as_mut(),
+            &old_group,
+            replacement.proposal.clone(),
+        )
+        .await
+        .context(MembershipAcceptanceContext)?;
         let active_groups = transaction
             .load_replication_groups()
             .await
@@ -1925,13 +2139,10 @@ impl ReplicationRuntimeComponent {
         transaction
             .commit()
             .await
-            .with_context(|_| MembershipStoreContext::staging_commit(prepared.migration_id))?;
-        self.group_memberships.replace(next_group_state);
-        self.notify_catch_up_finalised(
-            prepared.migration_id.old_group_id,
-            prepared.final_versions.clone(),
-        );
-        Ok(activation)
+            .with_context(|_| MembershipStoreContext::acceptance_commit(migration_id))?;
+        self.publish_group_state(next_group_state);
+        self.notify_catch_up_finalised(migration_id.old_group_id, final_versions.clone());
+        Ok(())
     }
 
     /// Activate accepted pending work and prepare its listener event.
@@ -1939,7 +2150,9 @@ impl ReplicationRuntimeComponent {
         &mut self,
         record: PendingGroupActivationRecord,
     ) -> Result<PendingGroupActivationOutcome, GroupActivationError> {
-        let committed = self.commit_pending_group_activation(record).await?;
+        let committed = self
+            .commit_pending_group_activation(record, GroupActivationMode::Open)
+            .await?;
         let group_id = committed.key.group_id();
         self.build_pending_activation_outcome(committed)
             .await
@@ -1950,6 +2163,7 @@ impl ReplicationRuntimeComponent {
     async fn commit_pending_group_activation(
         &mut self,
         record: PendingGroupActivationRecord,
+        mode: GroupActivationMode,
     ) -> Result<CommittedPendingGroupActivation, GroupActivationError> {
         let activation_record = record.into_activation_record();
         let key = activation_record.key;
@@ -1979,7 +2193,7 @@ impl ReplicationRuntimeComponent {
         )?;
         let member_count = group_record.member_count();
         transaction
-            .activate_replication_group(group_id, group_record.version_vector.clone())
+            .activate_replication_group(group_id, group_record.version_vector.clone(), mode)
             .await
             .context(activation::StoreAccessSnafu)?;
         pending_group::embed_initial_snapshot(
@@ -2011,10 +2225,20 @@ impl ReplicationRuntimeComponent {
                 .await
                 .context(activation::StoreAccessSnafu)?;
         }
-        transaction
-            .remove_pending_group_activation(key)
-            .await
-            .context(activation::StoreAccessSnafu)?;
+        match mode {
+            GroupActivationMode::Open => {
+                transaction
+                    .remove_pending_group_activation(key)
+                    .await
+                    .context(activation::StoreAccessSnafu)?;
+            }
+            GroupActivationMode::Distributing => {
+                transaction
+                    .promote_pending_group_replacement_distribution(key)
+                    .await
+                    .context(activation::StoreAccessSnafu)?;
+            }
+        }
         let active_groups = transaction
             .load_replication_groups()
             .await
@@ -2026,12 +2250,13 @@ impl ReplicationRuntimeComponent {
                 active_groups.iter().cloned(),
             )
             .context(activation::InstallGroupSnafu { group_id })?;
-        let read_token = Self::group_read_token_from_groups(active_groups, group_id);
+        let read_token = Self::group_read_token_from_groups(&active_groups, group_id)
+            .context(activation::InstallGroupSnafu { group_id })?;
         transaction
             .commit()
             .await
             .context(activation::CommitSnafu { group_id })?;
-        self.group_memberships.replace(next_group_state);
+        self.publish_group_state(next_group_state);
         Ok(CommittedPendingGroupActivation {
             key,
             group_schema,
@@ -2259,7 +2484,8 @@ impl ReplicationRuntimeComponent {
             PublishContext::group_failure(group_id, PublishGroupFailure::InconsistentGroupState)
         })?;
         ensure!(
-            persisted_group.lifecycle.is_writable(),
+            persisted_group.lifecycle.is_writable()
+                && !self.group_distribution_attempts.contains_key(&group_id),
             PublishContext::group_rejection(group_id, PublishGroupRejection::GroupNotWritable)
         );
         for dataset_id in dataset_rows.keys() {
@@ -2454,12 +2680,18 @@ impl ReplicationRuntimeComponent {
         let processed = deliver.processed;
         Handled::block_on(self, async move |mut async_self| {
             let reply = async {
-                async_self
+                let outcome = async_self
                     .install_pending_group_delivery(record, group_setup, sender)
                     .await?;
-                processed
-                    .complete()
-                    .context(inbound::CompleteProcessedPromiseSnafu { group_id })
+                match outcome {
+                    PendingGroupDeliveryOutcome::Processed => processed
+                        .complete()
+                        .context(inbound::CompleteProcessedPromiseSnafu { group_id }),
+                    PendingGroupDeliveryOutcome::DeferredWhileDistributing => {
+                        drop(processed);
+                        Ok(())
+                    }
+                }
             }
             .await;
             if let Err(error) = reply {
@@ -2493,21 +2725,26 @@ impl ReplicationRuntimeComponent {
             .context(inbound::UnknownHostedGroupSnafu {
                 group_id: old_group_id,
             })?;
-        let schema_matches = old_group
-            .group_schema
-            .has_same_schema_definitions(&proposal.group_schema);
-        let arrival = Self::classify_migration_proposal_lifecycle(&old_group.lifecycle, proposal);
+        let arrival = if self.group_distribution_attempts.contains_key(&old_group_id) {
+            MigrationProposalArrival::DeferredWhileDistributing
+        } else {
+            Self::classify_migration_proposal_lifecycle(&old_group.lifecycle, proposal)
+        };
         transaction
             .release()
             .await
             .context(inbound::StoreAccessSnafu)?;
-        ensure!(
-            schema_matches,
-            inbound::MigrationSchemaMismatchSnafu {
-                old_group_id,
-                new_group_id: proposal.migration_id.new_group_id,
-            }
-        );
+        if arrival != MigrationProposalArrival::DeferredWhileDistributing {
+            ensure!(
+                old_group
+                    .group_schema
+                    .has_same_schema_definitions(&proposal.group_schema),
+                inbound::MigrationSchemaMismatchSnafu {
+                    old_group_id,
+                    new_group_id: proposal.migration_id.new_group_id,
+                }
+            );
+        }
         Ok(arrival)
     }
 
@@ -2518,6 +2755,9 @@ impl ReplicationRuntimeComponent {
     ) -> MigrationProposalArrival {
         let new_group_id = proposal.migration_id.new_group_id;
         match lifecycle {
+            ReplicationGroupLifecycle::Distributing => {
+                MigrationProposalArrival::DeferredWhileDistributing
+            }
             ReplicationGroupLifecycle::Open => MigrationProposalArrival::Candidate,
             ReplicationGroupLifecycle::ReadOnly {
                 successor_group_id,
@@ -2729,7 +2969,7 @@ impl ReplicationRuntimeComponent {
             .await
             .context(inbound::StoreAccessSnafu)?;
         if let Some(next_group_state) = next_group_state {
-            self.group_memberships.replace(next_group_state);
+            self.publish_group_state(next_group_state);
         }
         if let PendingGroupActivationRecord::MigrationProposal(proposal) = &activation {
             self.notify_catch_up_finalised(
@@ -2777,7 +3017,7 @@ impl ReplicationRuntimeComponent {
                 .commit()
                 .await
                 .context(inbound::StoreAccessSnafu)?;
-            self.group_memberships.replace(next_group_state);
+            self.publish_group_state(next_group_state);
             return Ok(());
         }
 
@@ -2826,6 +3066,17 @@ impl ReplicationRuntimeComponent {
             .begin_transaction()
             .await
             .context(inbound::StoreAccessSnafu)?;
+        if validated.material.local_member_index == MemberIndex::new(0)
+            && (!already_active
+                || transaction
+                    .load_pending_group_distribution(&group_id)
+                    .await
+                    .context(inbound::StoreAccessSnafu)?
+                    .is_some())
+        {
+            // Local staged delivery must keep the original proposal and its group name.
+            return Ok(());
+        }
         transaction
             .ensure_replication_group_material(validated.material)
             .await
@@ -2854,7 +3105,7 @@ impl ReplicationRuntimeComponent {
             .await
             .context(inbound::StoreAccessSnafu)?;
         if let Some(next_group_state) = next_group_state {
-            self.group_memberships.replace(next_group_state);
+            self.publish_group_state(next_group_state);
         }
         Ok(())
     }
@@ -2865,7 +3116,7 @@ impl ReplicationRuntimeComponent {
         record: PendingGroupDecisionRecord,
         group_setup: Arc<GroupSetupMessage>,
         sender: MemberIdentity,
-    ) -> Result<(), InboundDeliveryError> {
+    ) -> Result<PendingGroupDeliveryOutcome, InboundDeliveryError> {
         let migration_arrival = match &record {
             PendingGroupDecisionRecord::GroupInvitation(_) => None,
             PendingGroupDecisionRecord::MigrationProposal(proposal) => {
@@ -2876,11 +3127,14 @@ impl ReplicationRuntimeComponent {
         match migration_arrival {
             None | Some((_, MigrationProposalArrival::Candidate)) => {
                 self.install_pending_group_candidate(record, group_setup, sender)
-                    .await
+                    .await?;
             }
             Some((_, MigrationProposalArrival::AcceptedReplay)) => {
                 self.refresh_accepted_migration_replay(record, group_setup, sender)
-                    .await
+                    .await?;
+            }
+            Some((_, MigrationProposalArrival::DeferredWhileDistributing)) => {
+                return Ok(PendingGroupDeliveryOutcome::DeferredWhileDistributing);
             }
             Some((migration_id, MigrationProposalArrival::RejectedConflict)) => {
                 warn!(
@@ -2891,9 +3145,9 @@ impl ReplicationRuntimeComponent {
                 );
                 // Retrying cannot change the immutable accepted direction, so
                 // successful processing lets reliable delivery retire it.
-                Ok(())
             }
         }
+        Ok(PendingGroupDeliveryOutcome::Processed)
     }
 
     fn handle_reliable_delivery(
@@ -3043,6 +3297,15 @@ impl ReplicationRuntimeComponent {
             .context(inbound::StoreAccessSnafu)?;
         let persisted_group =
             persisted_group.context(inbound::UnknownHostedGroupSnafu { group_id })?;
+        if !persisted_group.lifecycle.accepts_inbound_replication()
+            || self.group_distribution_attempts.contains_key(&group_id)
+        {
+            transaction
+                .commit()
+                .await
+                .context(inbound::StoreAccessSnafu)?;
+            return Ok(InboundUpdateOutcome::default());
+        }
         let lifecycle = persisted_group.lifecycle.clone();
         let local_group =
             LoadedGroupMeta::from_replication_group_record(&self.local_member, persisted_group)
@@ -3062,11 +3325,7 @@ impl ReplicationRuntimeComponent {
                 .commit()
                 .await
                 .context(inbound::StoreAccessSnafu)?;
-            return Ok(InboundUpdateOutcome {
-                event_batches: ListenerDataChangeBatches::new(),
-                needed_ranges: Vec::new(),
-                observed_available: Vec::new(),
-            });
+            return Ok(InboundUpdateOutcome::default());
         }
         let incoming_available_range = UpdateRangeMessage::from(message.update_id);
         let needed_ranges = Self::missing_ranges_for_update_frontier(
@@ -3527,6 +3786,9 @@ impl ReplicationRuntimeComponent {
     }
 
     /// Inspect local progress after a peer summary and derive catch-up notifications.
+    ///
+    /// Returns `Some` for a group that accepts replication and `None` for a missing or
+    /// distributing group.
     async fn inspect_summary_catch_up(
         store: Arc<dyn ReplicationStore>,
         local_member: MemberIdentity,
@@ -3543,6 +3805,9 @@ impl ReplicationRuntimeComponent {
         else {
             return Ok(None);
         };
+        if !persisted_group.lifecycle.accepts_inbound_replication() {
+            return Ok(None);
+        }
         let mut pending_cursor = PageCursor::new(ReplicationUpdatesQuery::new(
             summary.group_id,
             ReplicationUpdateFilter::PendingApply,
@@ -3584,6 +3849,14 @@ impl ReplicationRuntimeComponent {
 
     /// Completes the peer summary read before admitting another runtime operation.
     fn handle_observed_summary(&mut self, summary: Summary) -> HandlerResult {
+        // Defer catch-up while distribution is in progress. When the group opens,
+        // GroupOpened prompts the summary manager to request fresh peer summaries.
+        if self
+            .group_distribution_attempts
+            .contains_key(&summary.group_id)
+        {
+            return Handled::OK;
+        }
         // A blocking update suspends this component's spawned tasks. If a
         // spawned summary read holds SQLite locks that the update needs, the
         // update waits for a read that cannot resume. Complete the read in the
@@ -3601,17 +3874,17 @@ impl ReplicationRuntimeComponent {
                 );
                 async_self.notify_catch_up_needed(observation.group_id, observation.needed_ranges);
             } else {
-                // The summary refers to a group this runtime no longer hosts.
+                // The group is missing or still distributing.
             }
             Handled::OK
         })
     }
 
-    /// Create a local group, initiate its invitations and await its introduction to the listener.
-    async fn create_local_group(
+    /// Prepare a local creation and encode its original invitation for staging.
+    async fn prepare_local_group_creation(
         &mut self,
         request: CreateGroupRequest,
-    ) -> Result<GroupId, CreateGroupFailure> {
+    ) -> Result<(PreparedLocalGroupCreation, PreparedGroupDispatch), CreateGroupFailure> {
         let PreparedCreatedGroup {
             group_id,
             group_name,
@@ -3645,12 +3918,12 @@ impl ReplicationRuntimeComponent {
             group_name.clone(),
             message,
         );
-        let invitation_message =
-            GroupInvitationMessage::try_new(invitation, Arc::clone(&group_setup))
-                .boxed()
-                .context(preparation)?;
-        let invitation_payload =
-            RuntimeMessage::GroupInvitation(invitation_message).encode_proto_to_bytes();
+        let PreparedCreationDispatch {
+            dispatch,
+            invitation,
+        } = PreparedGroupDispatch::creation(invitation, group_setup)
+            .boxed()
+            .context(preparation)?;
         let record = self.build_replication_group_record(
             group_id,
             group_name,
@@ -3658,13 +3931,327 @@ impl ReplicationRuntimeComponent {
             group_schema,
             security_material,
         );
-        let persisted_group = self
-            .store_new_replication_group(record)
-            .await
-            .context(GroupCreationInstallContext)?;
-        self.submit_group_creation_invitation_messages(group_id, &group_setup, &invitation_payload);
-        let read_token =
-            GroupReadToken::from_group_version(group_id, persisted_group.version_vector);
+        Ok((PreparedLocalGroupCreation { record, invitation }, dispatch))
+    }
+
+    /// Commit a fresh distributing group after staging and start publication.
+    fn handle_staged_group_creation(
+        &mut self,
+        creation: PreparedLocalGroupCreation,
+        reply: GroupCreationReply,
+        batch: ReliableDeliveryBatchHandle,
+    ) -> HandlerResult {
+        let key = creation.invitation.work_key();
+        let group_id = key.group_id();
+        Handled::block_on(self, async move |mut async_self| {
+            let introduction = GroupDistributionIntroduction::Created(Some(reply));
+            // A commit error requires comparing the group and work with the original inputs.
+            let committed = async_self
+                .store_new_replication_group(
+                    creation.record.clone(),
+                    Some(creation.invitation.clone()),
+                )
+                .await;
+            match committed {
+                Ok(_) => {
+                    async_self.publish_group_distribution(key, introduction, batch);
+                    Handled::OK
+                }
+                Err(GroupInstallError::CommitGroup { source, .. }) => {
+                    async_self
+                        .confirm_staged_group_creation(creation, introduction, batch, Some(source))
+                        .await
+                }
+                Err(error) => {
+                    async_self.discard_group_distribution_batch(group_id, batch);
+                    async_self.finish_group_distribution(
+                        group_id,
+                        introduction,
+                        Err(GroupCreationInstallContext.into_error(error)),
+                    )
+                }
+            }
+        })
+    }
+
+    /// Decide whether to publish, discard, or preserve a batch after a creation commit error.
+    async fn confirm_staged_group_creation(
+        &mut self,
+        creation: PreparedLocalGroupCreation,
+        introduction: GroupDistributionIntroduction,
+        batch: ReliableDeliveryBatchHandle,
+        commit_error: Option<StoreError>,
+    ) -> HandlerResult {
+        let key = creation.invitation.work_key();
+        let group_id = key.group_id();
+        let checkpoint = GroupDistributionReconciliation::Creation(&creation);
+        match self.reconcile_group_installation(checkpoint).await {
+            Ok(Some(_)) => {
+                self.publish_group_distribution(key, introduction, batch);
+                Handled::OK
+            }
+            Ok(None) => {
+                self.discard_group_distribution_batch(group_id, batch);
+                self.remove_finishing_group_distribution_attempt(group_id);
+                if let GroupDistributionIntroduction::Created(Some(reply)) = introduction
+                    && let Some(error) = commit_error
+                {
+                    let error = create_group_failure::StoreAccessSnafu.into_error(error);
+                    reply_api(self.log(), reply, Err(ApiError::from(error)));
+                }
+                Handled::OK
+            }
+            Err(error) => {
+                warn!(
+                    self.log(),
+                    "Cannot confirm creation of group {group_id}: {error}"
+                );
+                let retry = option_when!(
+                    group_distribution_can_retry(&error),
+                    GroupDistributionRetry::ConfirmCreation {
+                        creation: Box::new(creation),
+                        batch,
+                    }
+                );
+                if let Some(source) = commit_error {
+                    self.fail_group_distribution(
+                        group_id,
+                        introduction,
+                        create_group_failure::CommitUncertainSnafu { group_id }.into_error(source),
+                        retry,
+                    )
+                } else {
+                    self.defer_group_distribution(group_id, introduction, retry);
+                    Handled::OK
+                }
+            }
+        }
+    }
+
+    /// Publish a committed group's batch while keeping the component available for other work.
+    fn publish_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+        introduction: GroupDistributionIntroduction,
+        batch: ReliableDeliveryBatchHandle,
+    ) {
+        let published = batch.publish();
+        self.spawn_local(async move |mut async_self| {
+            let result = published.await;
+            async_self.handle_group_distribution_publication(key, introduction, result)
+        });
+    }
+
+    /// Open a successfully published group and serialise its application introduction.
+    fn handle_group_distribution_publication(
+        &mut self,
+        key: PendingGroupWorkKey,
+        introduction: GroupDistributionIntroduction,
+        published: Result<(), ReliableDeliveryBatchError>,
+    ) -> HandlerResult {
+        match published {
+            Ok(()) => self.handle_group_distribution_opening(key, introduction, false),
+            Err(source) => self.fail_group_distribution_publication(key, introduction, source),
+        }
+    }
+
+    /// Report a publication failure and arrange a new batch for retryable failures.
+    fn fail_group_distribution_publication(
+        &mut self,
+        key: PendingGroupWorkKey,
+        introduction: GroupDistributionIntroduction,
+        source: ReliableDeliveryBatchError,
+    ) -> HandlerResult {
+        let group_id = key.group_id();
+        let retry = option_when!(
+            group_distribution_batch_can_retry(&source),
+            GroupDistributionRetry::Restage(Some(key))
+        );
+        match key {
+            PendingGroupWorkKey::MigrationProposal { migration_id } => self
+                .fail_local_replacement_distribution(
+                    group_id,
+                    introduction,
+                    membership_failure::DistributionPublicationSnafu { migration_id }
+                        .into_error(source),
+                    retry,
+                ),
+            PendingGroupWorkKey::GroupInvitation { .. } => self.fail_group_distribution(
+                group_id,
+                introduction,
+                create_group_failure::DistributionPublicationSnafu { group_id }.into_error(source),
+                retry,
+            ),
+        }
+    }
+
+    /// Serialise opening and any application introduction with later updates.
+    fn handle_group_distribution_opening(
+        &mut self,
+        key: PendingGroupWorkKey,
+        introduction: GroupDistributionIntroduction,
+        retrying: bool,
+    ) -> HandlerResult {
+        Handled::block_on(self, async move |mut async_self| {
+            async_self
+                .open_group_distribution(key, introduction, retrying)
+                .await
+        })
+    }
+
+    /// Open an already published group and deliver any outstanding listener event.
+    async fn open_group_distribution(
+        &mut self,
+        key: PendingGroupWorkKey,
+        introduction: GroupDistributionIntroduction,
+        retrying: bool,
+    ) -> HandlerResult {
+        let group_id = key.group_id();
+        match self.open_published_group(key, retrying).await {
+            Ok(read_token) => match introduction {
+                GroupDistributionIntroduction::Created(_) => {
+                    let result = self.introduce_created_group(read_token).await;
+                    self.finish_group_distribution(group_id, introduction, result)
+                }
+                GroupDistributionIntroduction::Replacement {
+                    mut activation,
+                    reply,
+                } => {
+                    activation.read_token = read_token;
+                    self.finish_local_replacement(*activation, reply).await
+                }
+                GroupDistributionIntroduction::Reconciled => {
+                    self.remove_finishing_group_distribution_attempt(group_id);
+                    Handled::OK
+                }
+            },
+            Err(error) => self.fail_group_distribution_opening(key, introduction, error),
+        }
+    }
+
+    /// Select the operation-specific opening failure and retry only local completion.
+    fn fail_group_distribution_opening(
+        &mut self,
+        key: PendingGroupWorkKey,
+        introduction: GroupDistributionIntroduction,
+        error: GroupDistributionOpeningFailure,
+    ) -> HandlerResult {
+        use GroupDistributionOpeningCause as Cause;
+        let group_id = key.group_id();
+        let retry = option_when!(error.retry, GroupDistributionRetry::Open(key));
+        match key {
+            PendingGroupWorkKey::MigrationProposal { migration_id } => {
+                let failure = match error.cause {
+                    Cause::Checkpoint(error) => {
+                        MembershipDistributionOpeningContext { migration_id }.into_error(error)
+                    }
+                    Cause::Uncommitted(error) => {
+                        membership_failure::OpeningStoreAccessSnafu { migration_id }
+                            .into_error(error)
+                    }
+                    Cause::Uncertain(error) => {
+                        membership_failure::OpeningUncertainSnafu { migration_id }.into_error(error)
+                    }
+                };
+                self.fail_local_replacement_distribution(group_id, introduction, failure, retry)
+            }
+            PendingGroupWorkKey::GroupInvitation { .. } => {
+                let failure = match error.cause {
+                    Cause::Checkpoint(error) => {
+                        GroupDistributionOpeningContext { group_id }.into_error(error)
+                    }
+                    Cause::Uncommitted(error) => {
+                        create_group_failure::OpeningStoreAccessSnafu { group_id }.into_error(error)
+                    }
+                    Cause::Uncertain(error) => {
+                        create_group_failure::OpeningCommitUncertainSnafu { group_id }
+                            .into_error(error)
+                    }
+                };
+                self.fail_group_distribution(group_id, introduction, failure, retry)
+            }
+        }
+    }
+
+    /// Complete a published distribution and reconcile an ambiguous opening commit.
+    ///
+    /// A retry must first check whether an earlier attempt already opened the group.
+    async fn open_published_group(
+        &mut self,
+        key: PendingGroupWorkKey,
+        retrying: bool,
+    ) -> Result<GroupReadToken, GroupDistributionOpeningFailure> {
+        let group_id = key.group_id();
+        if retrying {
+            match self
+                .reconcile_group_installation(GroupDistributionReconciliation::Opening(key))
+                .await
+            {
+                Ok(Some(read_token)) => return Ok(read_token),
+                Ok(None) => {
+                    // The matching work is still pending, so completion can proceed.
+                }
+                Err(error) => {
+                    return Err(GroupDistributionOpeningFailure {
+                        retry: group_distribution_can_retry(&error),
+                        cause: GroupDistributionOpeningCause::Checkpoint(error),
+                    });
+                }
+            }
+        }
+        match self.complete_group_distribution(key).await {
+            Ok(read_token) => Ok(read_token),
+            Err(GroupInstallError::CommitGroup { source, .. }) => {
+                let checkpoint = GroupDistributionReconciliation::Opening(key);
+                match self.reconcile_group_installation(checkpoint).await {
+                    Ok(Some(read_token)) => Ok(read_token),
+                    Ok(None) => Err(GroupDistributionOpeningFailure {
+                        retry: group_distribution_can_retry(&source),
+                        cause: GroupDistributionOpeningCause::Uncommitted(source),
+                    }),
+                    Err(error) => {
+                        warn!(
+                            self.log(),
+                            "Cannot confirm opening of group {group_id}: {error}"
+                        );
+                        Err(GroupDistributionOpeningFailure {
+                            retry: group_distribution_can_retry(&error),
+                            cause: GroupDistributionOpeningCause::Uncertain(source),
+                        })
+                    }
+                }
+            }
+            Err(error) => Err(GroupDistributionOpeningFailure {
+                retry: group_distribution_can_retry(&error),
+                cause: GroupDistributionOpeningCause::Checkpoint(error),
+            }),
+        }
+    }
+
+    /// Request cleanup of unpublished work after a definite local precommit failure.
+    fn discard_group_distribution_batch(
+        &mut self,
+        group_id: GroupId,
+        batch: ReliableDeliveryBatchHandle,
+    ) {
+        let discarded = batch.discard();
+        self.spawn_local(async move |async_self| {
+            if let Err(error) = discarded.await {
+                warn!(
+                    async_self.log(),
+                    "Failed to discard unpublished setup for group {group_id}: {error}"
+                );
+            }
+            Handled::OK
+        });
+    }
+
+    /// Notify the listener of the new open group before processing more updates.
+    async fn introduce_created_group(
+        &mut self,
+        read_token: GroupReadToken,
+    ) -> Result<GroupId, CreateGroupFailure> {
+        let group_id = read_token.group_id();
         notify_listener_data_change(
             self.listener.clone(),
             DataChangeLineage::GroupIntroduced,
@@ -3678,63 +4265,687 @@ impl ReplicationRuntimeComponent {
         Ok(group_id)
     }
 
+    /// Release the attempt and complete a still-waiting creation observer.
+    fn finish_group_distribution(
+        &mut self,
+        group_id: GroupId,
+        introduction: GroupDistributionIntroduction,
+        result: Result<GroupId, CreateGroupFailure>,
+    ) -> HandlerResult {
+        self.remove_finishing_group_distribution_attempt(group_id);
+        match introduction {
+            GroupDistributionIntroduction::Created(Some(reply)) => {
+                reply_api(self.log(), reply, result.map_err(ApiError::from));
+            }
+            GroupDistributionIntroduction::Created(None)
+            | GroupDistributionIntroduction::Reconciled => {
+                if let Err(error) = result {
+                    warn!(
+                        self.log(),
+                        "Group {group_id} opened but introduction failed: {error}"
+                    );
+                }
+            }
+            GroupDistributionIntroduction::Replacement { .. } => {
+                unreachable!("replacement does not finish with a creation result")
+            }
+        }
+        Handled::OK
+    }
+
+    /// Report a failure for an active group before scheduling further work.
+    fn fail_group_distribution(
+        &mut self,
+        group_id: GroupId,
+        mut introduction: GroupDistributionIntroduction,
+        failure: CreateGroupFailure,
+        retry: Option<GroupDistributionRetry>,
+    ) -> HandlerResult {
+        warn!(
+            self.log(),
+            "Distribution for group {group_id} failed: {failure}"
+        );
+        if let GroupDistributionIntroduction::Created(reply) = &mut introduction
+            && let Some(reply) = reply.take()
+        {
+            reply_api(self.log(), reply, Err(failure.into()));
+        }
+        self.defer_group_distribution(group_id, introduction, retry);
+        Handled::OK
+    }
+
+    /// Complete a replacement observer on its first distribution failure while keeping its event owed.
+    fn fail_local_replacement_distribution(
+        &mut self,
+        group_id: GroupId,
+        mut introduction: GroupDistributionIntroduction,
+        failure: ChangeGroupMembershipFailure,
+        retry: Option<GroupDistributionRetry>,
+    ) -> HandlerResult {
+        warn!(
+            self.log(),
+            "Distribution for replacement group {group_id} failed: {failure}"
+        );
+        if let GroupDistributionIntroduction::Replacement { reply, .. } = &mut introduction
+            && let Some(reply) = reply.take()
+        {
+            reply_api(self.log(), reply, Err(failure.into()));
+        }
+        self.defer_group_distribution(group_id, introduction, retry);
+        Handled::OK
+    }
+
+    /// Release a finishing attempt before exiting or scheduling a retry.
+    fn remove_finishing_group_distribution_attempt(&mut self, group_id: GroupId) {
+        let attempt = self.group_distribution_attempts.remove(&group_id);
+        assert_matches!(
+            attempt,
+            Some(GroupDistributionAttempt::Finishing),
+            "unexpected distribution completion for group {group_id}"
+        );
+    }
+
+    /// Replace the attempt with a single timer, or leave permanent failures for restart.
+    fn defer_group_distribution(
+        &mut self,
+        group_id: GroupId,
+        introduction: GroupDistributionIntroduction,
+        retry: Option<GroupDistributionRetry>,
+    ) {
+        self.remove_finishing_group_distribution_attempt(group_id);
+        if let Some(retry) = retry {
+            self.schedule_group_distribution_retry(
+                group_id,
+                introduction,
+                retry,
+                self.group_distribution_retry_delay,
+            );
+        } else {
+            error!(
+                self.log(),
+                "Stopping automatic distribution retries for group {group_id} until restart"
+            );
+            self.group_distribution_attempts
+                .insert(group_id, GroupDistributionAttempt::AwaitRestart);
+        }
+    }
+
+    /// Schedule one local turn for a group without an outstanding attempt.
+    fn schedule_group_distribution_retry(
+        &mut self,
+        group_id: GroupId,
+        introduction: GroupDistributionIntroduction,
+        retry: GroupDistributionRetry,
+        delay: Duration,
+    ) {
+        let timer = self.schedule_once(delay, move |component, expected| {
+            component.retry_group_distribution(group_id, introduction, retry, &expected)
+        });
+        let previous = self
+            .group_distribution_attempts
+            .insert(group_id, GroupDistributionAttempt::Retry(timer));
+        assert_matches!(previous, None, "duplicate retry for group {group_id}");
+    }
+
+    /// Resume the operation of the matching distribution retry timer.
+    fn retry_group_distribution(
+        &mut self,
+        group_id: GroupId,
+        introduction: GroupDistributionIntroduction,
+        retry: GroupDistributionRetry,
+        expected: &ScheduledTimer,
+    ) -> HandlerResult {
+        if matches!(self.group_distribution_attempts.get(&group_id),
+            Some(GroupDistributionAttempt::Retry(timer)) if timer == expected)
+        {
+            self.group_distribution_attempts.remove(&group_id);
+            match retry {
+                GroupDistributionRetry::ConfirmCreation { creation, batch } => {
+                    self.group_distribution_attempts
+                        .insert(group_id, GroupDistributionAttempt::Finishing);
+                    Handled::block_on(self, async move |mut async_self| {
+                        async_self
+                            .confirm_staged_group_creation(*creation, introduction, batch, None)
+                            .await
+                    })
+                }
+                GroupDistributionRetry::Restage(key) => {
+                    self.start_group_distribution_recovery(group_id, key, introduction)
+                }
+                GroupDistributionRetry::Replacement(retry) => {
+                    self.group_distribution_attempts
+                        .insert(group_id, GroupDistributionAttempt::Finishing);
+                    self.retry_local_replacement(retry)
+                }
+                GroupDistributionRetry::Open(key) => {
+                    self.group_distribution_attempts
+                        .insert(group_id, GroupDistributionAttempt::Finishing);
+                    self.handle_group_distribution_opening(key, introduction, true)
+                }
+            }
+        } else {
+            // This timer no longer owns the attempt, so it has no work to resume.
+            Handled::OK
+        }
+    }
+
+    /// Reconstruct and stage one outstanding distribution without waiting for delivery.
+    ///
+    /// Serialise store loading so a later blocking handler cannot wait for connections
+    /// held by suspended component futures.
+    fn start_group_distribution_recovery(
+        &mut self,
+        group_id: GroupId,
+        expected_key: Option<PendingGroupWorkKey>,
+        introduction: GroupDistributionIntroduction,
+    ) -> HandlerResult {
+        let Entry::Vacant(attempt) = self.group_distribution_attempts.entry(group_id) else {
+            panic!("duplicate recovery attempt for group {group_id}");
+        };
+        attempt.insert(GroupDistributionAttempt::Finishing);
+        Handled::block_on(self, async move |mut async_self| {
+            let runtime = &*async_self;
+            let recovered = recover_group_distribution(
+                runtime.store.as_ref(),
+                &runtime.security,
+                runtime.max_inline_bootstrap_public_key_bundles,
+                group_id,
+                expected_key,
+            )
+            .await;
+            match recovered {
+                Ok(Some((key, dispatch))) => {
+                    async_self.remove_finishing_group_distribution_attempt(group_id);
+                    async_self.start_group_distribution_staging(
+                        dispatch,
+                        GroupDistributionContinuation::Publish { key, introduction },
+                    )
+                }
+                Ok(None) => {
+                    if let Some(key) = expected_key {
+                        async_self
+                            .open_group_distribution(key, introduction, true)
+                            .await
+                    } else {
+                        async_self.remove_finishing_group_distribution_attempt(group_id);
+                        Handled::OK
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        async_self.log(),
+                        "Could not recover distribution for group {group_id}: {error}"
+                    );
+                    let retry = group_distribution_can_retry(&error);
+                    async_self.defer_group_distribution(
+                        group_id,
+                        introduction,
+                        option_when!(retry, GroupDistributionRetry::Restage(expected_key)),
+                    );
+                    Handled::OK
+                }
+            }
+        })
+    }
+
+    /// Prepare and stage the creation independently of its optional observer.
     fn handle_create_group(
         &mut self,
         ask: Ask<CreateGroupRequest, Result<GroupId, CreateGroupError>>,
     ) -> HandlerResult {
-        let (promise, request) = ask.take();
+        let (reply, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
-            let reply = async_self
-                .create_local_group(request)
-                .await
-                .map_err(ApiError::from);
-            reply_api(async_self.log(), promise, reply);
-            Handled::OK
+            match async_self.prepare_local_group_creation(request).await {
+                Ok((creation, _dispatch)) if creation.record.member_count().get() == 1 => {
+                    let committed = async_self
+                        .store_new_replication_group(creation.record, None)
+                        .await
+                        .context(GroupCreationInstallContext);
+                    let result = match committed {
+                        Ok(read_token) => async_self.introduce_created_group(read_token).await,
+                        Err(error) => Err(error),
+                    };
+                    reply_api(async_self.log(), reply, result.map_err(ApiError::from));
+                    Handled::OK
+                }
+                Ok((creation, dispatch)) => async_self.start_group_distribution_staging(
+                    dispatch,
+                    GroupDistributionContinuation::Create {
+                        creation: Box::new(creation),
+                        reply,
+                    },
+                ),
+                Err(error) => {
+                    reply_api(async_self.log(), reply, Err(error.into()));
+                    Handled::OK
+                }
+            }
         })
     }
 
-    /// Replace the group locally, submit remote setup, then await the local application listener.
-    async fn replace_group_membership(
+    /// Prepare one snapshot, proposal, group setup and dispatch before submitting any writes.
+    async fn prepare_local_replacement(
         &mut self,
         request: ChangeGroupMembershipRequest,
-    ) -> Result<MigrationId, ChangeGroupMembershipFailure> {
-        let prepared = self.prepare_membership_migration(request).await?;
-        let migration_id = prepared.migration_id;
-        let dispatch = Self::prepare_membership_dispatch(&prepared);
-        let activation = self.stage_prepared_membership_migration(&prepared).await?;
-        let committed = self
-            .commit_pending_group_activation(activation)
-            .await
-            .context(MembershipActivationContext { migration_id })?;
-        self.submit_membership_migration_messages(&dispatch);
-        let outcome = self
-            .build_pending_activation_outcome(committed)
-            .await
-            .context(membership_failure::ListenerPreparationSnafu { migration_id })?;
-        notify_pending_activation_data_changes(self.listener.clone(), outcome)
-            .await
-            .context(membership_failure::ListenerSnafu { migration_id })?;
-        Ok(migration_id)
+    ) -> Result<(PreparedLocalReplacement, PreparedGroupDispatch), ChangeGroupMembershipFailure>
+    {
+        let PreparedMembershipMigration {
+            proposal,
+            prepared_setup,
+            predecessor_members,
+        } = self.prepare_membership_migration(request).await?;
+        let migration_id = proposal.migration_id;
+        let PreparedReplacementDispatch { dispatch, proposal } =
+            PreparedGroupDispatch::replacement(
+                proposal,
+                Arc::clone(&prepared_setup.group_setup),
+                &predecessor_members,
+            )
+            .context(group_setup_error::BuildGroupSetupSnafu)
+            .context(MembershipSetupContext)?;
+        let member_keys = GroupMemberKeys::from_ordered_member_keys(
+            prepared_setup.group_setup.ordered_member_key_ids(),
+        )
+        .context(activation::InvalidMembersSnafu)
+        .context(MembershipPreparationContext::new())?;
+        let material = self.build_replication_group_material_record(
+            migration_id.new_group_id,
+            proposal.group_name.clone(),
+            member_keys,
+            proposal.group_schema.clone(),
+            prepared_setup.security_material,
+        );
+        Ok((PreparedLocalReplacement { proposal, material }, dispatch))
     }
 
+    /// Start a replacement independently of its optional result observer.
     fn handle_change_group_membership(
         &mut self,
         ask: Ask<ChangeGroupMembershipRequest, Result<MigrationId, ChangeGroupMembershipError>>,
     ) -> HandlerResult {
-        let (promise, request) = ask.take();
+        let (reply, request) = ask.take();
         Handled::block_on(self, async move |mut async_self| {
-            let result = async_self.replace_group_membership(request).await;
-            let handled = match &result {
-                Err(ChangeGroupMembershipFailure::ListenerPreparation { migration_id, source }) => {
-                    Err(Arc::clone(source)).whatever_unrecoverable(format!(
-                        "Could not open listener rows for committed membership replacement {migration_id}"
-                    ))
+            match async_self.prepare_local_replacement(request).await {
+                Ok((replacement, _)) if !replacement.requires_distribution() => {
+                    let group_id = replacement.key().group_id();
+                    let previous = async_self
+                        .group_distribution_attempts
+                        .insert(group_id, GroupDistributionAttempt::Finishing);
+                    assert_matches!(previous, None, "duplicate replacement for group {group_id}");
+                    async_self
+                        .accept_local_replacement(Box::new(replacement), reply, None)
+                        .await
                 }
-                _ => Handled::OK,
-            };
-            reply_api(async_self.log(), promise, result.map_err(ApiError::from));
-            handled
+                Ok((replacement, dispatch)) => async_self.start_group_distribution_staging(
+                    dispatch,
+                    GroupDistributionContinuation::AcceptReplacement {
+                        replacement: Box::new(replacement),
+                        reply,
+                    },
+                ),
+                Err(error) => {
+                    reply_api(async_self.log(), reply, Err(error.into()));
+                    Handled::OK
+                }
+            }
         })
+    }
+
+    /// Accept a prepared replacement and discard its unpublished batch on definite failure.
+    async fn accept_local_replacement(
+        &mut self,
+        replacement: Box<PreparedLocalReplacement>,
+        reply: GroupReplacementReply,
+        batch: Option<ReliableDeliveryBatchHandle>,
+    ) -> HandlerResult {
+        let group_id = replacement.key().group_id();
+        match self.commit_local_replacement_acceptance(&replacement).await {
+            Ok(()) => {
+                self.activate_local_replacement(replacement, Some(reply), batch, false)
+                    .await
+            }
+            Err(ChangeGroupMembershipFailure::AcceptanceUncertain { source, .. }) => {
+                self.confirm_local_replacement_acceptance(replacement, batch, Some((reply, source)))
+                    .await
+            }
+            Err(error) => {
+                if let Some(batch) = batch {
+                    self.discard_group_distribution_batch(group_id, batch);
+                }
+                self.remove_finishing_group_distribution_attempt(group_id);
+                reply_api(self.log(), reply, Err(error.into()));
+                Handled::OK
+            }
+        }
+    }
+
+    /// Verify whether local acceptance committed before activating or discarding a staged batch.
+    async fn confirm_local_replacement_acceptance(
+        &mut self,
+        replacement: Box<PreparedLocalReplacement>,
+        batch: Option<ReliableDeliveryBatchHandle>,
+        first_failure: Option<(GroupReplacementReply, StoreError)>,
+    ) -> HandlerResult {
+        let migration_id = replacement.proposal.migration_id;
+        let group_id = migration_id.new_group_id;
+        match self
+            .reconcile_group_installation(GroupDistributionReconciliation::ReplacementAcceptance(
+                &replacement,
+            ))
+            .await
+        {
+            Ok(Some(_)) => {
+                self.notify_catch_up_finalised(
+                    migration_id.old_group_id,
+                    replacement.proposal.final_versions.clone(),
+                );
+                let reply = first_failure.map(|(reply, _)| reply);
+                self.activate_local_replacement(replacement, reply, batch, false)
+                    .await
+            }
+            Ok(None) => {
+                if let Some(batch) = batch {
+                    self.discard_group_distribution_batch(group_id, batch);
+                }
+                self.remove_finishing_group_distribution_attempt(group_id);
+                if let Some((reply, source)) = first_failure {
+                    reply_api(
+                        self.log(),
+                        reply,
+                        Err(membership_failure::StoreAccessSnafu
+                            .into_error(source)
+                            .into()),
+                    );
+                }
+                Handled::OK
+            }
+            Err(error) => {
+                warn!(
+                    self.log(),
+                    "Cannot confirm acceptance of replacement {migration_id}: {error}"
+                );
+                if let Some((reply, source)) = first_failure {
+                    let failure = membership_failure::AcceptanceUncertainSnafu { migration_id }
+                        .into_error(source);
+                    reply_api(self.log(), reply, Err(failure.into()));
+                }
+                self.defer_group_distribution(
+                    group_id,
+                    GroupDistributionIntroduction::Reconciled,
+                    option_when!(
+                        group_distribution_can_retry(&error),
+                        GroupDistributionRetry::Replacement(
+                            LocalReplacementRetry::ConfirmAcceptance { replacement, batch }
+                        )
+                    ),
+                );
+                Handled::OK
+            }
+        }
+    }
+
+    /// Activate accepted work, preserving the unpublished batch across retryable failures.
+    async fn activate_local_replacement(
+        &mut self,
+        replacement: Box<PreparedLocalReplacement>,
+        reply: Option<GroupReplacementReply>,
+        batch: Option<ReliableDeliveryBatchHandle>,
+        retrying: bool,
+    ) -> HandlerResult {
+        let migration_id = replacement.proposal.migration_id;
+        let group_id = migration_id.new_group_id;
+        let activation = self
+            .try_local_replacement_activation(&replacement, retrying)
+            .await;
+        match activation {
+            Ok(activation) => {
+                if let Some(batch) = batch {
+                    let introduction = GroupDistributionIntroduction::Replacement {
+                        activation: Box::new(activation),
+                        reply,
+                    };
+                    self.publish_group_distribution(replacement.key(), introduction, batch);
+                    Handled::OK
+                } else {
+                    self.finish_local_replacement(activation, reply).await
+                }
+            }
+            Err((error, can_retry)) => {
+                warn!(
+                    self.log(),
+                    "Could not activate replacement {migration_id}: {error}"
+                );
+                if let Some(reply) = reply {
+                    reply_api(self.log(), reply, Err(error.into()));
+                }
+                self.defer_group_distribution(
+                    group_id,
+                    GroupDistributionIntroduction::Reconciled,
+                    option_when!(
+                        can_retry,
+                        GroupDistributionRetry::Replacement(LocalReplacementRetry::Activate {
+                            replacement,
+                            batch
+                        })
+                    ),
+                );
+                Handled::OK
+            }
+        }
+    }
+
+    /// Commit activation or confirm it after the store reports an ambiguous commit.
+    /// The error includes whether the next attempt can proceed automatically.
+    async fn try_local_replacement_activation(
+        &mut self,
+        replacement: &PreparedLocalReplacement,
+        retrying: bool,
+    ) -> Result<CommittedPendingGroupActivation, (ChangeGroupMembershipFailure, bool)> {
+        let migration_id = replacement.proposal.migration_id;
+        let group_id = migration_id.new_group_id;
+        let activation_context = MembershipActivationContext { migration_id };
+        if retrying {
+            match self
+                .reconcile_local_replacement_activation(replacement)
+                .await
+            {
+                Ok(Some(activation)) => return Ok(activation),
+                Ok(None) => {
+                    // Acceptance is still pending, so proceed with activation.
+                }
+                Err(error) => {
+                    let retry = group_distribution_can_retry(&error);
+                    let error = activation::InstallGroupSnafu { group_id }.into_error(error);
+                    return Err((activation_context.into_error(error), retry));
+                }
+            }
+        }
+        let mode = if replacement.requires_distribution() {
+            GroupActivationMode::Distributing
+        } else {
+            GroupActivationMode::Open
+        };
+        match self
+            .commit_pending_group_activation(replacement.activation(), mode)
+            .await
+        {
+            Ok(activation) => Ok(activation),
+            Err(error @ GroupActivationError::Commit { .. }) => {
+                match self
+                    .reconcile_local_replacement_activation(replacement)
+                    .await
+                {
+                    Ok(Some(activation)) => Ok(activation),
+                    Ok(None) => {
+                        let GroupActivationError::Commit { source, .. } = error else {
+                            unreachable!("only a commit failure needs reconciliation");
+                        };
+                        let retry = group_distribution_can_retry(&source);
+                        let error = membership_failure::ActivationRolledBackSnafu { migration_id }
+                            .into_error(source);
+                        Err((error, retry))
+                    }
+                    Err(reconciliation_error) => {
+                        warn!(
+                            self.log(),
+                            "Cannot confirm activation of replacement group {group_id}: {reconciliation_error}"
+                        );
+                        let retry = group_distribution_can_retry(&reconciliation_error);
+                        Err((activation_context.into_error(error), retry))
+                    }
+                }
+            }
+            Err(error) => {
+                let retry = group_distribution_can_retry(&error);
+                Err((activation_context.into_error(error), retry))
+            }
+        }
+    }
+
+    /// Restore the committed live state and event position from the exact activation checkpoint.
+    /// Returns `None` when the replacement is still accepted and pending activation.
+    async fn reconcile_local_replacement_activation(
+        &mut self,
+        replacement: &PreparedLocalReplacement,
+    ) -> Result<Option<CommittedPendingGroupActivation>, GroupInstallError> {
+        let group_id = replacement.key().group_id();
+        let mut transaction = self
+            .store
+            .begin_read_transaction()
+            .await
+            .context(StoreGroupSnafu { group_id })?;
+        let checkpoint = load_replacement_checkpoint(transaction.as_mut(), replacement).await?;
+        let installation = match checkpoint {
+            ReplacementCheckpoint::Activated(predecessor_index) => {
+                let (next_group_state, read_token) = self
+                    .prepare_group_installation(transaction.as_mut(), group_id)
+                    .await?;
+                Some((predecessor_index, next_group_state, read_token))
+            }
+            ReplacementCheckpoint::Accepted => None,
+            ReplacementCheckpoint::Unaccepted => {
+                InconsistentDistributionSnafu { group_id }.fail()?
+            }
+        };
+        transaction
+            .release()
+            .await
+            .context(StoreGroupSnafu { group_id })?;
+        Ok(
+            installation.map(|(predecessor_index, next_group_state, read_token)| {
+                self.publish_group_state(next_group_state);
+                CommittedPendingGroupActivation {
+                    key: replacement.key(),
+                    group_schema: replacement.proposal.group_schema.clone(),
+                    hosted_predecessor: Some((
+                        predecessor_index,
+                        replacement.proposal.final_versions.clone(),
+                    )),
+                    read_token,
+                }
+            }),
+        )
+    }
+
+    /// Run one retry turn without holding up runtime loading or waiting for delivery.
+    fn retry_local_replacement(&mut self, retry: LocalReplacementRetry) -> HandlerResult {
+        Handled::block_on(self, async move |mut async_self| match retry {
+            LocalReplacementRetry::Recover(migration_id) => {
+                async_self
+                    .start_accepted_replacement_recovery(migration_id)
+                    .await
+            }
+            LocalReplacementRetry::ConfirmAcceptance { replacement, batch } => {
+                async_self
+                    .confirm_local_replacement_acceptance(replacement, batch, None)
+                    .await
+            }
+            LocalReplacementRetry::Activate { replacement, batch } => {
+                async_self
+                    .activate_local_replacement(replacement, None, batch, true)
+                    .await
+            }
+        })
+    }
+
+    /// Load the original accepted work and stage its delivery before resuming activation.
+    async fn start_accepted_replacement_recovery(
+        &mut self,
+        migration_id: MigrationId,
+    ) -> HandlerResult {
+        let group_id = migration_id.new_group_id;
+        let recovered = recover_accepted_replacement(
+            self.store.as_ref(),
+            &self.security,
+            self.max_inline_bootstrap_public_key_bundles,
+            migration_id,
+        )
+        .await;
+        match recovered {
+            Ok((replacement, dispatch)) => {
+                self.remove_finishing_group_distribution_attempt(group_id);
+                self.start_group_distribution_staging(
+                    dispatch,
+                    GroupDistributionContinuation::ActivateReplacement(Box::new(replacement)),
+                )
+            }
+            Err(error) => {
+                warn!(
+                    self.log(),
+                    "Could not recover accepted replacement {migration_id}: {error}"
+                );
+                self.defer_group_distribution(
+                    group_id,
+                    GroupDistributionIntroduction::Reconciled,
+                    option_when!(
+                        group_distribution_can_retry(&error),
+                        GroupDistributionRetry::Replacement(LocalReplacementRetry::Recover(
+                            migration_id
+                        ))
+                    ),
+                );
+                Handled::OK
+            }
+        }
+    }
+
+    /// Notify the listener once after opening and reply only after the listener completes.
+    async fn finish_local_replacement(
+        &mut self,
+        activation: CommittedPendingGroupActivation,
+        reply: Option<GroupReplacementReply>,
+    ) -> HandlerResult {
+        let PendingGroupWorkKey::MigrationProposal { migration_id } = activation.key else {
+            unreachable!("a local replacement must come from a proposal");
+        };
+        self.remove_finishing_group_distribution_attempt(migration_id.new_group_id);
+        let result = match self.build_pending_activation_outcome(activation).await {
+            Ok(outcome) => notify_pending_activation_data_changes(self.listener.clone(), outcome)
+                .await
+                .context(membership_failure::ListenerSnafu { migration_id })
+                .map(|()| migration_id),
+            Err(source) => Err(
+                membership_failure::ListenerPreparationSnafu { migration_id }.into_error(source),
+            ),
+        };
+        let handled = match &result {
+            Err(ChangeGroupMembershipFailure::ListenerPreparation { source, .. }) => Err(
+                Arc::clone(source),
+            )
+            .whatever_unrecoverable(format!(
+                "Could not open listener rows for committed membership replacement {migration_id}"
+            )),
+            _ => Handled::OK,
+        };
+        if let Some(reply) = reply {
+            reply_api(self.log(), reply, result.map_err(ApiError::from));
+        } else if let Err(error) = result {
+            warn!(
+                self.log(),
+                "Replacement {migration_id} opened but listener notification failed: {error}"
+            );
+        }
+        handled
     }
 
     fn handle_pending_group_decision_response(
@@ -3790,23 +5001,12 @@ impl ReplicationRuntimeComponent {
         let security_material = match self.security.seal_group_secret(group_id.0, &group_key) {
             Ok(security_material) => security_material,
             Err(source) => {
-                let _ = promise.fulfil(Err(GroupInstallError::TestGroupSecurity {
-                    group_id,
-                    source,
-                }));
+                let error = super::errors::TestGroupSecuritySnafu { group_id }.into_error(source);
+                let _ = promise.fulfil(Err(error));
                 return Handled::OK;
             }
         };
-        let member_keys = members
-            .ordered_members()
-            .into_iter()
-            .map(|member_id| MemberKeyId {
-                fingerprint: test_public_member_keys(&member_id).fingerprint(),
-                member_id,
-            })
-            .collect::<Vec<_>>();
-        let member_keys = GroupMemberKeys::from_ordered_member_keys(member_keys)
-            .expect("test install group members were already validated");
+        let member_keys = test_group_member_keys(members.ordered_members());
         let group_schema = GroupSchema::new(
             self.group_memberships
                 .application_schemas()
@@ -3823,9 +5023,9 @@ impl ReplicationRuntimeComponent {
         );
         Handled::block_on(self, async move |mut async_self| {
             let reply = async_self
-                .store_new_replication_group(record)
+                .store_new_replication_group(record, None)
                 .await
-                .map(|_persisted_group| ());
+                .map(|_read_token| ());
             let _ = promise.fulfil(reply);
             Handled::OK
         })
@@ -3908,7 +5108,8 @@ impl ReplicationRuntimeComponent {
                         "test pending group activation failed after commit",
                     );
                 }
-                reply => reply,
+                // This helper reports processing errors. Acknowledgement tests use the port.
+                reply => reply.map(|_outcome| ()),
             };
             let _ = promise.fulfil(reply);
             Handled::OK
@@ -3920,6 +5121,10 @@ impl ComponentLifecycle for ReplicationRuntimeComponent {
     fn on_start(&mut self) -> HandlerResult {
         self.max_inline_bootstrap_public_key_bundles =
             self.read_max_inline_bootstrap_public_key_bundles();
+        self.group_distribution_retry_delay = self
+            .ctx
+            .config()
+            .read_or_default_warn(self.log(), &config_keys::GROUP_DISTRIBUTION_RETRY_DELAY);
         Handled::block_on(self, async move |mut async_self| {
             let runtime_ref = async_self
                 .ctx
@@ -3930,20 +5135,42 @@ impl ComponentLifecycle for ReplicationRuntimeComponent {
                 .reevaluate_pending_group_decisions(runtime_ref)
                 .await
                 .whatever_unrecoverable("replication runtime startup failed")?;
+            let distributing_group_ids = async_self
+                .group_memberships
+                .application_snapshot()
+                .groups()
+                .filter(|group| {
+                    matches!(group.lifecycle(), ReplicationGroupLifecycle::Distributing)
+                })
+                .map(ReplicationGroupView::group_id)
+                .collect_vec();
             async_self
                 .resume_pending_group_activations()
                 .await
                 .whatever_unrecoverable("replication runtime startup failed")?;
+            for group_id in distributing_group_ids {
+                async_self.schedule_group_distribution_retry(
+                    group_id,
+                    GroupDistributionIntroduction::Reconciled,
+                    GroupDistributionRetry::Restage(None),
+                    Duration::ZERO,
+                );
+            }
             Handled::OK
         })
     }
 
     fn on_stop(&mut self) -> HandlerResult {
+        for attempt in std::mem::take(&mut self.group_distribution_attempts).into_values() {
+            if let GroupDistributionAttempt::Retry(timer) = attempt {
+                self.cancel_timer(timer);
+            }
+        }
         Handled::OK
     }
 
     fn on_kill(&mut self) -> HandlerResult {
-        Handled::OK
+        self.on_stop()
     }
 }
 
@@ -3994,6 +5221,9 @@ impl Actor for ReplicationRuntimeComponent {
             ReplicationRuntimeMessage::PublishChanges(ask) => self.handle_publish_changes(ask),
             ReplicationRuntimeMessage::RequestSummary(ask) => self.handle_request_summary(ask),
             ReplicationRuntimeMessage::CreateGroup(ask) => self.handle_create_group(ask),
+            ReplicationRuntimeMessage::GroupDistributionFirstStageReply(reply) => {
+                self.handle_group_distribution_first_stage_reply(reply)
+            }
             ReplicationRuntimeMessage::ChangeGroupMembership(ask) => {
                 self.handle_change_group_membership(ask)
             }

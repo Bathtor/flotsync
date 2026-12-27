@@ -1,0 +1,42 @@
+id = "01a2ad1b-ba45-71b3-bfc0-d477df403037"
+ref = "flotsync-p13.4"
+title = "Reliably distribute group creation invitations"
+body = """
+Reliably distribute group creation invitations, T4 of flotsync-p13. Depends on .2 and .3. Keep as one task and manual review with three sequential implementation stages, estimated 1,150–1,700 lines including tests. Build the shared path for .5 without changing fresh membership replacement or pending activation orchestration yet. Cross-component interruption matrix belongs to .6.
+
+I1. Track one outstanding attempt per target GroupId in ReplicationRuntimeComponent. Separate staging from the continuation for fresh creation or existing distribution. Keep operation data and decisions in distribution.rs, Kompact dispatch, spawn_local and Handled::block_on visible on the component. Register first-stage state before triggering SubmitStaged on the single-provider delivery port. Use the target UUID independently of envelope scope and a private Recipient for the actor reply. Panic on unexpected or duplicate replies. No watchdog or overlapping reissue if unanswered. Let that operation stall until shutdown or response while other groups progress. Pipeline all remaining handle.stage requests eagerly without an explicit window or collecting envelopes. Observe every write even on failure. Combine unit write results with outcome.and(stage.await) to keep the first failure in submission order, then map success to the batch. Derive Debug for distribution state, continuations and prepared creation. Summarise both dispatch types using IDs, counts and byte lengths to avoid dumping plaintext. Import std::assert_matches and use assert_matches! for pattern assertions. Publish via consuming handle only after confirmed local commit and live installation. No open transaction across delivery waits. Never block the component waiting for delivery or its mailbox. Shutdown must not wait on missing replies. Unpublished abandoned work is cleaned by delivery on startup.
+
+I2. Keep eager create_group and observer-independent execution. Reuse prepared creation with original invitation, key material and dispatch. No remote recipients means direct Open and normal notification. Otherwise after successful staging atomically store material, activate Distributing, insert original invitation work and prepare live state. Commit and publish runtime state before batch publication. Discard on local precommit failure, no automatic precommit retries. After publication atomically complete matching work, open and clear work, publish live state using existing catch-up hook and serialise fresh introduction with correct read token before further updates or normal API success. Listener failure leaves Open and never causes redistribution. Preserve existing status and classifications, add Distributing and OpeningUncertain with group ID and actionable typed failures, preserve lost reply advice. Report first postcommit failure immediately while continuing retryable work independently, including eventual live listener notification. Never advise creating again after commit.
+
+I3. Reconcile uncertain local commits by fresh consistent read before acting. Absent initial commit means discard and fail, matching committed state means install and proceed, unresolved means report uncertainty with ID. For opening distinguish confirmed Open without work from matching Distributing. Reject inconsistent records. While publication is known only retry completion. On lost publication result or failed publish check pending work and reconstruct original logical dispatch with fresh submission IDs. Use one Kompact timer per failed retryable group with fixed DurationValue flotsync.replication.runtime.group-distribution.retry-delay default 60 seconds. No backoff, jitter or attempt limit. Report permanent failures and explicitly log the group and halt of automatic retries on entering AwaitRestart. Document why peer summaries are ignored until opening starts fresh synchronisation. Capture existing distributing IDs before resuming pending activations. Schedule recovery without waiting for delivery at startup. Share one boxed pair of owned record and work between checkpoint and recovery inputs. Load work, material and predecessor consistently, release before security lookups and use .3.3 reconstruction. Do not duplicate listener introduction after startup application reconciliation. Keep unrelated work responsive.
+
+Keep controlled_test_delivery under reliable_delivery::tests for reuse by runtime tests. Test empty/single/multiple recipients, first and subsequent failures, pipelining, other groups and shutdown while waiting, commit ordering and access restrictions, definite and uncertain commit outcomes, publication failures and lost replies, opening-only retries, real SQLite restart with original identity, listener ordering/rejection, observer drop and startup reconciliation. Update API documentation and callers. Review combined work before handing over."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 2
+assignee = "codex"
+blocked_by = [
+    "01a2ad1b-b9d9-7172-87e5-94deb3ad58b0",
+    "01a2ad1b-ba0e-7b12-8779-b69f220d79da",
+]
+blocks = [
+    "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a",
+    "01a2ad1b-bab1-7561-9b56-f36c12ad4563",
+]
+parent = "01a2a216-e511-74d3-9944-a130ae23b173"
+created_at = "2026-12-25T12:10:05.253138Z"
+updated_at = "2026-12-27T10:10:54.735574Z"
+closed_at = "2026-12-27T10:10:54.735574Z"
+
+[[comments]]
+id = "01a2b2c4-fd36-7093-9185-4f762e6927a9"
+author = "lkroll"
+body = "The file-backed SQLite restart test exposed a deadlock between the application synchronisation read snapshot and reliable delivery startup cleanup of abandoned staging rows. File stores now use WAL with FULL synchronisation for concurrent startup reads and writes. Their parent folder must allow -wal and -shm files. The restart test exercises actual abandoned work without manually enabling WAL. Local-only creation preserves its existing single-commit uncertainty contract. Distributed creation checks both commit outcomes and keeps writes and inbound changes gated while opening is unresolved."
+created_at = "2026-12-26T14:33:04.054985Z"
+
+[[comments]]
+id = "01a2b6fb-568f-7f10-aa04-6aba33c5fa77"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T10:10:54.735574Z"
