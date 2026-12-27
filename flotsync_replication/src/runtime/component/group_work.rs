@@ -104,6 +104,7 @@ pub(super) struct PendingGroupActivationOutcome {
 }
 
 /// Describes the committed activation whose row provider has yet to be opened.
+#[derive(Debug)]
 pub(super) struct CommittedPendingGroupActivation {
     /// This identifies the activated work and the listener event's lineage.
     pub(super) key: PendingGroupWorkKey,

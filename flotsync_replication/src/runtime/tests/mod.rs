@@ -438,6 +438,8 @@ enum ReadTransactionFailure {
     Disabled,
     /// Wait for the next transaction which commits an activation.
     AfterNextActivationCommit,
+    /// Wait for the next transaction which opens a distributing group.
+    AfterNextOpeningCommit,
     /// Fail the next read transaction, then disable the injection.
     NextReadTransaction,
     /// Fail the activation handler's next read. The handler starts opening it in the same poll
@@ -475,14 +477,16 @@ enum CommitReplyFault {
 
 /// Controls the next commit for a selected distribution checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DistributionWrite {
+pub(super) enum DistributionWrite {
     Creation,
+    Acceptance,
+    Activation,
     Opening,
 }
 
 /// Simulates an ambiguous commit with and without a successful underlying write.
 #[derive(Clone, Copy)]
-enum DistributionCommitFault {
+pub(super) enum DistributionCommitFault {
     Rollback,
     Committed {
         readback_failure: Option<ErrorClassification>,
@@ -523,7 +527,8 @@ struct FailingStoreControlState {
     fail_next_apply_dataset_row_patch: Option<DatasetId>,
     /// Selected exact update lookup and its one-shot injected outcome.
     exact_update_load_fault: Option<(UpdateId, ExactUpdateLoadFault)>,
-    fail_next_activate_replication_group: bool,
+    /// Supplies a one-shot failure when activating the next group.
+    activation_failure: Option<ErrorClassification>,
     /// Fail the next cleanup after a decision has been removed within its transaction.
     inactive_group_cleanup_failure: Option<ErrorClassification>,
     /// A one-shot error to report after a matching underlying commit succeeds.
@@ -647,7 +652,7 @@ impl<S> FailingStore<S> {
     }
 
     /// Change the outcome reported by the selected checkpoint's next commit.
-    fn fault_distribution_commit(
+    pub(super) fn fault_distribution_commit(
         &self,
         checkpoint: DistributionWrite,
         fault: DistributionCommitFault,
@@ -724,7 +729,17 @@ impl<S> FailingStore<S> {
     }
 
     fn fail_next_activate_replication_group(&self) {
-        Self::lock_control(&self.control).fail_next_activate_replication_group = true;
+        self.fail_next_activation_with(
+            STORE_UNKNOWN
+                .with_scope(ErrorScope::Transaction)
+                .with_class(ErrorClass::ConcurrentAccess)
+                .with_resolution(ErrorResolution::Retry),
+        );
+    }
+
+    /// Fail the next group activation using the selected recovery classification.
+    fn fail_next_activation_with(&self, classification: ErrorClassification) {
+        Self::lock_control(&self.control).activation_failure = Some(classification);
     }
 
     /// Fail the next read transaction opened after this call.
@@ -739,11 +754,11 @@ impl<S> FailingStore<S> {
             ReadTransactionFailure::AfterNextActivationCommit;
     }
 
-    /// Hold the next post-activation read failure so the test can inspect concurrent delivery.
-    fn pause_activation_read_failure(&self) -> KPromise<()> {
+    /// Hold the next post-opening read failure so the test can inspect concurrent delivery.
+    fn pause_opening_read_failure(&self) -> KPromise<()> {
         let (release, resume) = promise();
         let mut control = Self::lock_control(&self.control);
-        control.read_transaction_failure = ReadTransactionFailure::AfterNextActivationCommit;
+        control.read_transaction_failure = ReadTransactionFailure::AfterNextOpeningCommit;
         control.activation_read_failure_release = Some(resume);
         release
     }
@@ -1766,21 +1781,12 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         version_vector: VersionVector,
         mode: GroupActivationMode,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let should_fail = {
-            let mut control = Self::lock_control(&self.control);
-            std::mem::take(&mut control.fail_next_activate_replication_group)
-        };
-        if should_fail {
+        let failure = Self::lock_control(&self.control).activation_failure.take();
+        if let Some(classification) = failure {
             return async move {
                 let source =
                     std::io::Error::other("failing store intentionally rejected group activation");
-                Err(StoreError::new(
-                    STORE_UNKNOWN
-                        .with_scope(ErrorScope::Transaction)
-                        .with_class(ErrorClass::ConcurrentAccess)
-                        .with_resolution(ErrorResolution::Retry),
-                    source,
-                ))
+                Err(StoreError::new(classification, source))
             }
             .boxed();
         }
@@ -1915,6 +1921,9 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         record: PendingGroupActivationRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         self.wrote_pending_group_work = true;
+        if matches!(record, PendingGroupActivationRecord::MigrationProposal(_)) {
+            self.distribution_write = Some(DistributionWrite::Acceptance);
+        }
         self.write_transaction()
             .upsert_pending_group_activation(record)
     }
@@ -1924,6 +1933,9 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         key: PendingGroupWorkKey,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         self.removed_pending_group_activation = true;
+        if matches!(key, PendingGroupWorkKey::MigrationProposal { .. }) {
+            self.distribution_write = Some(DistributionWrite::Activation);
+        }
         self.write_transaction()
             .remove_pending_group_activation(key)
     }
@@ -1943,6 +1955,7 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
         key: PendingGroupWorkKey,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         self.wrote_pending_group_work = true;
+        self.distribution_write = Some(DistributionWrite::Activation);
         self.write_transaction()
             .promote_pending_group_replacement_distribution(key)
     }
@@ -2022,10 +2035,16 @@ impl ReplicationStoreTransaction for FailingStoreTransaction {
             }
             let failure = {
                 let mut control = Self::lock_control(&control);
-                if removed_pending_group_activation
-                    && control.read_transaction_failure
-                        == ReadTransactionFailure::AfterNextActivationCommit
-                {
+                let ready_to_fail_read = match control.read_transaction_failure {
+                    ReadTransactionFailure::AfterNextActivationCommit => {
+                        removed_pending_group_activation
+                    }
+                    ReadTransactionFailure::AfterNextOpeningCommit => {
+                        distribution_write == Some(DistributionWrite::Opening)
+                    }
+                    _ => false,
+                };
+                if ready_to_fail_read {
                     control.read_transaction_failure =
                         ReadTransactionFailure::NextActivationRead(std::thread::current().id());
                 }

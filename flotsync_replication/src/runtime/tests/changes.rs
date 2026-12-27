@@ -881,7 +881,7 @@ fn membership_change_rejects_empty_replacement_name_and_can_clear_metadata() {
         } => ChangeGroupMembershipFailure::EmptyGroupName,
         error => panic!("unexpected API error: {error:?}"),
     };
-    assert_eq!(failure.status(), MembershipReplacementStatus::NotStaged);
+    assert_eq!(failure.status(), MembershipReplacementStatus::NotAccepted);
     assert_eq!(
         failure.classification(),
         ErrorClassification::UNKNOWN

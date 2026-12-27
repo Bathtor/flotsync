@@ -6,17 +6,31 @@ use crate::{
     api::{
         ApiError,
         ApplicationSchemas,
+        ChangeGroupMembershipError,
+        ChangeGroupMembershipFailure,
+        ChangeGroupMembershipRequest,
         CreateGroupError,
         CreateGroupFailure,
         CreateGroupRequest,
         DataChangeLineage,
         GroupCreationStatus,
+        GroupInvitation,
+        GroupInvitationSource,
+        GroupReadToken,
+        GroupSchema,
+        MembershipReplacementStatus,
+        MigrationId,
         PendingGroupDistribution,
+        PublishChangesRequest,
         ReplicationConfig,
         ReplicationGroupLifecycle,
         ReplicationGroupRecord,
         ReplicationStore,
+        RowId,
+        RowKey,
+        RowMutation,
     },
+    codecs::messages::{RuntimeMessage, RuntimeMessageDecodeContext},
     delivery::{
         contracts::{
             ReliableDeliveryBatchId,
@@ -46,8 +60,9 @@ use crate::{
             RuntimeSecurityContext,
         },
         config_keys,
-        group_state::SharedGroupState,
+        group_state::{RuntimeGroupStateSnapshot, SharedGroupState},
         summary_request_manager::SummaryRequestManagerComponent,
+        tests::{DistributionCommitFault, DistributionWrite, FailingStore},
     },
     test_support::{
         TestEventListener,
@@ -59,11 +74,14 @@ use crate::{
     },
 };
 use flotsync_core::{GroupId, MemberIdentity};
+use flotsync_data_types::{Field, Schema};
 use flotsync_io::test_support::{WAIT_TIMEOUT, start_component};
+use flotsync_messages::proto::DecodeProtoViewWith as _;
 use futures_util::FutureExt as _;
 use kompact::prelude::*;
 use std::{
     assert_matches,
+    collections::{HashMap, HashSet},
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -228,6 +246,366 @@ fn lost_publish_reply_reports_distributing_then_retries_the_original_invitation(
     test.shutdown();
 }
 
+#[test]
+fn replacement_stages_each_remote_with_its_scope_before_atomic_promotion() {
+    let test = DistributionTest::new();
+    let old_group_id = test.create_open_group(3);
+    let [alice, bob, carol, david, elayne] = &test.members;
+    let replacement = test.replace(ChangeGroupMembershipRequest {
+        group_id: old_group_id,
+        add_members: HashSet::from([elayne.clone()]),
+        remove_members: HashSet::from([david.clone()]),
+        message: Some("new membership".to_owned()),
+        ..Default::default()
+    });
+    let first = test.first_stage();
+    let migration_id = MigrationId {
+        old_group_id,
+        new_group_id: first.group_id(),
+    };
+    let first_submit = first.submit.clone();
+    let batch_id = ReliableDeliveryBatchId(2);
+    test.confirm_first_stage(first, batch_id);
+    let (second_submit, second_reply) = test.staged_submission(batch_id);
+    let (third_submit, third_reply) = test.staged_submission(batch_id);
+    let submissions = [first_submit, second_submit, third_submit]
+        .map(|submit| (submit.envelope.header.recipient.clone(), submit));
+    let submissions = HashMap::from(submissions);
+    assert_eq!(
+        submissions.keys().collect::<HashSet<_>>(),
+        HashSet::from([bob, carol, elayne])
+    );
+    let old = test.checkpoint(old_group_id).0.unwrap();
+    assert_eq!(old.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(test.checkpoint(migration_id.new_group_id), (None, None));
+
+    third_reply.fulfil(Ok(())).unwrap();
+    second_reply.fulfil(Ok(())).unwrap();
+    let publish = test.batch_request(batch_id);
+    assert_matches!(publish.operation, ControlledDeliveryBatchOperation::Publish);
+    let proposal = test.distributing_replacement(migration_id);
+    assert_eq!(proposal.final_versions, old.version_vector);
+    assert_eq!(proposal.proposed_members.first(), Some(alice));
+    assert_eq!(
+        proposal
+            .proposed_members
+            .iter()
+            .skip(1)
+            .collect::<HashSet<_>>(),
+        HashSet::from([bob, carol, elayne])
+    );
+    assert_eq!(proposal.message.as_deref(), Some("new membership"));
+    for (recipient, target) in [
+        (bob, old_group_id),
+        (carol, old_group_id),
+        (elayne, migration_id.new_group_id),
+    ] {
+        let submission = &submissions[recipient];
+        assert_eq!(&submission.envelope.header.sender, alice);
+        assert_eq!(
+            submission.envelope.header.scope,
+            ReliableMessageScope::Group { group_id: target }
+        );
+        let groups = RuntimeGroupStateSnapshot::new();
+        let message = RuntimeMessage::try_decode_proto_view_from_slice_with(
+            &submission.envelope.payload.bytes,
+            RuntimeMessageDecodeContext::new(&groups),
+        )
+        .unwrap();
+        match message {
+            RuntimeMessage::MigrationProposal(message) if target == old_group_id => {
+                let (offered, _) = message.into_parts();
+                assert_eq!(offered, proposal);
+            }
+            RuntimeMessage::GroupInvitation(message) if recipient == elayne => {
+                let (offered, _) = message.into_parts();
+                assert_eq!(
+                    offered,
+                    GroupInvitation {
+                        group_id: migration_id.new_group_id,
+                        source: GroupInvitationSource::Migration { migration_id },
+                        proposed_members: proposal.proposed_members.clone(),
+                        group_schema: proposal.group_schema.clone(),
+                        initial_snapshot: proposal.initial_snapshot.clone(),
+                        group_name: proposal.group_name.clone(),
+                        message: proposal.message.clone(),
+                    }
+                );
+            }
+            other => panic!("unexpected setup for {recipient}: {other:?}"),
+        }
+    }
+
+    assert_eq!(test.listener.captured_data_changes().len(), 1);
+    publish.reply.fulfil(Ok(())).unwrap();
+    assert_eq!(
+        wait_for_test_reply(replacement).unwrap().unwrap(),
+        migration_id
+    );
+    test.assert_open_replacement(migration_id);
+    test.shutdown();
+}
+
+#[test]
+fn replacement_lost_publish_reply_retries_the_original_setup() {
+    let test = DistributionTest::new();
+    let old_group_id = test.create_open_group(0);
+    let replacement = test.replace(ChangeGroupMembershipRequest {
+        group_id: old_group_id,
+        add_members: HashSet::from([test.members[1].clone()]),
+        message: Some("original message".to_owned()),
+        ..Default::default()
+    });
+    let first = test.first_stage();
+    let original = first.submit.envelope.clone();
+    let migration_id = MigrationId {
+        old_group_id,
+        new_group_id: first.group_id(),
+    };
+    let batch_id = ReliableDeliveryBatchId(2);
+    test.confirm_first_stage(first, batch_id);
+    let publish = test.batch_request(batch_id);
+    assert_matches!(publish.operation, ControlledDeliveryBatchOperation::Publish);
+    test.distributing_replacement(migration_id);
+    drop(publish.reply);
+    let failure = replacement_failure(replacement);
+    assert_matches!(
+        &failure,
+        ChangeGroupMembershipFailure::DistributionPublication { source, .. }
+            if matches!(source.as_ref(), ReliableDeliveryBatchError::ReplyLost { .. })
+    );
+    assert_eq!(
+        failure.status(),
+        MembershipReplacementStatus::Distributing { migration_id }
+    );
+    assert_eq!(test.listener.captured_data_changes().len(), 1);
+
+    let retry = test.first_stage();
+    assert_eq!(retry.group_id(), migration_id.new_group_id);
+    let repeated = &retry.submit.envelope;
+    assert_eq!(repeated.header.scope, original.header.scope);
+    assert_eq!(repeated.header.recipient, original.header.recipient);
+    assert_eq!(repeated.payload, original.payload);
+    assert_ne!(repeated.header.message_id, original.header.message_id);
+    let batch_id = ReliableDeliveryBatchId(3);
+    test.confirm_first_stage(retry, batch_id);
+    let publish = test.batch_request(batch_id);
+    assert_matches!(publish.operation, ControlledDeliveryBatchOperation::Publish);
+    publish.reply.fulfil(Ok(())).unwrap();
+    test.listener.wait_for_data_change_count(2);
+    test.assert_open_replacement(migration_id);
+    test.shutdown();
+}
+
+#[test]
+fn replacement_staging_failure_waits_for_each_write_and_leaves_the_group_open() {
+    let test = DistributionTest::new();
+    let old_group_id = test.create_open_group(0);
+    let mut replacement = test.replace(ChangeGroupMembershipRequest {
+        group_id: old_group_id,
+        add_members: test.members[1..4].iter().cloned().collect(),
+        ..Default::default()
+    });
+    let first = test.first_stage();
+    let successor_group_id = first.group_id();
+    let batch_id = ReliableDeliveryBatchId(1);
+    test.confirm_first_stage(first, batch_id);
+    let (_, earlier) = test.staged_submission(batch_id);
+    let (_, later) = test.staged_submission(batch_id);
+    test.ping();
+    earlier
+        .fulfil(Err(ReliableDeliveryBatchError::Stale {
+            location: snafu::location!(),
+        }))
+        .unwrap();
+    test.ping();
+    assert_matches!((&mut replacement).now_or_never(), None);
+    later.fulfil(Ok(())).unwrap();
+
+    let failure = replacement_failure(replacement);
+    assert_matches!(
+        &failure,
+        ChangeGroupMembershipFailure::Staging { source }
+            if matches!(source.as_ref(), ReliableDeliveryBatchError::Stale { .. })
+    );
+    assert_eq!(failure.status(), MembershipReplacementStatus::NotAccepted);
+    assert_eq!(test.checkpoint(successor_group_id), (None, None));
+    assert_eq!(
+        test.checkpoint(old_group_id).0.unwrap().lifecycle,
+        ReplicationGroupLifecycle::Open
+    );
+    test.shutdown();
+}
+
+#[test]
+fn competing_replacement_discards_its_batch_and_other_groups_can_progress() {
+    let test = DistributionTest::new();
+    let old_group_id = test.create_open_group(0);
+    let loser = test.replace_with_added_peer(old_group_id);
+    let losing_stage = test.first_stage();
+    let unrelated = test.create_open_group(0);
+    assert_eq!(
+        test.checkpoint(unrelated).0.unwrap().lifecycle,
+        ReplicationGroupLifecycle::Open
+    );
+
+    let winner = test.replace_with_added_peer(old_group_id);
+    let winner_stage = test.first_stage();
+    assert_ne!(winner_stage.group_id(), losing_stage.group_id());
+    let winning_batch = ReliableDeliveryBatchId(1);
+    test.confirm_first_stage(winner_stage, winning_batch);
+    let publish = test.batch_request(winning_batch);
+    assert_matches!(publish.operation, ControlledDeliveryBatchOperation::Publish);
+    publish.reply.fulfil(Ok(())).unwrap();
+    let winner = wait_for_test_reply(winner).unwrap().unwrap();
+
+    let losing_id = losing_stage.group_id();
+    let losing_batch = ReliableDeliveryBatchId(2);
+    test.confirm_first_stage(losing_stage, losing_batch);
+    test.confirm_conflict_discard(losing_batch, loser, losing_id);
+    assert_eq!(
+        test.checkpoint(old_group_id)
+            .0
+            .unwrap()
+            .lifecycle
+            .successor_group_id(),
+        Some(winner.new_group_id)
+    );
+    assert_eq!(test.listener.captured_data_changes().len(), 3);
+    test.shutdown();
+}
+
+#[test]
+fn predecessor_write_during_staging_invalidates_the_prepared_cut() {
+    let test = DistributionTest::new();
+    let dataset_id = "docs".parse().unwrap();
+    let group_schema = GroupSchema::new(HashMap::from([(
+        dataset_id,
+        Schema::from_fields([Field::linear_string("title")]).into(),
+    )]));
+    let old_group_id = wait_for_test_reply(test.create(CreateGroupRequest {
+        members: vec![test.members[0].clone()],
+        group_schema,
+        ..Default::default()
+    }))
+    .unwrap()
+    .unwrap();
+    let before = test.checkpoint(old_group_id).0.unwrap();
+    let replacement = test.replace_with_added_peer(old_group_id);
+    let first = test.first_stage();
+    let losing_id = first.group_id();
+    let request = PublishChangesRequest {
+        read_token: GroupReadToken::from_group_version(old_group_id, before.version_vector.clone()),
+        changes: vec![RowMutation::Upsert {
+            row_id: RowId::new(
+                old_group_id,
+                "docs".parse().unwrap(),
+                RowKey(uuid::Uuid::new_v4()),
+            ),
+            row: crate::row_values! { "title" => "write during staging" },
+        }],
+    };
+    let published = test
+        .runtime
+        .actor_ref()
+        .ask_with(move |reply| ReplicationRuntimeMessage::PublishChanges(Ask::new(reply, request)));
+    let published = wait_for_test_reply(published).unwrap().unwrap();
+    assert_ne!(published.read_token.version(), &before.version_vector);
+
+    let batch = ReliableDeliveryBatchId(1);
+    test.confirm_first_stage(first, batch);
+    test.confirm_conflict_discard(batch, replacement, losing_id);
+    let after = test.checkpoint(old_group_id).0.unwrap();
+    assert_eq!(after.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(&after.version_vector, published.read_token.version());
+    test.shutdown();
+}
+
+#[test]
+fn replacement_acceptance_rollback_discards_the_batch_without_retrying() {
+    let test = DistributionTest::new();
+    let old_group_id = test.create_open_group(0);
+    let predecessor = test.checkpoint(old_group_id);
+    let replacement = test.replace_with_added_peer(old_group_id);
+    let first = test.first_stage();
+    let new_group_id = first.group_id();
+    test.faults.fault_distribution_commit(
+        DistributionWrite::Acceptance,
+        DistributionCommitFault::Rollback,
+    );
+
+    let batch = ReliableDeliveryBatchId(1);
+    test.confirm_first_stage(first, batch);
+    let failure = test.confirm_replacement_discard(batch, replacement, new_group_id);
+    assert_matches!(failure, ChangeGroupMembershipFailure::StoreAccess { .. });
+    assert_eq!(test.checkpoint(old_group_id), predecessor);
+    test.runtime.on_definition(|runtime| {
+        assert!(
+            !runtime
+                .group_distribution_attempts
+                .contains_key(&new_group_id)
+        );
+        let groups = runtime.group_memberships.application_snapshot();
+        assert_eq!(
+            groups.group(&old_group_id).unwrap().lifecycle(),
+            &ReplicationGroupLifecycle::Open
+        );
+    });
+    assert_eq!(
+        test.listener.captured_data_change_lineages(),
+        [DataChangeLineage::GroupIntroduced]
+    );
+    test.shutdown();
+}
+
+#[test]
+fn replacement_activation_rollback_retries_with_the_original_batch() {
+    let test = DistributionTest::new();
+    let old_group_id = test.create_open_group(0);
+    let replacement = test.replace_with_added_peer(old_group_id);
+    let first = test.first_stage();
+    let migration_id = MigrationId {
+        old_group_id,
+        new_group_id: first.group_id(),
+    };
+    test.faults.fault_distribution_commit(
+        DistributionWrite::Activation,
+        DistributionCommitFault::Rollback,
+    );
+
+    let batch = ReliableDeliveryBatchId(1);
+    test.confirm_first_stage(first, batch);
+    let failure = replacement_failure(replacement);
+    assert_matches!(
+        failure,
+        ChangeGroupMembershipFailure::ActivationRolledBack { migration_id: actual, .. }
+            if actual == migration_id
+    );
+    assert_eq!(
+        failure.status(),
+        MembershipReplacementStatus::ActivationPending { migration_id }
+    );
+
+    let publish = test.batch_request(batch);
+    assert_matches!(publish.operation, ControlledDeliveryBatchOperation::Publish);
+    test.distributing_replacement(migration_id);
+    publish.reply.fulfil(Ok(())).unwrap();
+    test.listener.wait_for_data_change_count(2);
+    test.assert_open_replacement(migration_id);
+    test.shutdown();
+}
+
+/// Checks that replacement reached its operation-specific failure reply.
+fn replacement_failure(
+    replacement: KFuture<Result<MigrationId, ChangeGroupMembershipError>>,
+) -> ChangeGroupMembershipFailure {
+    let Err(ApiError::OperationFailed { source }) = wait_for_test_reply(replacement).unwrap()
+    else {
+        panic!("expected a membership replacement failure");
+    };
+    source
+}
+
 /// Checks that creation reached its operation-specific failure reply.
 fn creation_failure(creation: KFuture<Result<GroupId, CreateGroupError>>) -> CreateGroupFailure {
     let Err(ApiError::OperationFailed { source }) = wait_for_test_reply(creation).unwrap() else {
@@ -269,9 +647,11 @@ struct DistributionTest {
     delivery: Arc<Component<ControlledReliableDeliveryComponent>>,
     requests: mpsc::Receiver<ControlledDeliveryRequest>,
     store: Arc<SqliteReplicationStore>,
+    /// Supplies injectable faults to the runtime's connection to the SQLite store.
+    faults: Arc<FailingStore<SqliteReplicationStore>>,
     listener: Arc<TestEventListener>,
-    /// Lists the local member first, followed by three trusted remote members.
-    members: [MemberIdentity; 4],
+    /// Lists the local member first, followed by trusted remote members.
+    members: [MemberIdentity; 5],
 }
 
 impl DistributionTest {
@@ -284,7 +664,7 @@ impl DistributionTest {
             Duration::from_millis(10),
         );
         let system = config.build().wait().unwrap();
-        let members = ["alice", "bob", "carol", "david"]
+        let members = ["alice", "bob", "carol", "david", "elayne"]
             .map(|name| MemberIdentity::from_array(["staging", name]));
         let [alice, remotes @ ..] = &members;
         let app = test_application_id();
@@ -298,6 +678,7 @@ impl DistributionTest {
         ))
         .unwrap();
         let store = Arc::new(wait_for_test_future(provisioner.into_replication_store()).unwrap());
+        let faults = Arc::new(FailingStore::new(store.clone()));
         let security =
             wait_for_test_future(load_test_delivery_security(app, store.clone(), alice)).unwrap();
         let group_memberships = Arc::new(SharedGroupState::new(ApplicationSchemas::EMPTY));
@@ -319,7 +700,7 @@ impl DistributionTest {
                     group_memberships,
                 },
                 RuntimeApplicationServices {
-                    store: store.clone(),
+                    store: faults.clone(),
                     listener: listener.clone(),
                     config: ReplicationConfig::default(),
                 },
@@ -341,6 +722,7 @@ impl DistributionTest {
             delivery,
             requests,
             store,
+            faults,
             listener,
             members,
         }
@@ -352,9 +734,52 @@ impl DistributionTest {
             members: self.members[..=remote_count].to_vec(),
             ..CreateGroupRequest::default()
         };
+        self.create(request)
+    }
+
+    fn create(&self, request: CreateGroupRequest) -> KFuture<Result<GroupId, CreateGroupError>> {
         self.runtime
             .actor_ref()
             .ask_with(move |reply| ReplicationRuntimeMessage::CreateGroup(Ask::new(reply, request)))
+    }
+
+    /// Creates an open predecessor and confirms each setup write when it has remote members.
+    fn create_open_group(&self, remote_count: usize) -> GroupId {
+        let creation = self.create_group(remote_count);
+        if remote_count > 0 {
+            let first = self.first_stage();
+            let batch_id = ReliableDeliveryBatchId(1);
+            self.confirm_first_stage(first, batch_id);
+            for _ in 1..remote_count {
+                let (_, reply) = self.staged_submission(batch_id);
+                reply.fulfil(Ok(())).unwrap();
+            }
+            let publish = self.batch_request(batch_id);
+            assert_matches!(publish.operation, ControlledDeliveryBatchOperation::Publish);
+            publish.reply.fulfil(Ok(())).unwrap();
+        }
+        wait_for_test_reply(creation).unwrap().unwrap()
+    }
+
+    fn replace(
+        &self,
+        request: ChangeGroupMembershipRequest,
+    ) -> KFuture<Result<MigrationId, ChangeGroupMembershipError>> {
+        self.runtime.actor_ref().ask_with(move |reply| {
+            ReplicationRuntimeMessage::ChangeGroupMembership(Ask::new(reply, request))
+        })
+    }
+
+    /// Requests a replacement that adds the fixture's first remote member.
+    fn replace_with_added_peer(
+        &self,
+        group_id: GroupId,
+    ) -> KFuture<Result<MigrationId, ChangeGroupMembershipError>> {
+        self.replace(ChangeGroupMembershipRequest {
+            group_id,
+            add_members: HashSet::from([self.members[1].clone()]),
+            ..Default::default()
+        })
     }
 
     fn first_stage(&self) -> FirstStageRequest {
@@ -388,6 +813,110 @@ impl DistributionTest {
         };
         assert_eq!(request.batch_id, batch_id);
         request
+    }
+
+    /// Takes the next staged write and leaves its completion in the test's control.
+    fn staged_submission(
+        &self,
+        batch_id: ReliableDeliveryBatchId,
+    ) -> (
+        ReliableDeliverySubmit,
+        KPromise<Result<(), ReliableDeliveryBatchError>>,
+    ) {
+        let request = self.batch_request(batch_id);
+        let ControlledDeliveryBatchOperation::Stage(submission) = request.operation else {
+            panic!("expected a staged write, got {:?}", request.operation);
+        };
+        (submission, request.reply)
+    }
+
+    /// Confirms the failed replacement reports an acceptance conflict and discards its batch.
+    fn confirm_conflict_discard(
+        &self,
+        batch_id: ReliableDeliveryBatchId,
+        reply: KFuture<Result<MigrationId, ChangeGroupMembershipError>>,
+        successor_group_id: GroupId,
+    ) {
+        let failure = self.confirm_replacement_discard(batch_id, reply, successor_group_id);
+        assert_matches!(
+            failure,
+            ChangeGroupMembershipFailure::AcceptanceConflict { migration_id }
+                if migration_id.new_group_id == successor_group_id
+        );
+    }
+
+    /// Confirms the failed replacement discards its batch and leaves no successor checkpoint.
+    fn confirm_replacement_discard(
+        &self,
+        batch_id: ReliableDeliveryBatchId,
+        reply: KFuture<Result<MigrationId, ChangeGroupMembershipError>>,
+        successor_group_id: GroupId,
+    ) -> ChangeGroupMembershipFailure {
+        let discard = self.batch_request(batch_id);
+        assert_matches!(discard.operation, ControlledDeliveryBatchOperation::Discard);
+        discard.reply.fulfil(Ok(())).unwrap();
+        let failure = replacement_failure(reply);
+        assert_eq!(failure.status(), MembershipReplacementStatus::NotAccepted);
+        assert_eq!(self.checkpoint(successor_group_id), (None, None));
+        failure
+    }
+
+    /// Reads the two group records and pending work in one transaction at publication.
+    fn distributing_replacement(&self, migration_id: MigrationId) -> crate::api::MigrationProposal {
+        wait_for_test_future(async {
+            let mut transaction = self.store.begin_read_transaction().await.unwrap();
+            let activation = transaction
+                .load_pending_group_activation(&migration_id.new_group_id)
+                .await
+                .unwrap();
+            let work = transaction
+                .load_pending_group_distribution(&migration_id.new_group_id)
+                .await
+                .unwrap();
+            let old = transaction
+                .load_replication_group(&migration_id.old_group_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let new = transaction
+                .load_replication_group(&migration_id.new_group_id)
+                .await
+                .unwrap()
+                .unwrap();
+            transaction.release().await.unwrap();
+            let Some(PendingGroupDistribution::Replacement(proposal)) = work else {
+                panic!("expected original replacement work");
+            };
+            assert_eq!(proposal.migration_id, migration_id);
+            assert_matches!(activation, None);
+            assert_eq!(
+                old.lifecycle,
+                ReplicationGroupLifecycle::Closed {
+                    successor_group_id: migration_id.new_group_id,
+                    final_versions: proposal.final_versions.clone(),
+                }
+            );
+            assert_eq!(new.lifecycle, ReplicationGroupLifecycle::Distributing);
+            proposal
+        })
+    }
+
+    /// Verifies the final checkpoint and the replacement event's position.
+    fn assert_open_replacement(&self, migration_id: MigrationId) {
+        let (open, work) = self.checkpoint(migration_id.new_group_id);
+        let open = open.unwrap();
+        assert_eq!(open.lifecycle, ReplicationGroupLifecycle::Open);
+        assert_matches!(work, None);
+        assert_eq!(
+            self.listener.captured_data_change_lineages(),
+            [
+                DataChangeLineage::GroupIntroduced,
+                DataChangeLineage::GroupReplacement { migration_id },
+            ]
+        );
+        let tokens = self.listener.captured_data_change_read_tokens();
+        assert_eq!(tokens[1].group_id(), migration_id.new_group_id);
+        assert_eq!(tokens[1].version(), &open.version_vector);
     }
 
     fn ping(&self) {

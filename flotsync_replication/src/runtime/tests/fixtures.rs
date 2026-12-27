@@ -265,12 +265,12 @@ pub(super) fn store_pending_group_decision(
     store: &dyn ReplicationStore,
     record: PendingGroupDecisionRecord,
 ) {
-    let group_record = inactive_group_record(
+    let material = pending_group_material(
+        store,
         record.group_id(),
         record.proposed_members().to_vec(),
         record.group_schema().clone(),
     );
-    let (material, _) = group_record.into_parts();
     wait_for_test_future(async {
         let mut transaction = store
             .begin_transaction()
@@ -296,12 +296,12 @@ pub(super) fn store_pending_group_activation(
     record: PendingGroupActivationRecord,
 ) {
     let activation = record.clone().into_activation_record();
-    let group_record = inactive_group_record(
+    let material = pending_group_material(
+        store,
         activation.group_id,
         activation.proposed_members,
         activation.group_schema,
     );
-    let (material, _) = group_record.into_parts();
     wait_for_test_future(async {
         let mut transaction = store
             .begin_transaction()
@@ -320,6 +320,24 @@ pub(super) fn store_pending_group_activation(
             .await
             .expect("transaction should commit");
     });
+}
+
+/// Builds pending material with the local index determined by the proposed member order.
+fn pending_group_material(
+    store: &dyn ReplicationStore,
+    group_id: GroupId,
+    members: Vec<MemberIdentity>,
+    group_schema: GroupSchema,
+) -> ReplicationGroupMaterialRecord {
+    let mut group_record = inactive_group_record(group_id, members, group_schema);
+    let local_member = wait_for_test_reply(store.local_member_identity()).unwrap();
+    let local_index = group_record
+        .member_keys
+        .member_ids()
+        .position(|member| member == &local_member)
+        .expect("pending group should include the local member");
+    group_record.local_member_index = MemberIndex::new(u32::try_from(local_index).unwrap());
+    group_record.into_parts().0
 }
 
 pub(super) fn store_inactive_group_material(

@@ -2,14 +2,29 @@ id = "01a2ad1b-ba7c-7582-a3db-ebf8b22eba9a"
 ref = "flotsync-p13.5"
 title = "Reliably distribute membership replacements"
 body = """
-T5 of flotsync-p13. Stage each continuing-member proposal and added-member invitation before local acceptance. Preserve existing predecessor and activation checkpoints. Resume locally initiated pending activation, publish after successor installation and reuse T4 completion. Never fan out remotely accepted work. Test scopes, incoming proposals and listener ordering.
+T5 of flotsync-p13, depends on .4. One issue and one manual review, estimated 1,010–1,610 LOC including tests. Cross-component interruption matrix belongs to .6.
 
-T5. Membership replacement, local activation recovery and incoming proposal handling, 450–700 LOC. Depends on T4."""
-status = "open"
+J7. Prepare a local replacement once with original snapshot, final versions, ordered membership, security material and dispatch. Reuse .4 first SubmitStaged via port correlated with successor UUID, private actor reply and pipelined batch handle stages. Continuing peers receive predecessor-scoped proposals and added peers successor-scoped invitations with replacement context. Exclude self and removed peers. Observe every write. No store transaction or blocking runtime handler across delivery waits. Keep Kompact scheduling visible at handlers, eager API independent of its observer, unrelated groups and shutdown responsive.
+C1. Allow concurrent predecessor writes during staging. In the local acceptance transaction require still Open, exactly the prepared version vector and no competing accepted direction. Discard on conflict with a retryable pre-acceptance failure. Do not apply local cut equality rules to remote acceptance. Preserve two commits. First save material and accept the proposal atomically, set predecessor ReadOnly, remove competitors, install live state and finalise catch-up. Then embed snapshot, close predecessor, activate successor Distributing and promote the accepted work to pending distribution atomically. Install before publishing. Without remote recipients activate directly Open. Never fan out remotely accepted work.
+
+J8. Reuse shared publication, opening and retry logic with typed operation-specific continuations and errors. Discard on definite pre-acceptance failure. Reconcile uncertain acceptance and activation from a consistent read, verifying exact direction, cut and checkpoint. Preserve the unaccepted case, then classify by predecessor lifecycle. Extract pending proposals with let-else and check identity separately. Use fallible validators for predecessor, proposal, material and activation, with individual ensure! checks and a displayed implicit Snafu location on InconsistentDistribution. Check common successor invariants before branching explicitly on whether distribution is required. Continue on confirmed commit, report uncertainty only if unresolved. Report a confirmed activation rollback as ActivationRolledBack with ActivationPending status. Keep the staged batch for retryable activation failures. On restart identify local pending proposals using requires_setup_distribution on successor material, reconstruct original dispatch and stage again before activating. Schedule independently without delaying runtime loading. Preserve ordinary remote startup activation. Resume already distributing groups once via .4. Retry lost publication by restaging, confirmed publication by opening only. Use .4 fixed configured retry delay, report first failure promptly, log permanent failures until restart. Defer proposals for distributing predecessors without acknowledging processing. Protect original accepted inputs on replay.
+Rename NotStaged and StagingUncertain to NotAccepted and AcceptanceUncertain. Preserve ActivationPending, ActivationUncertain and Activated. Add Distributing and OpeningUncertain, typed failures, classifications, IDs, recovery guidance and caller/documentation updates. Open and clear matching work before notifying with GroupReplacement, original predecessor index and cut, correct read token and row provider. Serialise listener with updates, then reply. Never redistribute after listener failure. Startup pending activation still owes notification, already distributing is reconciled at startup. Preserve this distinction on retries.
+
+J9. Test mixed and empty remote sets, scopes, pipeline, staging failures, concurrent writes and competing replacements, commit uncertainty, atomic promotion and lifecycle, lost publication and opening-only retry, recovery with original inputs, incoming proposal deferral and no remote fan-out, listener ordering, rejection, observer drop and unrelated progress. Verify malformed checkpoint rejection and diagnostic locations. Review and validate combined changes."""
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 2
+assignee = "codex"
 blocked_by = ["01a2ad1b-ba45-71b3-bfc0-d477df403037"]
 blocks = ["01a2ad1b-bab1-7561-9b56-f36c12ad4563"]
 parent = "01a2a216-e511-74d3-9944-a130ae23b173"
 created_at = "2026-12-25T12:10:05.308407Z"
-updated_at = "2026-12-25T12:31:38.836515Z"
+updated_at = "2026-12-27T14:45:45.803932Z"
+closed_at = "2026-12-27T14:45:45.803932Z"
+
+[[comments]]
+id = "01a2b7f6-f8cb-7892-abd3-d179e86b3902"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T14:45:45.803932Z"
