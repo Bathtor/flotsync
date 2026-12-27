@@ -1,5 +1,8 @@
 # FlotSync
 
+[![flotsync_replication on crates.io](https://img.shields.io/crates/v/flotsync_replication.svg)](https://crates.io/crates/flotsync_replication)
+[![flotsync_replication API documentation](https://img.shields.io/docsrs/flotsync_replication)](https://docs.rs/flotsync_replication/)
+
 **Local-first, peer-to-peer data replication for Rust applications.**
 
 FlotSync lets devices edit shared data offline and exchange changes directly
@@ -50,13 +53,18 @@ generated protobuf bindings, so applications can build without Buf.
 
 ## Architecture
 
-| Layer | Crates |
-| --- | --- |
-| Application runtime | [`flotsync_replication`][flotsync_replication] |
-| Data model | [`flotsync_core`][flotsync_core], [`flotsync_data_types`][flotsync_data_types] |
-| Wire formats and security | [`flotsync_messages`][flotsync_messages], [`flotsync_security`][flotsync_security] |
-| Networking | [`flotsync_discovery`][flotsync_discovery], [`flotsync_routes`][flotsync_routes], [`flotsync_udpour`][flotsync_udpour], [`flotsync_io`][flotsync_io] |
-| Shared utilities | [`flotsync_utils`][flotsync_utils] |
+| Layer | Crate | Version | Documentation |
+| --- | --- | --- | --- |
+| Application runtime | [`flotsync_replication`][flotsync_replication] | [![flotsync_replication on crates.io](https://img.shields.io/crates/v/flotsync_replication.svg)](https://crates.io/crates/flotsync_replication) | [![flotsync_replication API documentation](https://img.shields.io/docsrs/flotsync_replication)](https://docs.rs/flotsync_replication/) |
+| Data model | [`flotsync_core`][flotsync_core] | [![flotsync_core on crates.io](https://img.shields.io/crates/v/flotsync_core.svg)](https://crates.io/crates/flotsync_core) | [![flotsync_core API documentation](https://img.shields.io/docsrs/flotsync_core)](https://docs.rs/flotsync_core/) |
+| Data model | [`flotsync_data_types`][flotsync_data_types] | [![flotsync_data_types on crates.io](https://img.shields.io/crates/v/flotsync_data_types.svg)](https://crates.io/crates/flotsync_data_types) | [![flotsync_data_types API documentation](https://img.shields.io/docsrs/flotsync_data_types)](https://docs.rs/flotsync_data_types/) |
+| Wire formats and security | [`flotsync_messages`][flotsync_messages] | [![flotsync_messages on crates.io](https://img.shields.io/crates/v/flotsync_messages.svg)](https://crates.io/crates/flotsync_messages) | [![flotsync_messages API documentation](https://img.shields.io/docsrs/flotsync_messages)](https://docs.rs/flotsync_messages/) |
+| Wire formats and security | [`flotsync_security`][flotsync_security] | [![flotsync_security on crates.io](https://img.shields.io/crates/v/flotsync_security.svg)](https://crates.io/crates/flotsync_security) | [![flotsync_security API documentation](https://img.shields.io/docsrs/flotsync_security)](https://docs.rs/flotsync_security/) |
+| Networking | [`flotsync_discovery`][flotsync_discovery] | [![flotsync_discovery on crates.io](https://img.shields.io/crates/v/flotsync_discovery.svg)](https://crates.io/crates/flotsync_discovery) | [![flotsync_discovery API documentation](https://img.shields.io/docsrs/flotsync_discovery)](https://docs.rs/flotsync_discovery/) |
+| Networking | [`flotsync_routes`][flotsync_routes] | [![flotsync_routes on crates.io](https://img.shields.io/crates/v/flotsync_routes.svg)](https://crates.io/crates/flotsync_routes) | [![flotsync_routes API documentation](https://img.shields.io/docsrs/flotsync_routes)](https://docs.rs/flotsync_routes/) |
+| Networking | [`flotsync_udpour`][flotsync_udpour] | [![flotsync_udpour on crates.io](https://img.shields.io/crates/v/flotsync_udpour.svg)](https://crates.io/crates/flotsync_udpour) | [![flotsync_udpour API documentation](https://img.shields.io/docsrs/flotsync_udpour)](https://docs.rs/flotsync_udpour/) |
+| Networking | [`flotsync_io`][flotsync_io] | [![flotsync_io on crates.io](https://img.shields.io/crates/v/flotsync_io.svg)](https://crates.io/crates/flotsync_io) | [![flotsync_io API documentation](https://img.shields.io/docsrs/flotsync_io)](https://docs.rs/flotsync_io/) |
+| Shared utilities | [`flotsync_utils`][flotsync_utils] | [![flotsync_utils on crates.io](https://img.shields.io/crates/v/flotsync_utils.svg)](https://crates.io/crates/flotsync_utils) | [![flotsync_utils API documentation](https://img.shields.io/docsrs/flotsync_utils)](https://docs.rs/flotsync_utils/) |
 
 The [design documentation](https://github.com/Bathtor/flotsync/blob/main/docs/index.md)
 explains the protocols and the decisions behind them.

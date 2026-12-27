@@ -1,0 +1,18 @@
+id = "01a2b8f8-d595-73f1-8e29-b38b9b9e0cbd"
+ref = "flotsync-rcc"
+title = "Add crate version and documentation badges to the shared README"
+body = "Add crates.io and docs.rs badges for flotsync_replication below the title. Give each published crate a separate architecture row with both badges and its existing source link. Check that the rows match the publication list and link to the corresponding crates."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+created_at = "2026-12-27T19:27:25.0779Z"
+updated_at = "2026-12-27T19:28:57.738698Z"
+closed_at = "2026-12-27T19:28:57.738698Z"
+
+[[comments]]
+id = "01a2b8fa-3f8a-7a20-88c2-ed467081550b"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T19:28:57.738698Z"
