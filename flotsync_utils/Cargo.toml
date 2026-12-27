@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Shared utilities and test support for FlotSync"
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 
 [features]
 default = []

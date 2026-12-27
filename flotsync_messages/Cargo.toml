@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Protobuf bindings and wire format conversions for FlotSync"
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 
 [dependencies]
 buffa = "0.9"

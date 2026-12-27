@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Identity keys, authentication and encryption for FlotSync replication"
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 
 [features]
 default = ["local-secret-manager"]

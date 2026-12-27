@@ -24,19 +24,20 @@ when they reconnect. It requires no central server.
 Run the replicated checklist in two terminals or on two machines. Edit the
 same item on each peer, then run `sync` to see how the changes combine.
 
-From a [source checkout](#building-from-source), start with the command-line help.
+From a [source checkout](https://github.com/Bathtor/flotsync#building-from-source),
+start with the command-line help.
 
 ```sh
 cargo run -p flotsync_replication_examples --bin replicated_checklist -- --help
 ```
 
-[Configure the peers](docs/flotsync_replication_examples.md), then follow the
-[multi-peer walkthrough](docs/replicated_checklist_scenarios.md) to try
+[Configure the peers](https://github.com/Bathtor/flotsync/blob/main/docs/flotsync_replication_examples.md),
+then follow the [multi-peer walkthrough](https://github.com/Bathtor/flotsync/blob/main/docs/replicated_checklist_scenarios.md) to try
 concurrent edits, restarts and group membership changes.
 
 ## Using FlotSync
 
-Start with [`flotsync_replication`](flotsync_replication/), the application API
+Start with [`flotsync_replication`][flotsync_replication], the application API
 and runtime. For the 0.0.1 release, add this dependency to `Cargo.toml`.
 
 ```toml
@@ -51,14 +52,14 @@ generated protobuf bindings, so applications can build without Buf.
 
 | Layer | Crates |
 | --- | --- |
-| Application runtime | [`flotsync_replication`](flotsync_replication/) |
-| Data model | [`flotsync_core`](flotsync_core/), [`flotsync_data_types`](flotsync_data_types/) |
-| Wire formats and security | [`flotsync_messages`](flotsync_messages/), [`flotsync_security`](flotsync_security/) |
-| Networking | [`flotsync_discovery`](flotsync_discovery/), [`flotsync_routes`](flotsync_routes/), [`flotsync_udpour`](flotsync_udpour/), [`flotsync_io`](flotsync_io/) |
-| Shared utilities | [`flotsync_utils`](flotsync_utils/) |
+| Application runtime | [`flotsync_replication`][flotsync_replication] |
+| Data model | [`flotsync_core`][flotsync_core], [`flotsync_data_types`][flotsync_data_types] |
+| Wire formats and security | [`flotsync_messages`][flotsync_messages], [`flotsync_security`][flotsync_security] |
+| Networking | [`flotsync_discovery`][flotsync_discovery], [`flotsync_routes`][flotsync_routes], [`flotsync_udpour`][flotsync_udpour], [`flotsync_io`][flotsync_io] |
+| Shared utilities | [`flotsync_utils`][flotsync_utils] |
 
-The [design documentation](docs/index.md) explains the protocols and the
-decisions behind them.
+The [design documentation](https://github.com/Bathtor/flotsync/blob/main/docs/index.md)
+explains the protocols and the decisions behind them.
 
 ## Building from source
 
@@ -82,4 +83,15 @@ We track development in this repository with [gitrack](https://github.com/Bathto
 
 ## Licence
 
-FlotSync is available under the [MIT licence](LICENSE.txt).
+FlotSync is available under the [MIT licence](https://github.com/Bathtor/flotsync/blob/main/LICENSE.txt).
+
+[flotsync_replication]: https://github.com/Bathtor/flotsync/tree/main/flotsync_replication
+[flotsync_core]: https://github.com/Bathtor/flotsync/tree/main/flotsync_core
+[flotsync_data_types]: https://github.com/Bathtor/flotsync/tree/main/flotsync_data_types
+[flotsync_messages]: https://github.com/Bathtor/flotsync/tree/main/flotsync_messages
+[flotsync_security]: https://github.com/Bathtor/flotsync/tree/main/flotsync_security
+[flotsync_discovery]: https://github.com/Bathtor/flotsync/tree/main/flotsync_discovery
+[flotsync_routes]: https://github.com/Bathtor/flotsync/tree/main/flotsync_routes
+[flotsync_udpour]: https://github.com/Bathtor/flotsync/tree/main/flotsync_udpour
+[flotsync_io]: https://github.com/Bathtor/flotsync/tree/main/flotsync_io
+[flotsync_utils]: https://github.com/Bathtor/flotsync/tree/main/flotsync_utils

@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Peer announcements and discovery services for FlotSync"
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 
 [features]
 default = ["zeroconf-via-kompact"]
