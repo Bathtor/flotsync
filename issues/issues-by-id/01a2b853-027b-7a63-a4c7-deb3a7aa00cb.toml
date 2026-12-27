@@ -1,0 +1,18 @@
+id = "01a2b853-027b-7a63-a4c7-deb3a7aa00cb"
+ref = "flotsync-2u0"
+title = "Reuse the verified rehearsal candidate during release preparation"
+body = """
+Avoid repeating generation, packaging and tests when --prepare immediately follows a successful --dry-run. Today the temporary worktree is removed and preparation builds a new candidate.
+
+Save the exact verified commit under a private local Git ref after a successful rehearsal. During preparation, require a clean main at origin/main and verify the source, candidate identity and previous release against the current remote. Preserve incomplete release, tag and concurrent push checks. Push the verified commit to origin/release when it matches. Otherwise use the existing full preparation path for missing or stale candidates. Never promote an unverified candidate. Keep rehearsal local, leave the checkout and index untouched and keep independent release CI and explicit --publish.
+
+Cover reuse without a rebuild, failed rehearsals, source or previous release changes, missing or invalid refs, standalone preparation and remote conflicts. Document ref cleanup and the workflow in RELEASING.md. Estimate 60–100 lines for saving and reusing candidates, 80–130 for tests and 10–20 for documentation."""
+status = "open"
+type = "task"
+priority = 1
+created_at = "2026-12-27T16:26:17.595324Z"
+updated_at = "2026-12-27T16:26:21.584217Z"
+
+[[links]]
+target = "01a10696-f564-7c42-80c9-4fe0acf4f1dc"
+label = "discovered from"
