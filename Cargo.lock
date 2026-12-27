@@ -640,44 +640,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "buffa-build"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee6b6b4a8d23f1f98a043f188f4d9d2ef8bee43191f42e93ac577f3c3b0f334"
-dependencies = [
- "buffa",
- "buffa-codegen",
- "tempfile",
-]
-
-[[package]]
-name = "buffa-codegen"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb4bea10ef85ea3d06a20412c67cb612527feb25f33367eab850139441fb5dd9"
-dependencies = [
- "buffa",
- "buffa-descriptor",
- "prettyplease",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "buffa-descriptor"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b7dd79a6898e70dac8adae959c8ad2cae51ed96397935c91c996280cedcb55e"
-dependencies = [
- "buffa",
- "rustversion",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1712,10 +1674,8 @@ name = "flotsync_messages"
 version = "0.0.1"
 dependencies = [
  "buffa",
- "buffa-build",
  "bytes",
  "criterion",
- "flotsync_build_support",
  "flotsync_core",
  "flotsync_data_types",
  "flotsync_io",
@@ -1723,6 +1683,7 @@ dependencies = [
  "futures-util",
  "itertools 0.16.0",
  "ordered-float",
+ "rustversion",
  "snafu",
  "uuid",
 ]
@@ -1843,11 +1804,11 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "crc32c",
- "flotsync_build_support",
  "flotsync_io",
  "flotsync_utils",
  "kompact",
  "roaring",
+ "rustversion",
  "smallvec",
  "snafu",
 ]

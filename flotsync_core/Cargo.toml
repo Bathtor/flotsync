@@ -2,20 +2,39 @@
 name = "flotsync_core"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Identifiers, version vectors and ordering primitives for FlotSync"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [dependencies]
-flotsync_utils = { path = "../flotsync_utils", default-features = false }
-itertools = { workspace = true }
 regex = "1"
-snafu = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
 ahash = "0.8"
-base64 = { workspace = true }
 niceware = "1"
+
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+default-features = false
+version = "0.0.1"
+
+[dependencies.itertools]
+workspace = true
+
+[dependencies.snafu]
+workspace = true
+
+[dependencies.uuid]
+version = "1"
+features = ["v4"]
+
+[dependencies.base64]
+workspace = true
 
 [dev-dependencies]
 proptest = "1"

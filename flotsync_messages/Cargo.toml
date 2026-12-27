@@ -2,31 +2,65 @@
 name = "flotsync_messages"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Protobuf bindings and wire format conversions for FlotSync"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [dependencies]
 buffa = "0.9"
-bytes = { workspace = true }
-flotsync_core = { path = "../flotsync_core" }
-flotsync_data_types = { path = "../flotsync_data_types" }
-flotsync_io = { path = "../flotsync_io", default-features = false }
-flotsync_utils = { path = "../flotsync_utils" }
-futures-util = { workspace = true }
-itertools = { workspace = true }
-ordered-float = { workspace = true }
-snafu = { workspace = true }
-uuid = { workspace = true }
 
-[build-dependencies]
-buffa-build = "0.9"
-flotsync_build_support = { path = "../flotsync_build_support" }
+[dependencies.bytes]
+workspace = true
+
+[dependencies.flotsync_core]
+path = "../flotsync_core"
+version = "0.0.1"
+
+[dependencies.flotsync_data_types]
+path = "../flotsync_data_types"
+version = "0.0.1"
+
+[dependencies.flotsync_io]
+path = "../flotsync_io"
+default-features = false
+version = "0.0.1"
+
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+version = "0.0.1"
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.itertools]
+workspace = true
+
+[dependencies.ordered-float]
+workspace = true
+
+[dependencies.snafu]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[build-dependencies.rustversion]
+workspace = true
 
 [dev-dependencies]
 criterion = "0.8"
-flotsync_data_types = { path = "../flotsync_data_types", features = ["test-support"] }
+
+[dev-dependencies.flotsync_data_types]
+path = "../flotsync_data_types"
+features = ["test-support"]
+version = "0.0.1"
 
 [[bench]]
 name = "history_snapshot_formats"

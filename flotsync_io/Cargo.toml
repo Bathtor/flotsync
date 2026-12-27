@@ -2,10 +2,16 @@
 name = "flotsync_io"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Network I/O and Kompact socket integration for FlotSync"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [features]
 default = ["test-support"]
@@ -16,28 +22,61 @@ test-support = [
 ]
 
 [dependencies]
-flotsync_utils = { path = "../flotsync_utils", features = ["kompact-runtime"] }
-bytes = { workspace = true }
 crossbeam-channel = "0.5"
 futures-channel = "0.3"
-futures-util = { workspace = true }
-kompact = { workspace = true }
 log = "0.4"
-mio = { version = "1", features = ["net", "os-poll"] }
-socket2 = { version = "0.6", features = ["all"] }
 slog = "2"
-slog-async = { version = "2", optional = true }
-slog-scope = { version = "4", optional = true }
-slog-stdlog = { version = "4", optional = true }
 slog-term = "2"
-snafu = { workspace = true }
-uuid = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+features = ["kompact-runtime"]
+version = "0.0.1"
+
+[dependencies.bytes]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.kompact]
+workspace = true
+
+[dependencies.mio]
+version = "1"
+features = [
+    "net",
+    "os-poll",
+]
+
+[dependencies.socket2]
+version = "0.6"
+features = ["all"]
+
+[dependencies.slog-async]
+version = "2"
+optional = true
+
+[dependencies.slog-scope]
+version = "4"
+optional = true
+
+[dependencies.slog-stdlog]
+version = "4"
+optional = true
+
+[dependencies.snafu]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[target."cfg(unix)".dependencies]
 libc = "0.2"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
+[target."cfg(windows)".dependencies.windows-sys]
+version = "0.101"
+features = ["Win32_Networking_WinSock"]
 
 [[test]]
 name = "kompact_tcp"

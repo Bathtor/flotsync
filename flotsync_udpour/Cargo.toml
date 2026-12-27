@@ -2,20 +2,43 @@
 name = "flotsync_udpour"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Multipart UDP datagrams for FlotSync"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [dependencies]
-bytes = { workspace = true }
 crc32c = "0.6"
-flotsync_io = { path = "../flotsync_io" }
-flotsync_utils = { path = "../flotsync_utils", features = ["kompact-runtime"] }
-kompact = { workspace = true }
-roaring = { workspace = true }
-smallvec = { workspace = true }
-snafu = { workspace = true }
 
-[build-dependencies]
-flotsync_build_support = { path = "../flotsync_build_support" }
+[dependencies.bytes]
+workspace = true
+
+[dependencies.flotsync_io]
+path = "../flotsync_io"
+version = "0.0.1"
+
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+features = ["kompact-runtime"]
+version = "0.0.1"
+
+[dependencies.kompact]
+workspace = true
+
+[dependencies.roaring]
+workspace = true
+
+[dependencies.smallvec]
+workspace = true
+
+[dependencies.snafu]
+workspace = true
+
+[build-dependencies.rustversion]
+workspace = true

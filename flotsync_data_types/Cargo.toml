@@ -2,25 +2,49 @@
 name = "flotsync_data_types"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Replicated data structures and schema-aware mutations for FlotSync"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [features]
 default = []
 test-support = []
 
 [dependencies]
-ahash = { workspace = true }
-flotsync_utils = { path = "../flotsync_utils" }
-itertools = { workspace = true }
-similar = { version = "3.3.0", features = ["unicode"] }
 unicode-segmentation = "1"
-snafu = { workspace = true }
-jiff = { workspace = true }
-ordered-float = { workspace = true }
-self_cell = { workspace = true }
+
+[dependencies.ahash]
+workspace = true
+
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+version = "0.0.1"
+
+[dependencies.itertools]
+workspace = true
+
+[dependencies.similar]
+version = "3.3.0"
+features = ["unicode"]
+
+[dependencies.snafu]
+workspace = true
+
+[dependencies.jiff]
+workspace = true
+
+[dependencies.ordered-float]
+workspace = true
+
+[dependencies.self_cell]
+workspace = true
 
 [dev-dependencies]
 bytes = "1"

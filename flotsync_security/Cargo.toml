@@ -2,10 +2,16 @@
 name = "flotsync_security"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Identity keys, authentication and encryption for FlotSync replication"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [features]
 default = ["local-secret-manager"]
@@ -16,41 +22,96 @@ local-secret-manager = [
     "dep:dbus-secret-service-keyring-store",
     "dep:windows-native-keyring-store",
 ]
-test-support = ["dep:rand_chacha", "local-secret-manager", "keyring-core/sample"]
+test-support = [
+    "dep:rand_chacha",
+    "local-secret-manager",
+    "keyring-core/sample",
+]
 
 [dependencies]
-base64 = { workspace = true }
-bytes = { workspace = true }
 chacha20poly1305 = "0.11"
-ed25519-dalek = { version = "3", features = ["digest"] }
-flotsync_core = { path = "../flotsync_core" }
-flotsync_messages = { path = "../flotsync_messages" }
-flotsync_utils = { path = "../flotsync_utils" }
-hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "chacha"] }
-keyring-core = { version = "1", optional = true }
-rand_chacha = { version = "0.10", optional = true }
 rand = "0.10"
 rand_core = "0.10"
-sha2 = { workspace = true }
-snafu = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
-zeroize = { version = "1", features = ["zeroize_derive"] }
 
-[target.'cfg(target_os = "android")'.dependencies]
-android-native-keyring-store = { version = "2", optional = true }
+[dependencies.base64]
+workspace = true
 
-[target.'cfg(target_os = "ios")'.dependencies]
-apple-native-keyring-store = { version = "1", features = ["protected"], optional = true }
+[dependencies.bytes]
+workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"], optional = true }
+[dependencies.ed25519-dalek]
+version = "3"
+features = ["digest"]
 
-[target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1", features = ["keychain"], optional = true }
+[dependencies.flotsync_core]
+path = "../flotsync_core"
+version = "0.0.1"
 
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-native-keyring-store = { version = "1", optional = true }
+[dependencies.flotsync_messages]
+path = "../flotsync_messages"
+version = "0.0.1"
+
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+version = "0.0.1"
+
+[dependencies.hpke]
+version = "0.15"
+default-features = false
+features = [
+    "alloc",
+    "x25519",
+    "chacha",
+]
+
+[dependencies.keyring-core]
+version = "1"
+optional = true
+
+[dependencies.rand_chacha]
+version = "0.10"
+optional = true
+
+[dependencies.sha2]
+workspace = true
+
+[dependencies.snafu]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+features = ["v4"]
+
+[dependencies.zeroize]
+version = "1"
+features = ["zeroize_derive"]
+
+[target.'cfg(target_os = "android")'.dependencies.android-native-keyring-store]
+version = "2"
+optional = true
+
+[target.'cfg(target_os = "ios")'.dependencies.apple-native-keyring-store]
+version = "1"
+features = ["protected"]
+optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies.dbus-secret-service-keyring-store]
+version = "1"
+features = ["crypto-rust"]
+optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.apple-native-keyring-store]
+version = "1"
+features = ["keychain"]
+optional = true
+
+[target.'cfg(target_os = "windows")'.dependencies.windows-native-keyring-store]
+version = "1"
+optional = true
 
 [dev-dependencies]
-keyring-core = { version = "1", features = ["sample"] }
 rand_chacha = "0.10"
+
+[dev-dependencies.keyring-core]
+version = "1"
+features = ["sample"]

@@ -2,31 +2,82 @@
 name = "flotsync_routes"
 version = "0.0.1"
 edition = "2024"
-rust-version.workspace = true
 description = "Route establishment and transport management for FlotSync"
-license.workspace = true
-repository.workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
 
 [features]
 test-support = ["flotsync_io/test-support"]
 
-[dependencies]
-borrowize = { workspace = true }
-flotsync_core = { path = "../flotsync_core" }
-flotsync_discovery = { path = "../flotsync_discovery", default-features = false, features = ["peer-announcement-via-kompact"] }
-flotsync_io = { path = "../flotsync_io", default-features = false }
-flotsync_messages = { path = "../flotsync_messages" }
-flotsync_security = { path = "../flotsync_security", default-features = false }
-flotsync_udpour = { path = "../flotsync_udpour" }
-flotsync_utils = { path = "../flotsync_utils", features = ["kompact-runtime"] }
-bytes = { workspace = true }
-kompact = { workspace = true }
-snafu = { workspace = true }
-smallvec = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
+[dependencies.borrowize]
+workspace = true
+
+[dependencies.flotsync_core]
+path = "../flotsync_core"
+version = "0.0.1"
+
+[dependencies.flotsync_discovery]
+path = "../flotsync_discovery"
+default-features = false
+features = ["peer-announcement-via-kompact"]
+version = "0.0.1"
+
+[dependencies.flotsync_io]
+path = "../flotsync_io"
+default-features = false
+version = "0.0.1"
+
+[dependencies.flotsync_messages]
+path = "../flotsync_messages"
+version = "0.0.1"
+
+[dependencies.flotsync_security]
+path = "../flotsync_security"
+default-features = false
+version = "0.0.1"
+
+[dependencies.flotsync_udpour]
+path = "../flotsync_udpour"
+version = "0.0.1"
+
+[dependencies.flotsync_utils]
+path = "../flotsync_utils"
+features = ["kompact-runtime"]
+version = "0.0.1"
+
+[dependencies.bytes]
+workspace = true
+
+[dependencies.kompact]
+workspace = true
+
+[dependencies.snafu]
+workspace = true
+
+[dependencies.smallvec]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+features = ["v4"]
 
 [dev-dependencies]
-flotsync_io = { path = "../flotsync_io", features = ["test-support"] }
-futures-util = { workspace = true }
-indoc = { workspace = true }
 rand = "0.10"
+
+[dev-dependencies.flotsync_io]
+path = "../flotsync_io"
+features = ["test-support"]
+version = "0.0.1"
+
+[dev-dependencies.futures-util]
+workspace = true
+
+[dev-dependencies.indoc]
+workspace = true
