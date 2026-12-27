@@ -1,0 +1,13 @@
+id = "01a2b829-27df-7b31-a50c-d34d48dfce6d"
+ref = "flotsync-llc"
+title = "Consider preventing invalid version vectors in flotsync_core"
+body = "D4 from flotsync-ncx. Evaluate whether constructors and representation visibility should prevent invalid vectors, including empty Full, singleton Override and out-of-range override positions. Compare public API costs with avoiding comparison panics. Distinguish core invariants from replication protocol limits."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-27T15:40:34.655883Z"
+updated_at = "2026-12-27T15:40:53.86623Z"
+
+[[links]]
+target = "01a2ad5b-3e7c-71d0-9aa7-52101f246b5a"
+label = "discovered from"

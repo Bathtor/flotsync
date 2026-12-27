@@ -192,17 +192,6 @@ pub(crate) fn validate_bootstrap_member_key_coverage(
     Ok(())
 }
 
-pub(crate) fn ensure_version_vector_bound(
-    field: &'static str,
-    version: u64,
-) -> Result<(), VersionVectorCodecError> {
-    ensure!(
-        version <= MAX_VERSION_VALUE,
-        VersionBoundTooLargeSnafu { field, version }
-    );
-    Ok(())
-}
-
 pub(crate) fn correlation_id_from_wire(
     bytes: &[u8],
     field: &'static str,

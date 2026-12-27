@@ -23,7 +23,7 @@ use flotsync_core::{
     MemberIdentity,
     member::TrieMap,
     membership::GroupMemberships,
-    versions::{OverrideVersion, PureVersionVector, UpdateId, VersionVector, VersionVectorGap},
+    versions::{UpdateId, VersionVector, VersionVectorGap},
 };
 use flotsync_messages::{
     buffa::MessageField,
@@ -40,7 +40,6 @@ use flotsync_messages::{
     },
     replication as replication_proto,
     security as security_proto,
-    versions as versions_proto,
     wire as message_wire,
 };
 use flotsync_security::{
@@ -55,7 +54,7 @@ use flotsync_security::{
 };
 use flotsync_utils::option_when;
 use snafu::prelude::*;
-use std::{borrow::Cow, fmt, num::NonZeroUsize, sync::Arc};
+use std::{fmt, num::NonZeroUsize, sync::Arc};
 use uuid::Uuid;
 
 mod common;
@@ -80,4 +79,10 @@ pub(crate) use group::{
     validate_bootstrap_public_key_bundle_matches_fingerprint,
 };
 pub(crate) use updates::*;
-pub(crate) use versions::*;
+pub(crate) use versions::{CompactVersionVectorProtoCodec, VersionVectorProtoCodec};
+pub use versions::{
+    VersionVectorDecodingError,
+    VersionVectorEncodingError,
+    decode_version_vector,
+    encode_version_vector,
+};

@@ -144,16 +144,37 @@ impl proto::FromProtoDecodeError for RuntimeMessageError {
     }
 }
 
-/// Failure while validating a compact or self-describing version-vector protobuf.
+/// Failure while reading, writing or validating a version-vector protobuf.
 #[derive(Debug, Snafu)]
-#[snafu(visibility(pub(crate)))]
+#[snafu(module, visibility(pub(crate)))]
 pub(crate) enum VersionVectorCodecError {
+    /// The input could not be decoded as protobuf.
+    #[snafu(display("Failed to decode version-vector protobuf: {source}"))]
+    Decode {
+        source: flotsync_messages::buffa::DecodeError,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    /// The generated message exceeded the protobuf size limit.
+    #[snafu(display("Failed to encode version-vector protobuf: {source}"))]
+    Encode {
+        source: flotsync_messages::buffa::EncodeError,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
     /// The protobuf omitted its compact representation body.
     #[snafu(display("Version-vector payload was missing."))]
     MissingVersionsBody,
     /// A self-describing vector declared zero members.
     #[snafu(display("Version-vector member count must be greater than zero."))]
     InvalidMemberCount,
+    /// The member count could not be written to the protobuf count field.
+    #[snafu(display("Version-vector member count {num_members} exceeds the protobuf limit."))]
+    MemberCountTooLarge {
+        num_members: usize,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
     /// An explicit full-vector representation contained no member entries.
     #[snafu(display("Full version vector must include at least one entry."))]
     EmptyFullVector,
@@ -165,13 +186,19 @@ pub(crate) enum VersionVectorCodecError {
         expected_members: usize,
         actual_members: usize,
     },
+    /// An override representation was used for a vector with one member.
+    #[snafu(display("Version-vector overrides require at least two members."))]
+    SingletonOverride {
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
     /// An override position fell outside the owning group's membership order.
     #[snafu(display(
         "Version vector used invalid override position {override_position} for {num_members} members."
     ))]
     InvalidOverridePosition {
         num_members: usize,
-        override_position: u32,
+        override_position: usize,
     },
     /// Override versions violated the runtime vector invariants.
     #[snafu(display(
@@ -179,7 +206,7 @@ pub(crate) enum VersionVectorCodecError {
     ))]
     InvalidOverride {
         group_version: u64,
-        override_position: u32,
+        override_position: usize,
         override_version: u64,
     },
     /// A version used the reserved upper bound unsupported by runtime arithmetic.
@@ -187,6 +214,14 @@ pub(crate) enum VersionVectorCodecError {
         "Version-vector field '{field}' used unsupported version bound {version}; maximum supported bound is {MAX_VERSION_VALUE}."
     ))]
     VersionBoundTooLarge { field: &'static str, version: u64 },
+}
+
+impl proto::FromProtoDecodeError for VersionVectorCodecError {
+    fn from_proto_decode_error(source: flotsync_messages::buffa::DecodeError) -> Self {
+        use snafu::IntoError as _;
+
+        version_vector_codec_error::DecodeSnafu.into_error(source)
+    }
 }
 
 /// Hosted-group member count needed by compact runtime protobuf decoders.

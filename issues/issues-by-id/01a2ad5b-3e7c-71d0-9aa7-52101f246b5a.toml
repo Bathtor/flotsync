@@ -1,15 +1,30 @@
 id = "01a2ad5b-3e7c-71d0-9aa7-52101f246b5a"
 ref = "flotsync-ncx"
 title = "Consider public version vector protobuf codecs"
-body = "MaintainRS needs to persist peer summaries without expanding synced and override vectors (maintain-rs-m5t.14.1). At 819acbbf the generated protobuf types are accessible, but VersionVectorProtoCodec and CompactVersionVectorProtoCodec in flotsync_replication/src/codecs/messages/versions.rs are crate-private. Evaluate whether to expose checked encoding and decoding, especially the self-describing form. Weigh avoiding duplicate conversions and validation against exposing implementation details, compatibility commitments and context-dependent decoding. Compare a narrow public interface with keeping the adapters private. Record the decision with rationale before any implementation. No API change is presumed."
-status = "open"
+body = "Provide checked encode_version_vector(&VersionVector) and decode_version_vector(&[u8]) byte operations with narrow typed errors in flotsync_replication. MaintainRS maintain-rs-m5t.14.1 and maintain-rs-a5u need the self-describing SQLite protobuf format. Centralise validation and preserve Full, Synced and Override without expansion. Support reading stored representations without promising byte identity. Keep both adapters, compact context, views and internal errors private. Document caller responsibility for membership and ordering. Use existing protobuf traits. D1 reject singleton overrides in shared decoding including owned and borrowed paths (comparison asserts multiple members). D2 share validation where practical and reject empty, out-of-range, reserved and unrepresentable values before public encoding. D3 reject rather than normalise. Test valid singleton and compressed round trips, malformed inputs and limits. D4 deferred to flotsync-llc. Estimate 80–140 LOC API and errors, 60–100 validation, 140–230 tests. Review before handover. Public documentation must identify the accepted bounds and singleton rule. Test the specific rejection paths, including reserved override base versus invalid ordering."
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 1
+assignee = "codex"
 created_at = "2026-12-25T13:19:27.868292Z"
-updated_at = "2026-12-25T13:29:53.836894Z"
+updated_at = "2026-12-27T15:57:37.885476Z"
+closed_at = "2026-12-27T15:57:37.885476Z"
 
 [[comments]]
 id = "01a2ad64-cbac-7a40-9bad-b57d97d7b792"
 author = "codex"
 body = "One concrete boundary to weigh at 819acbbf: flotsync_replication/src/codecs/messages/versions.rs accepts an override at position zero for a one-member vector, while flotsync_core/src/versions/flat_vector.rs:371,403 asserts that singleton overrides are unsupported during comparison. Consider aligning validation and comparison guarantees before offering a public codec. MaintainRS rejects this representation and accepts a one-member Synced vector."
 created_at = "2026-12-25T13:29:53.836894Z"
+
+[[comments]]
+id = "01a2b821-6cc6-7823-9ab1-4a25077938dc"
+author = "codex"
+body = "Recommendation pending agreement. Offer checked self-describing VersionVector byte encoding and decoding in flotsync_replication, with a small public error surface. Both SQLite stores intend to use this format (maintain-rs-m5t.14.1, follow-up maintain-rs-a5u). Share validation and preserve Full, Synced and Override without expansion. Commit to reading supported stored representations, without promising identical bytes. Keep both adapters, borrowed views, compact context and internal errors private. Group identity and member ordering remain caller responsibilities. Keeping everything private avoids a storage compatibility commitment but leaves consumers duplicating protocol checks. Independently, reject singleton overrides in the shared decoder because comparisons assert more than one member. Accept singleton Synced. Checked writing must reject invalid vectors, reserved versions and narrowing overflow before infallible encoding. No API change authorised yet."
+created_at = "2026-12-27T15:32:08.006441Z"
+
+[[comments]]
+id = "01a2b838-c4dd-7fd1-a426-bfea9907f1df"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T15:57:37.885476Z"

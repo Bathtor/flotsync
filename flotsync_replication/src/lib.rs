@@ -43,6 +43,12 @@ pub mod store;
 pub mod test_support;
 
 pub use api::*;
+pub use codecs::messages::{
+    VersionVectorDecodingError,
+    VersionVectorEncodingError,
+    decode_version_vector,
+    encode_version_vector,
+};
 pub use local_identity::{
     ProvisionLocalIdentityError,
     ProvisionedLocalIdentity,
