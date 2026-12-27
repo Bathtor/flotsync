@@ -1,0 +1,15 @@
+id = "01a2b877-617b-7fc1-aae6-f29cba487fe6"
+ref = "flotsync-rm1"
+title = "Preserve Cargo dependency edge filters during release verification"
+body = "Fix the release regression where Nushell splits the unquoted normal,build list element into two arguments. Quote the value in has-packaged-dependency. Exercise that helper on an offline Cargo fixture with normal, build and development dependencies. Verify that only normal and build dependencies are reported. Estimate 25–30 lines."
+status = "in-progress"
+status_reason = "in review"
+type = "bug"
+priority = 1
+assignee = "Codex"
+created_at = "2026-12-27T17:06:01.211355Z"
+updated_at = "2026-12-27T17:06:37.609688Z"
+
+[[links]]
+target = "01a2b86a-f693-7173-80b8-d27301b3c825"
+label = "discovered from"

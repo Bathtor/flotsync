@@ -1,170 +1,85 @@
-# Flotsync
+# FlotSync
 
-Flotsync is an experimental Rust workspace for local-first, peer-to-peer group
-replication. It contains building blocks for replicated data models, group
-membership, authenticated and encrypted replication messages, direct UDP route
-establishment, multipart datagram transport, and a small application-facing
-replication runtime.
+**Local-first, peer-to-peer data replication for Rust applications.**
 
-The repository is under active development. APIs, protocols, storage layouts,
-and crate boundaries may change while the system is still being assembled. This
-README is intentionally a stable orientation document rather than a detailed
-status page; use `gitrack` for current work and detailed task state.
+FlotSync lets devices edit shared data offline and exchange changes directly
+when they reconnect. It requires no central server.
 
-## Project Status
+> [!WARNING]
+> **FlotSync is experimental.** You can use it to prototype applications and
+> explore how concurrent edits interact. We do not recommend it for production
+> use yet. APIs, network protocols and storage formats may change incompatibly
+> between releases.
 
-Flotsync is not yet a finished library or application. The current repository is
-best treated as a development workspace with design documents, implementation
-slices, tests, and manual scenarios that evolve together.
+## What works today?
 
-In particular:
+- Define a schema for shared data and edit records locally.
+- Create replication groups and manage their membership.
+- Discover peers on a local network and exchange authenticated, encrypted
+  messages over UDP.
+- Save replication state in SQLite and resume synchronisation after a restart.
 
-- public APIs are still allowed to change;
-- protocol documents describe current design intent, not a compatibility
-  promise;
-- examples are development and acceptance tools, not polished end-user apps;
-- open work, priorities, dependencies, and near-term plans live in `gitrack`.
+## Try it out
 
-## Workspace Layout
+Run the replicated checklist in two terminals or on two machines. Edit the
+same item on each peer, then run `sync` to see how the changes combine.
 
-### Core Model
+From a [source checkout](#building-from-source), start with the command-line help.
 
-- `flotsync_core/`: common identifiers, version vectors, group ids, member ids,
-  and ordering primitives.
-- `flotsync_data_types/`: replicated data structures and schema-aware mutation
-  support used by the replication runtime and wire formats.
-
-### Wire Formats and Security
-
-- `flotsync_messages/`: generated protobuf bindings and wire conversion helpers.
-- `messages/proto/`: source `.proto` definitions organised by package and
-  version.
-- `flotsync_security/`: cryptographic building blocks for authenticated and
-  encrypted replication frames, member identity keys, group keys, and bootstrap
-  material.
-
-### Transport, Routes, and Discovery
-
-- `flotsync_io/`: low-level freeform network I/O and Kompact-facing socket
-  integration.
-- `flotsync_udpour/`: multipart datagram protocol for carrying one logical
-  payload over UDP when it exceeds the single-datagram budget.
-- `flotsync_routes/`: route-transport contracts, route establishment, endpoint
-  selection, and route transport management.
-- `flotsync_discovery/`: peer announcement and discovery services.
-- `flotsync_discovery_cli/`: command-line entry point for discovery components.
-
-### Runtime, Examples, and Support
-
-- `flotsync_replication/`: application-facing replication API and internal
-  replication runtime.
-- `flotsync_io_examples/`: small examples and manual acceptance tools for direct I/O.
-- `flotsync_replication_examples/`: applications built against the replication abstraction,
-  including `replicated_checklist`.
-- `flotsync_utils/`: shared utility helpers and test support.
-
-## Design Documentation
-
-Design documentation lives under `docs/`. The generated index is the best entry
-point:
-
-```text
-docs/index.md
-```
-
-Useful starting points include:
-
-- `docs/communication_protocol_spec.md` for the high-level replication protocol
-  model.
-- `docs/flotsync_security.md` for the security protocol and ownership model.
-- `docs/route_establishment.md` for verified direct UDP route discovery.
-- `docs/datagram_multipart_transfer.md` for UDPour.
-- `docs/group_broadcast_queue_model.md` for GroupBroadcast queue semantics.
-- `docs/flotsync_io_examples.md`, `docs/flotsync_replication_examples.md`, and
-  `docs/replicated_checklist_scenarios.md` for example workflows.
-
-The documentation index is generated. Update the source documents and regenerate
-or check the index through `scripts/okf-docs.sc`; do not edit `docs/index.md`
-directly.
-
-## Issue Tracking
-
-This repository uses [`gitrack`](https://github.com/Bathtor/gitrack) for
-Git-native issue tracking. Issue state is stored in tracked files under
-`issues/`.
-
-Common commands:
-
-```bash
-gitrack ready --json
-gitrack list --json
-gitrack show <ref> --json
-```
-
-The README does not maintain a separate roadmap. Current priorities,
-dependencies, follow-ups, and implementation detail belong in `gitrack`.
-
-## Build and Test
-
-### Toolchain
-
-Nightly Rust remains the development toolchain and is required for formatting
-and clippy. Release builds also support Rust 1.96 as the minimum supported Rust
-version (MSRV). CI is the canonical source for the exact check set. Some local
-checks also require:
-
-- `buf` for protobuf formatting and linting;
-- Ammonite (`amm`) for OKF-style design documentation checks.
-
-### Common Checks
-
-```bash
-buf format --diff --exit-code
-buf lint
-amm scripts/okf-docs.sc check
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
-cargo test --workspace --locked
-```
-
-To validate the stable release path at the MSRV, install Rust 1.96 and run:
-
-```bash
-cargo +1.96.0 test --workspace --locked
-cargo +1.96.0 build --workspace --release --locked
-cargo +1.96.0 bench --workspace --no-run --locked
-```
-
-For focused Rust work, run the relevant package tests first and broaden to the
-workspace checks before review.
-
-### Codex Web on Ubuntu
-
-The repository includes a bootstrap script for reproducing the Linux CI-style
-environment in Codex web on Ubuntu:
-
-```bash
-./scripts/setup-codex-web-ubuntu.sh
-```
-
-The script pins the local formatting and clippy toolchain and fetches locked
-Cargo dependencies while network access is available.
-
-## Examples
-
-The examples are intended to exercise the runtime and transport stack while the
-project is still evolving.
-
-The most complete manual example is `replicated_checklist`:
-
-```bash
+```sh
 cargo run -p flotsync_replication_examples --bin replicated_checklist -- --help
 ```
 
-See `docs/flotsync_replication_examples.md` and
-`docs/replicated_checklist_scenarios.md` for configuration notes and manual
-multi-peer scenarios.
+[Configure the peers](docs/flotsync_replication_examples.md), then follow the
+[multi-peer walkthrough](docs/replicated_checklist_scenarios.md) to try
+concurrent edits, restarts and group membership changes.
+
+## Using FlotSync
+
+Start with [`flotsync_replication`](flotsync_replication/), the application API
+and runtime. For the 0.0.1 release, add this dependency to `Cargo.toml`.
+
+```toml
+[dependencies]
+flotsync_replication = "0.0.1"
+```
+
+The minimum supported Rust version is 1.96. Published packages include the
+generated protobuf bindings, so applications can build without Buf.
+
+## Architecture
+
+| Layer | Crates |
+| --- | --- |
+| Application runtime | [`flotsync_replication`](flotsync_replication/) |
+| Data model | [`flotsync_core`](flotsync_core/), [`flotsync_data_types`](flotsync_data_types/) |
+| Wire formats and security | [`flotsync_messages`](flotsync_messages/), [`flotsync_security`](flotsync_security/) |
+| Networking | [`flotsync_discovery`](flotsync_discovery/), [`flotsync_routes`](flotsync_routes/), [`flotsync_udpour`](flotsync_udpour/), [`flotsync_io`](flotsync_io/) |
+| Shared utilities | [`flotsync_utils`](flotsync_utils/) |
+
+The [design documentation](docs/index.md) explains the protocols and the
+decisions behind them.
+
+## Building from source
+
+Install [Buf](https://buf.build/) to generate protobuf bindings from the
+checkout. You can build and test with Rust 1.96 or later. Use nightly Rust
+for formatting and Clippy.
+
+```sh
+cargo build --workspace --locked
+cargo test --workspace --locked
+```
+
+## Contributing
+
+**We are currently not accepting external contributions.** We are still
+designing many core parts of FlotSync and expect substantial changes as we
+gain experience using it in applications. We will revisit this policy as
+the design matures.
+
+We track development in this repository with [gitrack](https://github.com/Bathtor/gitrack).
 
 ## Licence
 
-This project is licensed under the MIT License. See `LICENSE.txt` for details.
+FlotSync is available under the [MIT licence](LICENSE.txt).
