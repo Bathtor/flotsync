@@ -266,8 +266,8 @@ def generated-filenames [folder: path] {
 
 # Return whether normal or build dependencies from the extracted workspace use
 # the named crate. A Cargo resolution failure prevents this check from succeeding.
-def has-packaged-dependency [name: string] {
-    let tree = (run-release [cargo tree --workspace --edges normal,build --prefix none --color never])
+export def has-packaged-dependency [name: string] {
+    let tree = (run-release [cargo tree --workspace --edges 'normal,build' --prefix none --color never])
     $tree | lines | any {|line| $line starts-with $"($name) " }
 }
 

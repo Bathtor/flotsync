@@ -1,9 +1,9 @@
 use std/assert
 use release-packages.nu *
 use release-test-support.nu expect-error
-use publish.nu run-release
+use publish.nu [has-packaged-dependency run-release]
 
-# Exercise release planning and publication without invoking Cargo or a registry.
+# Exercise release planning, package checks and publication without registry access.
 def main [--progress-fixture] {
     if $progress_fixture {
         require-unpublished {example: '2.0.0'} {lookup: {||
@@ -17,7 +17,36 @@ def main [--progress-fixture] {
     test-prepared-versions
     test-registry-lookup
     test-command-output
+    test-packaged-dependencies
     print 'Release package tests passed.'
+}
+
+# Keep the three path dependencies outside the workspace so Cargo only lists
+# them when the selected dependency edges reach them from the application.
+def test-packaged-dependencies [] {
+    let temp = (mktemp -d -t flotsync-dependencies.XXXXXXXX | path expand)
+    try {
+        for name in [app normal_dep build_dep dev_dep] {
+            let folder = ($temp | path join $name)
+            mkdir ($folder | path join src)
+            '' | save ($folder | path join src lib.rs)
+            {package: {name: $name, version: '1.0.0', edition: '2024'}}
+                | to toml | save ($folder | path join Cargo.toml)
+        }
+        with-env {CARGO_NET_OFFLINE: 'true'} {
+            cd ($temp | path join app)
+            {
+                dependencies: {normal_dep: {path: '../normal_dep'}}
+                build-dependencies: {build_dep: {path: '../build_dep'}}
+                dev-dependencies: {dev_dep: {path: '../dev_dep'}}
+            } | to toml | save --append Cargo.toml
+            assert (has-packaged-dependency normal_dep)
+            assert (has-packaged-dependency build_dep)
+            assert not (has-packaged-dependency dev_dep)
+        }
+    } finally {
+        rm --recursive --permanent $temp
+    }
 }
 
 # Check that the release's own package list and versions drive registry lookups.
