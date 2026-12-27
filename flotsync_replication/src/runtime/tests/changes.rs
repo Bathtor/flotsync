@@ -963,24 +963,25 @@ fn assert_readable_group_rejects_writes(lifecycle: &ReplicationGroupLifecycle) {
     let alice_member = alice_member();
     let dataset_id = docs_dataset_id();
     let group_id = GroupId(Uuid::from_u128(50_601));
-    let store = sqlite_store(alice_member.clone());
-    let versions = VersionVector::initial(NonZeroUsize::new(1).unwrap());
-    persist_group_in_store(
-        store.as_ref(),
-        ReplicationGroupRecord {
-            group_id,
-            member_keys: test_group_member_keys(vec![alice_member.clone()]),
-            local_member_index: MemberIndex::new(0),
-            group_schema: docs_group_schema(),
-            version_vector: versions.clone(),
-            lifecycle: lifecycle.clone(),
-            security_material: current_slice_placeholder_group_security_material(group_id),
-            ..Default::default()
-        },
+    let members =
+        GroupMembers::from_ordered_members([alice_member.clone()]).expect("group should build");
+    let fixture = load_runtime_fixture(
+        app_alice_id(),
+        alice_member.clone(),
+        &TITLE_APPLICATION_SCHEMAS,
     );
-    let listener = Arc::new(ListenerStub::default());
-    let builder = runtime_builder(app_alice_id(), store.clone(), listener);
-    let runtime = load_runtime(builder);
+    let runtime = &fixture.runtime;
+    let versions = VersionVector::initial(NonZeroUsize::new(1).unwrap());
+    runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("group should install");
+    set_live_group_lifecycle(
+        runtime,
+        fixture.store.as_ref(),
+        group_id,
+        &members,
+        lifecycle.clone(),
+    );
 
     let snapshot = runtime.group_state().expect("group snapshot should load");
     let group = snapshot

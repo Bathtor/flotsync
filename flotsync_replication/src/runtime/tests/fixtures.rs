@@ -1364,6 +1364,20 @@ pub(super) fn persist_group_lifecycle(
     wait_for_test_reply(transaction.commit()).expect("transaction should commit");
 }
 
+/// Change a test group's lifecycle in storage and refresh it in the already started runtime.
+pub(super) fn set_live_group_lifecycle(
+    runtime: &ReplicationRuntime,
+    store: &dyn ReplicationStore,
+    group_id: GroupId,
+    members: &GroupMembers,
+    lifecycle: ReplicationGroupLifecycle,
+) {
+    persist_group_lifecycle(store, &group_id, lifecycle);
+    runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("runtime should publish the updated lifecycle");
+}
+
 pub(super) fn inactive_group_record(
     group_id: GroupId,
     members: Vec<MemberIdentity>,

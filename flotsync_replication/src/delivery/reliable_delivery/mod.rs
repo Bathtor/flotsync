@@ -88,9 +88,6 @@ mod retry;
 mod types;
 mod wire;
 
-#[cfg(test)]
-mod tests;
-
 pub use batch::{
     BatchIdExhausted,
     ReliableDeliveryBatchError,
@@ -1672,3 +1669,6 @@ fn select_best_direct_route(
         .filter(|route| route.sharing == RouteSharingKind::Exclusive)
         .max_by_key(|route| route.preference_rank)
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

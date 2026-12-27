@@ -27,7 +27,7 @@ use flotsync_core::membership::GroupMembersError;
 use flotsync_messages::proto::EncodeProto as _;
 use flotsync_utils::{FutureResult, KClaimablePromise};
 use kompact::prelude::{ActorRefFactory, CoreContainer as _, Fulfillable, LockingRequireRef as _};
-use std::collections::HashMap;
+use std::{assert_matches, collections::HashMap};
 
 const CREATE_GROUP_CLASSIFICATION: ErrorClassification =
     ErrorClassification::UNKNOWN.with_operation(ErrorOperation::CreateGroup);
@@ -510,6 +510,392 @@ fn create_group_reports_live_state_preparation_failure_before_commit() {
     assert_eq!(failure.classification(), CREATE_GROUP_CLASSIFICATION);
     assert_eq!(fixture.listener.captured_data_changes(), []);
     assert_no_group_created(&fixture.runtime, fixture.sqlite_owner.as_ref());
+}
+
+#[test]
+fn create_group_stays_distributing_until_the_invitation_batch_is_published() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    let alice = alice_member();
+    let bob = bob_member();
+    let carol = MemberIdentity::from_array(["test", "carol"]);
+    let fixture =
+        load_failing_runtime_fixture(app_alice_id(), alice.clone(), ApplicationSchemas::EMPTY);
+    provision_test_security(fixture.store.as_ref(), &alice, [bob.clone(), carol.clone()]);
+    let gate = fixture.store.gate_next_batch_publication();
+    let group_name = Some("publication order".to_owned());
+    let message = Some("original creation message".to_owned());
+    let members = vec![alice.clone(), bob, carol];
+    let mut created = fixture.runtime.create_group(CreateGroupRequest {
+        group_name: group_name.clone(),
+        message: message.clone(),
+        members: members.clone(),
+        ..CreateGroupRequest::default()
+    });
+    gate.wait_until_entered();
+
+    let [distributing]: [ReplicationGroupRecord; 1] = load_persisted_groups(fixture.store.as_ref())
+        .try_into()
+        .expect("one group should be committed before publication");
+    let group_id = distributing.group_id;
+    assert_eq!(
+        distributing.lifecycle,
+        ReplicationGroupLifecycle::Distributing
+    );
+    let groups = fixture
+        .runtime
+        .group_state()
+        .expect("group state should be available");
+    let group = groups
+        .group(&group_id)
+        .expect("the distributing group should be live");
+    assert_eq!(group.lifecycle(), &ReplicationGroupLifecycle::Distributing);
+    assert_eq!(
+        load_creation_distribution(fixture.store.as_ref(), group_id),
+        Some(PendingGroupDistribution::Creation(
+            GroupInvitation::new_creation(
+                group_id,
+                members,
+                GroupSchema::default(),
+                InitialSnapshot::Empty,
+                group_name,
+                message,
+            )
+        ))
+    );
+    assert_eq!(
+        wait_for_test_reply(fixture.store.load_reliable_delivery_work_metadata()).unwrap(),
+        []
+    );
+    assert_eq!(fixture.listener.captured_data_changes(), []);
+    assert_matches!((&mut created).now_or_never(), None);
+    wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+        members: vec![alice],
+        ..CreateGroupRequest::default()
+    }))
+    .expect("a local-only group should open while publication waits");
+
+    gate.release();
+    assert_eq!(wait_for_test_reply(created).unwrap(), group_id);
+    let opened = load_persisted_group(fixture.store.as_ref(), group_id);
+    assert_eq!(opened.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(
+        load_creation_distribution(fixture.store.as_ref(), group_id),
+        None
+    );
+    let delivery_work = wait_for_test_reply(fixture.store.load_reliable_delivery_work_metadata())
+        .expect("published delivery work should load");
+    assert_eq!(delivery_work.len(), 2);
+    let tokens = fixture.listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[1].group_id(), group_id);
+    assert_eq!(tokens[1].version(), &opened.version_vector);
+}
+
+/// Load the group's outstanding distribution, or return `None` if it has no work.
+fn load_creation_distribution(
+    store: &dyn ReplicationStore,
+    group_id: GroupId,
+) -> Option<PendingGroupDistribution> {
+    wait_for_test_reply(async {
+        let mut transaction = store.begin_read_transaction().await.unwrap();
+        let pending = transaction
+            .load_pending_group_distribution(&group_id)
+            .await
+            .unwrap();
+        transaction.release().await.unwrap();
+        pending
+    })
+}
+
+/// Load an offline recipient fixture with a short distribution retry delay.
+fn distribution_retry_fixture() -> RuntimeFixture<FailingStore<SqliteReplicationStore>> {
+    let alice = alice_member();
+    let sqlite_owner = sqlite_store(alice.clone());
+    let store = Arc::new(FailingStore::new(sqlite_owner.clone()));
+    provision_test_security(store.as_ref(), &alice, [bob_member(), carol_member()]);
+    let listener = Arc::new(ListenerStub::default());
+    let runtime = load_runtime(
+        runtime_builder(app_alice_id(), store.clone(), listener.clone()).runtime_config_toml(
+            "[flotsync.replication.runtime.group-distribution]\nretry-delay = \"1ms\"",
+        ),
+    );
+    RuntimeFixture {
+        local_member: alice,
+        runtime,
+        listener,
+        store,
+        sqlite_owner,
+    }
+}
+
+/// Check final group state and exactly one same-session introduction.
+fn assert_recovered_creation(
+    fixture: &RuntimeFixture<FailingStore<SqliteReplicationStore>>,
+    group_id: GroupId,
+) {
+    fixture.listener.wait_for_data_change_count(1);
+    let opened = load_persisted_group(fixture.store.as_ref(), group_id);
+    assert_eq!(opened.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(
+        load_creation_distribution(fixture.store.as_ref(), group_id),
+        None
+    );
+    let tokens = fixture.listener.captured_data_change_read_tokens();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].group_id(), group_id);
+    assert_eq!(tokens[0].version(), &opened.version_vector);
+}
+
+#[test]
+fn create_group_retries_publication_with_fresh_submissions_after_reporting_failure() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    let fixture = distribution_retry_fixture();
+    fixture
+        .store
+        .fail_next_batch_publication(STORE_UNKNOWN.with_resolution(ErrorResolution::WaitForResume));
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+            members: vec![fixture.local_member.clone(), bob_member()],
+            ..Default::default()
+        }))
+        .unwrap_err(),
+    );
+    assert_matches!(failure, CreateGroupFailure::DistributionPublication { .. });
+    let GroupCreationStatus::Distributing { group_id } = failure.status() else {
+        panic!("failed publication should keep the creation pending");
+    };
+    assert_recovered_creation(&fixture, group_id);
+    let [first, retry] = fixture.store.batch_stage_requests().try_into().unwrap();
+    assert_ne!(first, retry);
+    let metadata =
+        wait_for_test_reply(fixture.store.load_reliable_delivery_work_metadata()).unwrap();
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata[0].message_id, retry);
+}
+
+#[test]
+fn create_group_retries_opening_without_staging_again_after_commit_rollback() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    let fixture = distribution_retry_fixture();
+    fixture.store.fault_distribution_commit(
+        DistributionWrite::Opening,
+        DistributionCommitFault::Rollback,
+    );
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+            members: vec![fixture.local_member.clone(), bob_member()],
+            ..Default::default()
+        }))
+        .unwrap_err(),
+    );
+    assert_matches!(failure, CreateGroupFailure::OpeningStoreAccess { .. });
+    let GroupCreationStatus::Distributing { group_id } = failure.status() else {
+        panic!("the opening commit was confirmed absent");
+    };
+    assert_recovered_creation(&fixture, group_id);
+    assert_eq!(fixture.store.batch_stage_requests().len(), 1);
+}
+
+#[test]
+fn create_group_resolves_a_confirmed_commit_despite_losing_the_reply() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    let fixture = distribution_retry_fixture();
+    for (checkpoint, recipient) in [
+        (DistributionWrite::Creation, bob_member()),
+        (DistributionWrite::Opening, carol_member()),
+    ] {
+        fixture.store.fault_distribution_commit(
+            checkpoint,
+            DistributionCommitFault::Committed {
+                readback_failure: None,
+            },
+        );
+        let group_id = wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+            members: vec![fixture.local_member.clone(), recipient],
+            ..Default::default()
+        }))
+        .expect("fresh read should confirm that the commit succeeded");
+        let opened = load_persisted_group(fixture.store.as_ref(), group_id);
+        assert_eq!(opened.lifecycle, ReplicationGroupLifecycle::Open);
+    }
+    assert_eq!(fixture.store.batch_stage_requests().len(), 2);
+    assert_eq!(fixture.listener.captured_data_changes().len(), 2);
+}
+
+#[test]
+fn create_group_reports_uncertainty_before_retrying_commit_readback() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    for checkpoint in [DistributionWrite::Creation, DistributionWrite::Opening] {
+        let fixture = distribution_retry_fixture();
+        fixture.store.fault_distribution_commit(
+            checkpoint,
+            DistributionCommitFault::Committed {
+                readback_failure: Some(STORE_UNKNOWN.with_resolution(ErrorResolution::Retry)),
+            },
+        );
+        let failure = creation_failure(
+            wait_for_test_reply(fixture.runtime.create_group(CreateGroupRequest {
+                members: vec![fixture.local_member.clone(), bob_member()],
+                ..Default::default()
+            }))
+            .unwrap_err(),
+        );
+        let ((DistributionWrite::Creation, GroupCreationStatus::CreationUncertain { group_id })
+        | (DistributionWrite::Opening, GroupCreationStatus::OpeningUncertain { group_id })) =
+            (checkpoint, failure.status())
+        else {
+            panic!("the commit could not be verified immediately: {failure:?}");
+        };
+        assert_recovered_creation(&fixture, group_id);
+        assert_eq!(fixture.store.batch_stage_requests().len(), 1);
+    }
+}
+
+#[test]
+fn create_group_discards_staging_if_a_later_write_fails_or_creation_rolls_back() {
+    let _runtime_endpoint_lease = reserve_sockets(&[ReservedSocketKind::UdpSocket]);
+    let fixture = distribution_retry_fixture();
+    let request = CreateGroupRequest {
+        members: vec![fixture.local_member.clone(), bob_member(), carol_member()],
+        ..Default::default()
+    };
+    fixture.store.fail_batch_stage(2, STORE_UNKNOWN);
+    let failure = creation_failure(
+        wait_for_test_reply(fixture.runtime.create_group(request.clone())).unwrap_err(),
+    );
+    assert_matches!(failure, CreateGroupFailure::Staging { .. });
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_eq!(fixture.store.batch_stage_requests().len(), 2);
+
+    fixture.store.fault_distribution_commit(
+        DistributionWrite::Creation,
+        DistributionCommitFault::Rollback,
+    );
+    let failure =
+        creation_failure(wait_for_test_reply(fixture.runtime.create_group(request)).unwrap_err());
+    assert_matches!(failure, CreateGroupFailure::StoreAccess { .. });
+    assert_eq!(failure.status(), GroupCreationStatus::NotCreated);
+    assert_no_group_created(&fixture.runtime, fixture.store.as_ref());
+    let metadata =
+        wait_for_test_reply(fixture.store.load_reliable_delivery_work_metadata()).unwrap();
+    assert_eq!(metadata, []);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The test compares the same distribution on both sides of a real store reopen."
+)]
+fn create_group_resumes_original_distribution_after_sqlite_reopen() {
+    let _runtime_endpoint_lease =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    let path = std::env::temp_dir().join(format!(
+        "flotsync-creation-recovery-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    let alice = alice_member();
+    let bob = bob_member();
+    let raw_store = wait_for_test_reply(async {
+        let provisioner = SqliteReplicationStoreProvisioner::create_file(&path)
+            .await
+            .unwrap();
+        provision_shared_test_identity(app_probe_id(), &provisioner, &alice, [bob.clone()])
+            .await
+            .unwrap();
+        Arc::new(provisioner.into_replication_store().await.unwrap())
+    });
+    let store = Arc::new(FailingStore::new(raw_store.clone()));
+    let listener = Arc::new(ListenerStub::default());
+    let runtime = load_runtime(runtime_builder(
+        app_alice_id(),
+        store.clone(),
+        listener.clone(),
+    ));
+    store.fail_next_batch_publication(STORE_UNKNOWN.with_resolution(ErrorResolution::Repair));
+    store.fail_next_batch_discard(STORE_UNKNOWN.with_resolution(ErrorResolution::Repair));
+    let name = "Persistent creation".to_owned();
+    let message = "Original invitation".to_owned();
+    let failure = creation_failure(
+        wait_for_test_reply(runtime.create_group(CreateGroupRequest {
+            members: vec![alice.clone(), bob.clone()],
+            group_name: Some(name.clone()),
+            message: Some(message.clone()),
+            ..Default::default()
+        }))
+        .unwrap_err(),
+    );
+    let GroupCreationStatus::Distributing { group_id } = failure.status() else {
+        panic!("the permanent failure should leave the group distributing");
+    };
+    let distributing = load_persisted_group(store.as_ref(), group_id);
+    let [failed_id] = store.batch_stage_requests().try_into().unwrap();
+    let expected_work = PendingGroupDistribution::Creation(GroupInvitation::new_creation(
+        group_id,
+        vec![alice, bob.clone()],
+        GroupSchema::default(),
+        InitialSnapshot::Empty,
+        Some(name),
+        Some(message),
+    ));
+    assert_eq!(
+        load_creation_distribution(store.as_ref(), group_id),
+        Some(expected_work.clone())
+    );
+    assert_eq!(listener.captured_data_changes(), []);
+    wait_for_test_reply(runtime.shutdown()).unwrap();
+    drop(runtime);
+    drop(store);
+    wait_for_test_reply(raw_store.close()).unwrap();
+    drop(raw_store);
+
+    let reopened = wait_for_test_reply(async {
+        let provisioner = SqliteReplicationStoreProvisioner::open_file(&path)
+            .await
+            .unwrap();
+        Arc::new(provisioner.into_replication_store().await.unwrap())
+    });
+    let store = Arc::new(FailingStore::new(reopened.clone()));
+    let gate = store.gate_next_batch_publication();
+    let listener = Arc::new(ListenerStub::default());
+    let runtime = load_runtime(runtime_builder(
+        app_alice_id(),
+        store.clone(),
+        listener.clone(),
+    ));
+    gate.wait_until_entered();
+    assert_eq!(
+        load_creation_distribution(store.as_ref(), group_id),
+        Some(expected_work)
+    );
+    gate.release();
+
+    wait_for_test_reply(async {
+        while runtime
+            .group_state()
+            .unwrap()
+            .group(&group_id)
+            .unwrap()
+            .lifecycle()
+            != &ReplicationGroupLifecycle::Open
+        {
+            smol::Timer::after(Duration::from_millis(1)).await;
+        }
+    });
+    let opened = load_persisted_group(store.as_ref(), group_id);
+    assert!(opened.matches_definition(&distributing));
+    assert_eq!(opened.security_material, distributing.security_material);
+    assert_eq!(opened.version_vector, distributing.version_vector);
+    assert_eq!(load_creation_distribution(store.as_ref(), group_id), None);
+    assert_eq!(listener.captured_data_changes(), []);
+    let metadata = wait_for_test_reply(store.load_reliable_delivery_work_metadata()).unwrap();
+    assert_eq!(metadata.len(), 1);
+    assert_ne!(metadata[0].message_id, failed_id);
+    assert_eq!(metadata[0].recipient, bob);
+    wait_for_test_reply(runtime.shutdown()).unwrap();
+    drop(runtime);
+    drop(store);
+    wait_for_test_reply(reopened.close()).unwrap();
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -2302,17 +2688,19 @@ fn reliable_migration_proposal_can_retry_after_distributing_predecessor_opens() 
     let store = sqlite_store(bob.clone());
     provision_test_security(store.as_ref(), &bob, [alice.clone()]);
     persist_group_membership_for_member(store.as_ref(), old_group_id, members.ordered_members(), 1);
-    persist_group_lifecycle(
-        store.as_ref(),
-        &old_group_id,
-        ReplicationGroupLifecycle::Distributing,
-    );
     let listener = Arc::new(ListenerStub::default());
     let runtime = load_runtime(runtime_builder(
         app_bob_id(),
         store.clone(),
         listener.clone(),
     ));
+    set_live_group_lifecycle(
+        &runtime,
+        store.as_ref(),
+        old_group_id,
+        &members,
+        ReplicationGroupLifecycle::Distributing,
+    );
     let proposal = MigrationProposal {
         migration_id: MigrationId {
             old_group_id,
@@ -2364,14 +2752,13 @@ fn reliable_migration_proposal_can_retry_after_distributing_predecessor_opens() 
     assert!(listener.take_pending_group_events().is_empty());
     assert_eq!(load_persisted_groups(store.as_ref()).len(), 1);
 
-    persist_group_lifecycle(
+    set_live_group_lifecycle(
+        &runtime,
         store.as_ref(),
-        &old_group_id,
+        old_group_id,
+        &members,
         ReplicationGroupLifecycle::Open,
     );
-    runtime
-        .install_group_for_test(old_group_id, members)
-        .expect("runtime should publish the open state");
     wait_for_test_reply(deliver()).expect("the same proposal should be acknowledged after opening");
     assert_live_group_lifecycle(&runtime, new_group_id, &ReplicationGroupLifecycle::Open);
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");

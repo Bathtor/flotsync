@@ -1,6 +1,7 @@
 //! Group, pending-group, invitation, and lifecycle API types.
 
 use super::{load_security_error::LocalStoreSecretSnafu, *};
+use crate::delivery::reliable_delivery::ReliableDeliveryBatchError;
 use flotsync_utils::FutureResult;
 use std::convert::Infallible;
 
@@ -374,7 +375,7 @@ pub enum GroupInvitationError {
 
 impl GroupInvitation {
     /// Return the store key for work represented by this invitation.
-    const fn work_key(&self) -> PendingGroupWorkKey {
+    pub(crate) const fn work_key(&self) -> PendingGroupWorkKey {
         PendingGroupWorkKey::GroupInvitation {
             group_id: self.group_id,
             source: self.source,
@@ -941,6 +942,18 @@ pub enum GroupCreationStatus {
         /// This identifies the group whose commit outcome must be reconciled.
         group_id: GroupId,
     },
+    /// The group committed locally and still needs to finish opening for writes.
+    /// Use the group ID to check its lifecycle while the runtime manages recovery.
+    Distributing {
+        /// This identifies the committed group.
+        group_id: GroupId,
+    },
+    /// The group committed locally and the result of opening it for writes is uncertain.
+    /// Use the group ID to check its lifecycle and reconcile it from the store if necessary.
+    OpeningUncertain {
+        /// This identifies the committed group whose opening must be reconciled.
+        group_id: GroupId,
+    },
     /// The group committed and is accessible locally. Recover the application view.
     Created {
         /// This identifies the created group.
@@ -982,7 +995,14 @@ pub enum CreateGroupFailure {
         /// This is the diagnostic source of the preparation failure.
         source: BoxError,
     },
-    /// The store failed before the new group's commit was attempted.
+    /// The runtime could not stage all outgoing invitations before creating the group.
+    #[snafu(display("Failed to stage group creation invitations: {source}"))]
+    Staging {
+        /// This reports the delivery batch failure.
+        #[snafu(source(from(ReliableDeliveryBatchError, Box::new)))]
+        source: Box<ReliableDeliveryBatchError>,
+    },
+    /// The store failed and the new group was confirmed absent or its commit was never attempted.
     #[snafu(display("Replication-store access failed during group creation: {source}"))]
     StoreAccess {
         /// This reports the store failure and its classification.
@@ -1004,7 +1024,44 @@ pub enum CreateGroupFailure {
         /// This reports the commit failure and its classification.
         source: StoreError,
     },
-    /// The group committed and invitations were initiated, but the listener failed.
+    /// The group committed locally and publication of its invitation batch failed or was uncertain.
+    #[snafu(display(
+        "Group {group_id} was created and still needs to finish distributing: {source}"
+    ))]
+    DistributionPublication {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports whether publication failed or its result was uncertain.
+        #[snafu(source(from(ReliableDeliveryBatchError, Box::new)))]
+        source: Box<ReliableDeliveryBatchError>,
+    },
+    /// The invitation batch was published but the store failed before opening committed.
+    #[snafu(display("Failed to open distributing group {group_id}: {source}"))]
+    OpeningStoreAccess {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports the classified store failure.
+        source: StoreError,
+    },
+    /// The invitation batch was published and preparing the open live state failed.
+    #[snafu(display("Failed to prepare open live state for group {group_id}: {source}"))]
+    OpeningInstallation {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports why preparing the open live state failed.
+        source: BoxError,
+    },
+    /// The group committed locally and a failed opening commit could not be reconciled.
+    #[snafu(display(
+        "The opening commit for group {group_id} is uncertain. Reload and reconcile this group from the store: {source}"
+    ))]
+    OpeningCommitUncertain {
+        /// This identifies the committed group.
+        group_id: GroupId,
+        /// This reports the classified opening commit failure.
+        source: StoreError,
+    },
+    /// The group opened locally and the listener failed to process its introduction.
     #[snafu(display(
         "Group {group_id} was created. Recover its application view after the listener failure: {source}"
     ))]
@@ -1026,11 +1083,22 @@ impl CreateGroupFailure {
             | Self::InvalidMembers { .. }
             | Self::KeySelection { .. }
             | Self::Preparation { .. }
+            | Self::Staging { .. }
             | Self::StoreAccess { .. }
             | Self::Installation { .. } => GroupCreationStatus::NotCreated,
             Self::CommitUncertain { group_id, .. } => GroupCreationStatus::CreationUncertain {
                 group_id: *group_id,
             },
+            Self::DistributionPublication { group_id, .. }
+            | Self::OpeningStoreAccess { group_id, .. }
+            | Self::OpeningInstallation { group_id, .. } => GroupCreationStatus::Distributing {
+                group_id: *group_id,
+            },
+            Self::OpeningCommitUncertain { group_id, .. } => {
+                GroupCreationStatus::OpeningUncertain {
+                    group_id: *group_id,
+                }
+            }
             Self::Listener { group_id, .. } => GroupCreationStatus::Created {
                 group_id: *group_id,
             },
@@ -1059,10 +1127,25 @@ impl CreateGroupFailure {
             } => source_classification
                 .unwrap_or(BASE)
                 .with_operation(BASE.operation),
+            Self::Staging { source } => source
+                .error_classification()
+                .unwrap_or(BASE)
+                .with_operation(BASE.operation),
             Self::Installation { .. } => BASE,
             Self::StoreAccess { source } => source.classification().with_operation(BASE.operation),
             Self::CommitUncertain { source, .. } => BASE
                 .with_scope(ErrorScope::Request)
+                .with_class(source.classification().class)
+                .with_resolution(ErrorResolution::Reconcile),
+            Self::DistributionPublication { source, .. } => {
+                distribution_recovery_advice(source.error_classification().unwrap_or(BASE))
+            }
+            Self::OpeningStoreAccess { source, .. } => {
+                distribution_recovery_advice(source.classification())
+            }
+            Self::OpeningInstallation { .. } => distribution_recovery_advice(BASE),
+            Self::OpeningCommitUncertain { source, .. } => BASE
+                .with_scope(ErrorScope::Group)
                 .with_class(source.classification().class)
                 .with_resolution(ErrorResolution::Reconcile),
             Self::Listener { .. } => BASE
@@ -1076,6 +1159,20 @@ impl ErrorClassificationSource for CreateGroupFailure {
     fn error_classification(&self) -> Option<ErrorClassification> {
         Some(self.classification())
     }
+}
+
+/// Give advice for an existing group without suggesting a second creation request.
+fn distribution_recovery_advice(classification: ErrorClassification) -> ErrorClassification {
+    let resolution = match classification.resolution {
+        ErrorResolution::Repair | ErrorResolution::Reconfigure | ErrorResolution::FixBug => {
+            classification.resolution
+        }
+        _ => ErrorResolution::Reconcile,
+    };
+    classification
+        .with_scope(ErrorScope::Group)
+        .with_operation(ErrorOperation::CreateGroup)
+        .with_resolution(resolution)
 }
 
 /// Reports an unsuccessful group membership replacement request.
@@ -1722,17 +1819,19 @@ pub trait ReplicationApi: Send + Sync {
     ///
     /// The request must include the local member. The runtime normalises the member order
     /// to place the creator first. It trims names and rejects an empty result.
-    /// Invitation messages are carried verbatim, may be empty, and are discarded after
-    /// activation. New groups start empty.
+    /// Invitation messages are carried verbatim and may be empty. New groups start empty.
     ///
     /// Calling this method submits creation. Await the optional observer to learn the outcome.
     /// Dropping the observer leaves the submitted work in flight.
     ///
-    /// Once the group is accessible locally, the runtime initiates invitations for every remote
-    /// member before calling [`ReplicationEventListener`], even if the listener rejects the event.
-    /// Success confirms that the listener accepted the empty [`ReplicationEvent::DataChanged`]
-    /// with [`DataChangeLineage::GroupIntroduced`] and the group's initial read position.
-    /// Invitation persistence, delivery and acceptance remain unconfirmed.
+    /// For groups with remote members, the runtime stores the group as
+    /// [`ReplicationGroupLifecycle::Distributing`], publishes the invitation batch to the
+    /// reliable delivery scheduler and then opens the group for writes. Invitation transport
+    /// and recipient acceptance may still be pending. A group with only the local member opens
+    /// directly in its creation transaction.
+    /// Success also confirms that [`ReplicationEventListener`] accepted the empty
+    /// [`ReplicationEvent::DataChanged`] with [`DataChangeLineage::GroupIntroduced`]
+    /// and the group's initial read position.
     /// The listener must process the introduction as specified by
     /// [`ReplicationEvent::DataChanged`], including applying its position to the application's
     /// stored [`ApplicationReadToken`] before publishing the first changes.
@@ -1744,8 +1843,18 @@ pub trait ReplicationApi: Send + Sync {
     /// dispatch. [`ApiError::ReplyLost`] leaves the outcome unknown without a group ID.
     /// [`CreateGroupFailure::status`] reports what is known when creation returns an operation
     /// failure. The application must reload and reconcile from the store after a lost reply or
-    /// uncertain commit before deciding whether to create again. If the listener failed, recover
-    /// the application view for the existing group. A new request creates a different group.
+    /// uncertain creation commit before deciding whether to create again. If the group has
+    /// committed, use its ID to inspect the existing group or recover its application view.
+    /// A new creation request allocates a different group.
+    ///
+    /// The observer receives the first postcommit failure. Only the runtime can resume
+    /// distribution. It retries transient failures at a fixed delay controlled by
+    /// `flotsync.replication.runtime.group-distribution.retry-delay` (60 seconds by default).
+    /// After a permanent failure, correct the reported cause and restart the runtime to resume
+    /// the stored work. If the group opens after a retry in the same session, the runtime still
+    /// sends the listener its introduction. For groups recovered after restart, application
+    /// reconciliation supplies the application view at startup and subsequent opening updates
+    /// the runtime lifecycle.
     fn create_group(&self, req: CreateGroupRequest) -> FutureResult<GroupId, CreateGroupError>;
 
     /// Submit a membership replacement for an existing replication group.

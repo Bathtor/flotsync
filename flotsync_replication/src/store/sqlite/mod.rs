@@ -113,7 +113,7 @@ use sqlx::{
     Sqlite,
     SqliteConnection,
     SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{
     collections::HashMap,
@@ -175,6 +175,9 @@ impl SqliteReplicationStoreProvisioner {
 
     /// Create one new disk-backed `SQLite` store provisioner.
     ///
+    /// The store uses write-ahead logging. The database's parent must allow SQLite to create
+    /// the adjacent `-wal` and `-shm` files.
+    ///
     /// # Errors
     ///
     /// See `StoreError` for failure conditions.
@@ -186,26 +189,18 @@ impl SqliteReplicationStoreProvisioner {
             .open(&path)
             .with_context(|_| CreateDatabaseFileSnafu { path: path.clone() })?;
         drop(reserved_file);
-        let connect_options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        Self::from_connect_options(connect_options).await
+        Self::from_connect_options(Self::file_connect_options(path)).await
     }
 
     /// Open one existing disk-backed `SQLite` store provisioner.
+    ///
+    /// Uses the same write-ahead log and sidecar files as [`Self::create_file`].
     ///
     /// # Errors
     ///
     /// See `StoreError` for failure conditions.
     pub async fn open_file(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let connect_options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        Self::from_connect_options(connect_options).await
+        Self::from_connect_options(Self::file_connect_options(path)).await
     }
 
     /// Close every SQLite connection before releasing this provisioner.
@@ -235,6 +230,17 @@ impl SqliteReplicationStoreProvisioner {
             local_member,
             pool: self.pool,
         })
+    }
+
+    /// Configure concurrent startup writes while application reconciliation holds a read snapshot.
+    fn file_connect_options(path: impl AsRef<Path>) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
     }
 
     /// Build a provisioner from fully configured `SQLite` connection options.

@@ -69,7 +69,10 @@ fn creation_dispatch_reconstructs_original_setup_after_sqlite_reopen() {
             Some("Our group".to_owned()),
             Some("Welcome".to_owned()),
         );
-        let original = PreparedGroupDispatch::creation(invitation.clone(), setup).unwrap();
+        let PreparedCreationDispatch {
+            dispatch: original,
+            invitation,
+        } = PreparedGroupDispatch::creation(invitation, setup).unwrap();
         let mut transaction = store.begin_transaction().await.unwrap();
         transaction
             .ensure_replication_group_material(material)
@@ -563,7 +566,10 @@ fn singleton_dispatch_has_no_recipients_and_rejects_mismatched_target_records() 
             None,
             None,
         );
-        let dispatch = PreparedGroupDispatch::creation(invitation.clone(), setup).unwrap();
+        let PreparedCreationDispatch {
+            dispatch,
+            invitation,
+        } = PreparedGroupDispatch::creation(invitation, setup).unwrap();
         assert_eq!(dispatch.submissions().count(), 0);
 
         let wrong_id = ReplicationGroupMaterialRecord {

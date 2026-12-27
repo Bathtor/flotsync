@@ -69,6 +69,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub(crate) mod controlled_test_delivery;
+
 const TEST_RECIPIENT_ACK_TIMEOUT: Duration = Duration::from_millis(50);
 /// Observation window used by negative ack tests to catch accidental async
 /// state transitions without sleeping a fixed one-shot delay.

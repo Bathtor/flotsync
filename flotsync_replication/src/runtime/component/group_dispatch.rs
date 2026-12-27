@@ -35,7 +35,7 @@ use flotsync_core::{GroupId, MemberIdentity, MemberIndex, membership::GroupMembe
 use flotsync_messages::proto::EncodeProto;
 use roaring::RoaringBitmap;
 use snafu::{Location, prelude::*};
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 use uuid::Uuid;
 
 /// Build one group-scoped submission with a new reliable message identifier.
@@ -73,21 +73,36 @@ pub(in crate::runtime) struct PreparedGroupDispatch {
 }
 
 impl PreparedGroupDispatch {
-    /// Encode the shared creation invitation.
+    /// Return the group being distributed, which may differ from an envelope's authority scope.
+    pub(super) fn target_group_id(&self) -> GroupId {
+        self.target_group_id
+    }
+
+    /// Encode the shared invitation and return it for local storage.
     ///
     /// The caller must put the local initiator first in the member order.
     pub(super) fn creation(
         invitation: GroupInvitation,
         group_setup: Arc<GroupSetupMessage>,
-    ) -> Result<Self, RuntimeMessageError> {
+    ) -> Result<PreparedCreationDispatch, RuntimeMessageError> {
         let target_group_id = invitation.group_id;
         let members = invitation.proposed_members.clone();
-        let message = GroupInvitationMessage::try_new(invitation, group_setup)?;
-        Ok(Self {
+        let invitation_message = GroupInvitationMessage::try_new(invitation, group_setup)?;
+        let message = RuntimeMessage::GroupInvitation(invitation_message);
+        let invitation_payload = message.encode_proto_to_bytes();
+        let RuntimeMessage::GroupInvitation(invitation_message) = message else {
+            unreachable!("the encoded message is a group invitation");
+        };
+        let (invitation, _) = invitation_message.into_parts();
+        let dispatch = Self {
             target_group_id,
             members,
-            invitation_payload: RuntimeMessage::GroupInvitation(message).encode_proto_to_bytes(),
+            invitation_payload,
             replacement: None,
+        };
+        Ok(PreparedCreationDispatch {
+            dispatch,
+            invitation,
         })
     }
 
@@ -108,7 +123,10 @@ impl PreparedGroupDispatch {
             proposal.group_name.clone(),
             proposal.message.clone(),
         );
-        let invitation_dispatch = Self::creation(invitation, Arc::clone(&group_setup))?;
+        let PreparedCreationDispatch {
+            dispatch: invitation_dispatch,
+            ..
+        } = Self::creation(invitation, Arc::clone(&group_setup))?;
         let mut added_member_indices = RoaringBitmap::new();
         for (index, member) in invitation_dispatch.members.iter().enumerate().skip(1) {
             if !predecessor_members.contains(member) {
@@ -161,13 +179,6 @@ impl PreparedGroupDispatch {
     /// The caller must load a consistent view, release its read transaction, and
     /// check that the target still requires distribution before calling this method.
     /// Returns an error if the work kind, group records or recovered security do not match.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Startup recovery in flotsync-p13.4 will use this entry point."
-        )
-    )]
     pub(in crate::runtime) async fn reconstruct_distribution(
         security: &DeliverySecurity,
         max_inline_public_key_bundles: usize,
@@ -192,6 +203,7 @@ impl PreparedGroupDispatch {
                 )
                 .await?;
                 Self::creation(invitation, group_setup)
+                    .map(|prepared| prepared.dispatch)
                     .context(recovery_error::BuildMessageSnafu { group_id })
             }
             PendingGroupDistribution::Replacement(proposal) => {
@@ -303,6 +315,26 @@ impl PreparedGroupDispatch {
     }
 }
 
+impl fmt::Debug for PreparedGroupDispatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedGroupDispatch")
+            .field("target_group_id", &self.target_group_id)
+            .field("member_count", &self.members.len())
+            .field("invitation_payload_len", &self.invitation_payload.len())
+            .field("replacement", &self.replacement)
+            .finish()
+    }
+}
+
+/// Holds the original invitation and its prepared distribution.
+pub(super) struct PreparedCreationDispatch {
+    /// This creates a submission for each remote recipient when iterated.
+    pub(super) dispatch: PreparedGroupDispatch,
+    /// This is the original invitation to store for later distribution.
+    pub(super) invitation: GroupInvitation,
+}
+
 /// Holds the original proposal and the payloads and recipient classification for its dispatch.
 pub(super) struct PreparedReplacementDispatch {
     /// This creates a submission for each remote recipient when iterated.
@@ -396,6 +428,17 @@ struct ReplacementDispatch {
     proposal_payload: Bytes,
     /// These are the canonical indices of added remote members who receive invitations.
     added_member_indices: RoaringBitmap,
+}
+
+impl fmt::Debug for ReplacementDispatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReplacementDispatch")
+            .field("predecessor_group_id", &self.predecessor_group_id)
+            .field("proposal_payload_len", &self.proposal_payload.len())
+            .field("added_member_count", &self.added_member_indices.len())
+            .finish()
+    }
 }
 
 #[cfg(test)]

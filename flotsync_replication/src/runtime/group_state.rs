@@ -82,6 +82,15 @@ impl RuntimeGroupStateSnapshot {
         self.groups.insert(group_id, group);
         Ok(())
     }
+
+    /// Keep a stored opening out of view until distribution reconciliation completes.
+    pub(super) fn defer_distribution_opening(&mut self, group_id: &GroupId) {
+        if let Some(group) = self.groups.get_mut(group_id)
+            && group.lifecycle == ReplicationGroupLifecycle::Open
+        {
+            group.lifecycle = ReplicationGroupLifecycle::Distributing;
+        }
+    }
 }
 
 impl GroupMemberships for RuntimeGroupStateSnapshot {

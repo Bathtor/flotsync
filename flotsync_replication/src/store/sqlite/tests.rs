@@ -1017,14 +1017,6 @@ fn reliable_delivery_metadata_pages_keep_one_read_view() {
     ));
     let provisioner = wait_for_store_future(SqliteReplicationStoreProvisioner::create_file(&path))
         .expect("file provisioner should build");
-    wait_for_store_future(async {
-        let mut connection = provisioner.pool.connections.acquire().await?;
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(&mut *connection)
-            .await?;
-        Ok::<_, sqlx::Error>(())
-    })
-    .expect("file store should allow concurrent readers and writers");
     wait_for_store_future(provision_local_identity(
         &provisioner,
         local_member(),

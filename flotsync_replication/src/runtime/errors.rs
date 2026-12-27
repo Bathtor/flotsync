@@ -450,6 +450,49 @@ impl IntoError<CreateGroupFailure> for GroupCreationInstallContext {
     }
 }
 
+/// Report an opening failure for a group that already committed.
+pub(super) struct GroupDistributionOpeningContext {
+    /// Identifies the committed group whose opening failed or could not be confirmed.
+    pub(super) group_id: GroupId,
+}
+
+impl IntoError<CreateGroupFailure> for GroupDistributionOpeningContext {
+    type Source = GroupInstallError;
+
+    fn into_error(self, source: GroupInstallError) -> CreateGroupFailure {
+        use create_group_failure::{
+            OpeningCommitUncertainSnafu,
+            OpeningInstallationSnafu,
+            OpeningStoreAccessSnafu,
+        };
+
+        match source {
+            GroupInstallError::StoreGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!(
+                    "Store access failed while opening group {group_id} at {location}: {source}"
+                );
+                OpeningStoreAccessSnafu { group_id }.into_error(source)
+            }
+            GroupInstallError::CommitGroup {
+                group_id,
+                source,
+                location,
+            } => {
+                log::warn!("Commit failed while opening group {group_id} at {location}: {source}");
+                OpeningCommitUncertainSnafu { group_id }.into_error(source)
+            }
+            source => OpeningInstallationSnafu {
+                group_id: self.group_id,
+            }
+            .into_error(source.into()),
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub(crate) enum GroupInstallError {
@@ -457,6 +500,18 @@ pub(crate) enum GroupInstallError {
     ConflictingExistingGroup { group_id: GroupId },
     #[snafu(display("Persisted group registry contains duplicate group {group_id}."))]
     DuplicateStoredGroup { group_id: GroupId },
+    /// The store omitted the active group the runtime expected to install in its live state.
+    #[snafu(display("The active group records omit installed group {group_id}."))]
+    MissingInstalledGroup {
+        /// Identifies the active group expected to be present.
+        group_id: GroupId,
+    },
+    /// The stored group or its setup work did not match the expected distribution checkpoint.
+    #[snafu(display("The store has an unexpected distribution checkpoint for group {group_id}."))]
+    InconsistentDistribution {
+        /// Identifies the target of the distribution.
+        group_id: GroupId,
+    },
     #[snafu(display("Group members do not include the local member {local_member}."))]
     InstallMissingLocalMember { local_member: MemberIdentity },
     #[snafu(display(
@@ -514,7 +569,8 @@ pub(crate) enum GroupInstallError {
     #[snafu(display("Test group {group_id} security material could not be prepared: {source}"))]
     TestGroupSecurity {
         group_id: GroupId,
-        source: DeliverySecurityError,
+        #[snafu(source(from(DeliverySecurityError, Box::new)))]
+        source: Box<DeliverySecurityError>,
     },
 }
 
@@ -528,6 +584,8 @@ impl ErrorClassificationSource for GroupInstallError {
             Self::TestGroupSecurity { source, .. } => source.error_classification(),
             Self::ConflictingExistingGroup { .. }
             | Self::DuplicateStoredGroup { .. }
+            | Self::MissingInstalledGroup { .. }
+            | Self::InconsistentDistribution { .. }
             | Self::InstallMissingLocalMember { .. }
             | Self::InvalidPersistedMembers { .. }
             | Self::PersistedLocalMemberIndexMismatch { .. }

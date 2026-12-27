@@ -2,7 +2,14 @@
 
 use super::{OutboundState, ReliableDeliverySubmit};
 use crate::{
-    api::{ErrorClassificationSource as _, StoreError},
+    api::{
+        ErrorClass,
+        ErrorClassification,
+        ErrorClassificationSource,
+        ErrorResolution,
+        ErrorScope,
+        StoreError,
+    },
     delivery::{
         contracts::{
             ReliableDeliveryBatchId,
@@ -144,6 +151,8 @@ pub enum ReliableDeliveryBatchError {
     Seal {
         /// Preserves the sealing failure and any underlying store cause.
         source: Box<dyn std::error::Error + Send + Sync>,
+        /// Preserves the sealing source's classification when it supplies one.
+        source_classification: Option<ErrorClassification>,
         /// Records whether the sealing failure permits a retry.
         retryable: bool,
         /// Identifies where sealing was attempted.
@@ -203,6 +212,73 @@ pub enum ReliableDeliveryBatchError {
         /// Identifies where the request was submitted.
         location: Location,
     },
+}
+
+impl ErrorClassificationSource for ReliableDeliveryBatchError {
+    fn error_classification(&self) -> Option<ErrorClassification> {
+        let operation = ErrorClassification::UNKNOWN.with_scope(ErrorScope::Operation);
+        match self {
+            Self::Stale { .. } => Some(
+                operation
+                    .with_class(ErrorClass::ConflictingState)
+                    .with_resolution(ErrorResolution::Retry),
+            ),
+            Self::Exhausted { .. } => Some(
+                operation
+                    .with_scope(ErrorScope::Runtime)
+                    .with_class(ErrorClass::ResourceExhaustion)
+                    .with_resolution(ErrorResolution::Recreate),
+            ),
+            Self::Duplicate { .. } => Some(
+                operation
+                    .with_class(ErrorClass::Contract)
+                    .with_resolution(ErrorResolution::FixBug),
+            ),
+            Self::Seal {
+                retryable,
+                source_classification,
+                ..
+            } => {
+                let classification = source_classification.unwrap_or(operation);
+                let resolution = if *retryable {
+                    ErrorResolution::Retry
+                } else {
+                    classification.resolution
+                };
+                Some(classification.with_resolution(resolution))
+            }
+            Self::Store { source, .. } => source.error_classification(),
+            Self::NotPublished { source, .. } => publish_store_error(source).error_classification(),
+            Self::Cleanup {
+                source, cleanup, ..
+            } => {
+                let original = source.error_classification();
+                if original.is_some_and(super::store_failure_can_retry_later) {
+                    cleanup.error_classification()
+                } else {
+                    original
+                }
+            }
+            Self::Unresolved { source, .. } => Some(
+                publish_store_error(&source.source)
+                    .classification()
+                    .with_resolution(ErrorResolution::Reconcile),
+            ),
+            Self::ReplyLost { .. } => Some(
+                operation
+                    .with_class(ErrorClass::Unavailable)
+                    .with_resolution(ErrorResolution::Reconcile),
+            ),
+        }
+    }
+}
+
+/// Return the classified store cause of a failed publication.
+fn publish_store_error(error: &ReliableDeliveryPublishError) -> &StoreError {
+    match error {
+        ReliableDeliveryPublishError::NotCommitted { source, .. }
+        | ReliableDeliveryPublishError::CommitUncertain { source, .. } => source,
+    }
 }
 
 /// Preserves both the uncertain commit and the failed attempt to establish its outcome.
@@ -401,8 +477,12 @@ async fn write_stage(
     let work = match sealed {
         Ok(work) => work,
         Err(error) => {
-            let retryable = super::sealing_can_retry(&error, error.error_classification());
-            return Err(error).boxed().context(SealSnafu { retryable });
+            let source_classification = error.error_classification();
+            let retryable = super::sealing_can_retry(&error, source_classification);
+            return Err(error).boxed().context(SealSnafu {
+                source_classification,
+                retryable,
+            });
         }
     };
     let metadata = work.metadata.clone();
