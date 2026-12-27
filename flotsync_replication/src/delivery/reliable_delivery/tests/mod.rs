@@ -59,6 +59,7 @@ use flotsync_utils::kompact_testing::{PortTesterComponent, PortTestingExt, PortT
 use futures_util::{pin_mut, task::noop_waker_ref};
 use snafu::ResultExt as _;
 use std::{
+    assert_matches,
     cell::Cell,
     collections::{BTreeSet, HashSet},
     future::Future as _,
@@ -70,6 +71,16 @@ use std::{
 };
 
 pub(crate) mod controlled_test_delivery;
+
+/// Seal a submission with production encoding for tests that operate directly on the store.
+pub(crate) async fn seal_test_submission(
+    security: &DeliverySecurity,
+    submit: ReliableDeliverySubmit,
+) -> StoredReliableDeliveryWork {
+    OutboundState::seal_submission(security, submit, SystemTime::now())
+        .await
+        .expect("test submission should seal")
+}
 
 const TEST_RECIPIENT_ACK_TIMEOUT: Duration = Duration::from_millis(50);
 /// Observation window used by negative ack tests to catch accidental async
@@ -2391,26 +2402,50 @@ fn seal_failure_invalidates_the_batch() {
     let (sender, store) = batch_sender(&alice);
     let id = MessageId(Uuid::from_u128(523));
     let first = reliable_submit(alice.clone(), bob, id, b"single stage");
-    let batch = sender.stage_first(first.clone());
     let invalid = reliable_submit(
         alice.clone(),
         alice,
         MessageId(Uuid::from_u128(524)),
         b"self send",
     );
-    assert!(matches!(
+    let correlation_id = Uuid::from_u128(821);
+    sender.request_stage_first(invalid.clone(), correlation_id, &sender);
+    assert_matches!(
+        sender.wait_for_stage_result(correlation_id),
+        Err(ReliableDeliveryBatchError::Seal {
+            retryable: false,
+            ..
+        })
+    );
+    assert_eq!(store.batch_discards(), 1);
+    assert_eq!(
+        wait_for_test_reply(store.load_reliable_delivery_work_metadata()).unwrap(),
+        []
+    );
+
+    let batch = sender.stage_first(first.clone());
+    assert_matches!(
         wait_for_test_reply(batch.stage(invalid)),
         Err(ReliableDeliveryBatchError::Seal {
             retryable: false,
             ..
         })
-    ));
-    assert_eq!(store.batch_discards(), 1);
-    assert!(matches!(
+    );
+    assert_eq!(store.batch_discards(), 2);
+    assert_matches!(
         wait_for_test_reply(batch.publish()),
         Err(ReliableDeliveryBatchError::Stale { .. })
-    ));
-    wait_for_test_reply(sender.stage_first(first).discard()).unwrap();
+    );
+    assert_eq!(
+        wait_for_test_reply(store.load_reliable_delivery_work_metadata()).unwrap(),
+        []
+    );
+    wait_for_test_reply(sender.stage_first(first).publish()).unwrap();
+    let [published] = wait_for_test_reply(store.load_reliable_delivery_work_metadata())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(published.message_id, id);
 }
 
 #[test]

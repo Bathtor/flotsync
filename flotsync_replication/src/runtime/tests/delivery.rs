@@ -310,24 +310,7 @@ fn observed_summary_finishes_read_before_admitting_update_batch() {
     wait_for_test_reply(reply)
         .expect("runtime should answer the batch")
         .expect("summary read must finish before the batch opens its writes");
-    fixture.listener.wait_for_data_change_count(2);
-    assert_eq!(
-        fixture.listener.captured_data_changes(),
-        vec![
-            CapturedDataChange {
-                rows: vec![CapturedRowChange::Upsert {
-                    row_id: row_id.clone(),
-                    title: "first".to_owned()
-                }]
-            },
-            CapturedDataChange {
-                rows: vec![CapturedRowChange::Upsert {
-                    row_id,
-                    title: "second".to_owned()
-                }]
-            },
-        ]
-    );
+    assert_consecutive_title_changes(&fixture.listener, &row_id);
     assert_eq!(
         group_read_token(fixture.runtime.as_ref(), group_id)
             .version()
@@ -776,23 +759,23 @@ fn distributing_group_ignores_updates_and_catches_up_when_it_opens() {
     .expect("distributing group should permit an application summary from a peer");
     assert_eq!(summary.has_versions, initial_versions);
 
-    // Seed Alice's log and catch-up manager without broadcasting the update on the live path.
+    // Seed Alice's log and catch-up manager without broadcasting either update on the live path.
     let (row_id, update, second) =
         consecutive_title_update_messages(group_id, dataset_id.clone(), 50_705);
     let update_id = update.update_id;
+    let second_id = second.update_id;
     alice_runtime
         .apply_update_batch_for_test(
             alice.clone(),
             UpdateBatchMessage {
                 group_id,
-                updates: vec![update.clone()],
+                updates: vec![update.clone(), second.clone()],
             },
         )
-        .expect("source update should persist");
+        .expect("both source updates should persist");
     bob_runtime
         .apply_update_for_test(alice.clone(), update.clone())
         .expect("individual update should be ignored");
-    let second_id = second.update_id;
     bob_runtime
         .apply_update_batch_for_test(
             alice.clone(),
@@ -820,23 +803,38 @@ fn distributing_group_ignores_updates_and_catches_up_when_it_opens() {
         &members,
         ReplicationGroupLifecycle::Open,
     );
-    listener.wait_for_data_change_count(1);
+    assert_consecutive_title_changes(listener, &row_id);
     assert!(bob_runtime.knows_direct_peer_route_for_test(&alice));
     let persisted = load_persisted_group(bob_store, group_id);
     assert_eq!(
         persisted.version_vector,
-        initial_versions.with_update_applied(update_id)
+        initial_versions
+            .with_update_applied(update_id)
+            .with_update_applied(second_id)
     );
+    for id in [update_id, second_id] {
+        let source = load_persisted_update(alice_fixture.store.as_ref(), group_id, id)
+            .expect("source update should persist");
+        assert!(source.applied_locally);
+        assert_eq!(load_persisted_update(bob_store, group_id, id), Some(source));
+    }
     assert_eq!(
-        listener.captured_data_changes(),
-        vec![CapturedDataChange {
-            rows: vec![CapturedRowChange::Upsert {
-                row_id,
-                title: "first".to_owned()
-            }],
-        }]
+        snapshot_string_field(bob_store, group_id, &dataset_id, &row_id, "title"),
+        "second"
     );
     wait_for_test_reply(bob_runtime.shutdown()).expect("target runtime should shut down");
+}
+
+/// Check that both updates to the same row were reported in version order.
+fn assert_consecutive_title_changes(listener: &ListenerStub, row_id: &RowId) {
+    listener.wait_for_data_change_count(2);
+    let expected = ["first", "second"].map(|title| CapturedDataChange {
+        rows: vec![CapturedRowChange::Upsert {
+            row_id: row_id.clone(),
+            title: title.to_owned(),
+        }],
+    });
+    assert_eq!(listener.captured_data_changes(), expected);
 }
 
 #[test]

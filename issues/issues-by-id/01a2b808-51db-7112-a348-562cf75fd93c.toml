@@ -1,0 +1,13 @@
+id = "01a2b808-51db-7112-a348-562cf75fd93c"
+ref = "flotsync-p2t"
+title = "Fuzz group distribution interruptions and restarts"
+body = "Extend the deterministic simulator suite in flotsync-xrs with reproducible fault schedules for creation and membership replacement. Interrupt staging, acceptance, activation, promotion, confirmation, peer acknowledgement cleanup, opening and listener notification. Exercise repeated restart, partial acknowledgement, concurrent ordinary traffic and network partitions without real sockets. Check no premature sends, no lost obligations, correct recovery of original setup and eventual catch-up. Allow at-least-once delivery. Record replayable seeds and minimise failures. Separate follow-up to flotsync-p13.6."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-27T15:04:42.715831Z"
+updated_at = "2026-12-27T15:04:42.751108Z"
+
+[[links]]
+target = "019f6e9b-9da0-7ac1-adf2-3a79ef3e2a90"
+label = "extends"

@@ -27,7 +27,15 @@ use crate::{
         StoreError,
     },
     codecs::messages::RuntimeMessageDecodeContext,
-    runtime::{ReplicationRuntimeComponent, group_state::RuntimeGroupStateSnapshot},
+    delivery::{
+        contracts::{ReliableDeliveryBatchId, ReliableDeliveryStore, StoredReliableDeliveryWork},
+        reliable_delivery::tests::seal_test_submission,
+    },
+    runtime::{
+        ReplicationRuntimeComponent,
+        component::distribution::recover_group_distribution,
+        group_state::RuntimeGroupStateSnapshot,
+    },
     security_store::SecurityStoreError,
     test_support::{
         load_test_delivery_security,
@@ -42,7 +50,12 @@ use crate::{
 use flotsync_core::versions::VersionVector;
 use flotsync_data_types::{Field, RowValues, Schema};
 use flotsync_messages::proto::DecodeProtoViewWith;
-use std::{collections::HashMap, num::NonZeroUsize, path::Path};
+use std::{
+    assert_matches,
+    collections::{HashMap, HashSet},
+    num::NonZeroUsize,
+    path::Path,
+};
 
 #[test]
 fn creation_dispatch_reconstructs_original_setup_after_sqlite_reopen() {
@@ -220,19 +233,7 @@ fn replacement_dispatch_reconstructs_at_both_sqlite_checkpoints() {
     ));
     wait_for_test_future(async {
         let local = member("initiator");
-        let removed = member("removed");
-        let continuing = member("continuing");
-        let added = member("added");
-        let store = create_store(
-            &path,
-            &local,
-            [removed.clone(), continuing.clone(), added.clone()],
-        )
-        .await;
-        let predecessor_members = [removed, local.clone(), continuing];
-        let successor_members = [local.clone(), added, predecessor_members[2].clone()];
-        let original =
-            stage_test_replacement(&store, &predecessor_members, &successor_members).await;
+        let (store, original) = create_mixed_replacement(&path, &local).await;
         let group_id = original.migration_id.new_group_id;
         let old_group_id = original.migration_id.old_group_id;
         let store = reopen_store(store, &path).await;
@@ -292,6 +293,187 @@ fn replacement_dispatch_reconstructs_at_both_sqlite_checkpoints() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn replacement_distribution_recovers_after_each_delivery_checkpoint() {
+    let path = std::env::temp_dir().join(format!(
+        "flotsync-replacement-distribution-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    wait_for_test_future(async {
+        let local = member("initiator");
+        let (store, original) = create_mixed_replacement(&path, &local).await;
+        let migration_id = original.migration_id;
+        let group_id = migration_id.new_group_id;
+        let key = PendingGroupWorkKey::MigrationProposal { migration_id };
+        let security = load_security(&store, &local).await;
+        let unrelated = ReliableDeliverySubmit {
+            envelope: ReliableMessageEnvelope {
+                header: ReliableMessageHeader {
+                    sender: local.clone(),
+                    recipient: member("removed"),
+                    message_id: MessageId(Uuid::new_v4()),
+                    scope: ReliableMessageScope::DirectMessage,
+                },
+                payload: PlaintextPayload {
+                    bytes: Bytes::from_static(b"unrelated reliable delivery"),
+                },
+            },
+        };
+        let unrelated = seal_test_submission(&security, unrelated).await;
+        store
+            .store_reliable_delivery_work(unrelated.clone())
+            .await
+            .unwrap();
+
+        let abandoned_batch = ReliableDeliveryBatchId(0);
+        let abandoned = stage_submissions(
+            &store,
+            &security,
+            abandoned_batch,
+            original.original_messages.clone(),
+        )
+        .await;
+        make_test_replacement_distributing(&store, migration_id, original.final_versions.clone())
+            .await
+            .unwrap();
+        assert_published_work(&store, &unrelated, &[]).await;
+        drop(security);
+
+        let (mut store, security) = reopen_distribution_store(store, &path, &local).await;
+        assert_eq!(
+            store
+                .discard_reliable_delivery_batch(abandoned_batch)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_published_work(&store, &unrelated, &[]).await;
+        let mut used_ids: HashSet<_> = abandoned
+            .iter()
+            .map(|work| work.metadata.message_id)
+            .collect();
+        let recovered = original
+            .recover_submissions(&store, &security, key, &mut used_ids)
+            .await;
+        let publication_batch = ReliableDeliveryBatchId(1);
+        let published = stage_submissions(&store, &security, publication_batch, recovered).await;
+        store
+            .publish_reliable_delivery_batch(publication_batch, 2)
+            .await
+            .unwrap();
+        drop(security);
+
+        // Lose the publication confirmation, then restart with both, one, and neither
+        // envelope awaiting acknowledgement. Each restart still needs the original setup.
+        let mut outstanding = published.as_slice();
+        for expected_count in [2, 1, 0] {
+            let (reopened, security) = reopen_distribution_store(store, &path, &local).await;
+            store = reopened;
+            assert_eq!(outstanding.len(), expected_count);
+            original
+                .recover_submissions(&store, &security, key, &mut used_ids)
+                .await;
+            assert_published_work(&store, &unrelated, outstanding).await;
+            if let [acknowledged, remaining @ ..] = outstanding {
+                let removed = store
+                    .remove_reliable_delivery_work(acknowledged.metadata.message_id)
+                    .await
+                    .unwrap();
+                assert!(removed);
+                outstanding = remaining;
+            }
+        }
+
+        let mut write = store.begin_transaction().await.unwrap();
+        write
+            .complete_pending_group_distribution(key)
+            .await
+            .unwrap();
+        write.commit().await.unwrap();
+        let (store, security) = reopen_distribution_store(store, &path, &local).await;
+        assert_matches!(
+            recover_group_distribution(store.as_ref(), &security, 3, group_id, Some(key))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_published_work(&store, &unrelated, &[]).await;
+        store.close().await.unwrap();
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Reopen the store, discard abandoned staging and reload the delivery security.
+async fn reopen_distribution_store(
+    store: Arc<SqliteReplicationStore>,
+    path: &Path,
+    local: &MemberIdentity,
+) -> (Arc<SqliteReplicationStore>, DeliverySecurity) {
+    let store = reopen_store(store, path).await;
+    store
+        .discard_all_unpublished_reliable_delivery_work()
+        .await
+        .unwrap();
+    let security = load_security(&store, local).await;
+    (store, security)
+}
+
+/// Stage the sealed submissions and return the exact persisted values for later comparison.
+async fn stage_submissions(
+    store: &SqliteReplicationStore,
+    security: &DeliverySecurity,
+    batch: ReliableDeliveryBatchId,
+    submissions: Vec<ReliableDeliverySubmit>,
+) -> Vec<StoredReliableDeliveryWork> {
+    let mut work = Vec::with_capacity(submissions.len());
+    for submission in submissions {
+        let sealed = seal_test_submission(security, submission).await;
+        store
+            .stage_reliable_delivery_work(batch, sealed.clone())
+            .await
+            .unwrap();
+        work.push(sealed);
+    }
+    work
+}
+
+/// Check every live envelope and its metadata against the originally published values.
+async fn assert_published_work(
+    store: &SqliteReplicationStore,
+    unrelated: &StoredReliableDeliveryWork,
+    outstanding: &[StoredReliableDeliveryWork],
+) {
+    let metadata = store.load_reliable_delivery_work_metadata().await.unwrap();
+    assert_eq!(metadata.len(), outstanding.len() + 1);
+    for work in std::iter::once(unrelated).chain(outstanding) {
+        let stored = store
+            .load_reliable_delivery_work(work.metadata.message_id)
+            .await
+            .unwrap();
+        assert_eq!(stored.as_ref(), Some(work));
+    }
+}
+
+/// Create a replacement with an added, removed and continuing remote member.
+async fn create_mixed_replacement(
+    path: &Path,
+    local: &MemberIdentity,
+) -> (Arc<SqliteReplicationStore>, OriginalReplacement) {
+    let removed = member("removed");
+    let continuing = member("continuing");
+    let added = member("added");
+    let store = create_store(
+        path,
+        local,
+        [removed.clone(), continuing.clone(), added.clone()],
+    )
+    .await;
+    let predecessor = [removed, local.clone(), continuing.clone()];
+    let successor = [local.clone(), added, continuing];
+    let original = stage_test_replacement(&store, &predecessor, &successor).await;
+    (store, original)
+}
+
 /// Prepare the original mixed dispatch and persist accepted replacement work.
 async fn stage_test_replacement(
     store: &Arc<SqliteReplicationStore>,
@@ -303,7 +485,7 @@ async fn stage_test_replacement(
         old_group_id: GroupId::new_random(),
         new_group_id: GroupId::new_random(),
     };
-    let (group_schema, initial_snapshot) = inline_snapshot();
+    let (group_schema, initial_snapshot) = inline_snapshot(129);
     let (mut predecessor, _) = prepare_setup(
         &security,
         migration_id.old_group_id,
@@ -336,12 +518,14 @@ async fn stage_test_replacement(
     let PreparedReplacementDispatch { dispatch, proposal } =
         PreparedGroupDispatch::replacement(proposal, setup, &predecessor_members).unwrap();
     let original_messages: Vec<_> = dispatch.submissions().collect();
+    let final_versions = proposal.final_versions.clone();
     assert_mixed_replacement(&original_messages, &proposal, successor_members);
     store_accepted_replacement(store, predecessor, successor, proposal)
         .await
         .unwrap();
     OriginalReplacement {
         migration_id,
+        final_versions,
         original_keys,
         original_messages,
     }
@@ -455,9 +639,11 @@ async fn make_test_replacement_distributing(
     write.commit().await
 }
 
-/// Holds the original transport inputs to compare with both recovered checkpoints.
+/// Holds the original replacement inputs for activation and dispatch recovery checks.
 struct OriginalReplacement {
     migration_id: MigrationId,
+    /// Supplies the predecessor cut recorded when closing the predecessor.
+    final_versions: VersionVector,
     original_keys: Vec<MemberKeyId>,
     original_messages: Vec<ReliableDeliverySubmit>,
 }
@@ -466,9 +652,38 @@ impl OriginalReplacement {
     fn assert_recovered(&self, recovered: &PreparedGroupDispatch, inline: bool) {
         assert_eq!(recovered.target_group_id, self.migration_id.new_group_id);
         let submissions: Vec<_> = recovered.submissions().collect();
+        self.assert_submissions(&submissions, inline);
+    }
+
+    /// Recover the original setup and record its submission IDs to check later attempts.
+    async fn recover_submissions(
+        &self,
+        store: &SqliteReplicationStore,
+        security: &DeliverySecurity,
+        expected_key: PendingGroupWorkKey,
+        used_ids: &mut HashSet<MessageId>,
+    ) -> Vec<ReliableDeliverySubmit> {
+        let group_id = self.migration_id.new_group_id;
+        let (key, recovered) =
+            recover_group_distribution(store, security, 3, group_id, Some(expected_key))
+                .await
+                .unwrap()
+                .expect("the replacement still needs distribution");
+        assert_eq!(key, expected_key);
+        assert_eq!(recovered.target_group_id, group_id);
+        let submissions: Vec<_> = recovered.submissions().collect();
+        self.assert_submissions(&submissions, true);
+        for submission in &submissions {
+            assert!(used_ids.insert(submission.envelope.header.message_id));
+        }
+        submissions
+    }
+
+    /// Check the original content, expecting inline keys if `inline` is true and fingerprints otherwise.
+    fn assert_submissions(&self, submissions: &[ReliableDeliverySubmit], inline: bool) {
         assert_equivalent(
             &self.original_messages,
-            &submissions,
+            submissions,
             &self.original_keys,
             inline,
         );
@@ -588,7 +803,7 @@ fn singleton_dispatch_has_no_recipients_and_rejects_mismatched_target_records() 
             ..material.clone()
         };
         let wrong_schema = ReplicationGroupMaterialRecord {
-            group_schema: inline_snapshot().0,
+            group_schema: inline_snapshot(1).0,
             ..material
         };
         let reconstruct = async |record: &ReplicationGroupMaterialRecord| {
@@ -706,23 +921,25 @@ fn decode(submission: &ReliableDeliverySubmit) -> RuntimeMessage {
     .unwrap()
 }
 
-fn inline_snapshot() -> (GroupSchema, InitialSnapshot) {
+fn inline_snapshot(row_count: u128) -> (GroupSchema, InitialSnapshot) {
     let dataset_id: DatasetId = "docs".parse().unwrap();
     let schema = Schema::from_fields([Field::linear_string("title")]);
-    let row = RowValues::try_from_fields(
-        &schema,
-        HashMap::from([("title".to_owned(), "Snapshot row".into())]),
-    )
-    .unwrap();
+    let mut rows = Vec::new();
+    for row_number in 1..=row_count {
+        let title = format!("Snapshot row {row_number}");
+        let row = RowValues::try_from_fields(
+            &schema,
+            HashMap::from([("title".to_owned(), title.into())]),
+        )
+        .unwrap();
+        rows.push(InitialValueRow {
+            row_key: RowKey(Uuid::from_u128(row_number)),
+            row,
+        });
+    }
     let group_schema = GroupSchema::new(HashMap::from([(dataset_id.clone(), schema.into())]));
     let initial_snapshot = InitialSnapshot::Inline(InitialGroupValueRows {
-        datasets: vec![InitialDatasetValueRows {
-            dataset_id,
-            rows: vec![InitialValueRow {
-                row_key: RowKey(Uuid::new_v4()),
-                row,
-            }],
-        }],
+        datasets: vec![InitialDatasetValueRows { dataset_id, rows }],
     });
     (group_schema, initial_snapshot)
 }

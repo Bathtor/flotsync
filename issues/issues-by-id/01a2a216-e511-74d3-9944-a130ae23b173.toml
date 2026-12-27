@@ -62,8 +62,8 @@ T5. flotsync-p13.5 — Membership replacement, local activation recovery and inc
 T6. flotsync-p13.6 — Cross-component interruption and restart matrix, 300–500 LOC. Depends on T4/T5. Include focused tests in each earlier slice.
 
 Total estimate is 2,510–3,940 LOC. Agree the detailed plan for each child before implementation."""
-status = "in-progress"
-status_reason = "plan agreed"
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 2
 assignee = "codex"
@@ -76,7 +76,8 @@ children = [
     "01a2ad1b-bab1-7561-9b56-f36c12ad4563",
 ]
 created_at = "2026-12-23T08:48:59.153599Z"
-updated_at = "2026-12-26T12:02:46.323298Z"
+updated_at = "2026-12-27T15:15:20.056481Z"
+closed_at = "2026-12-27T15:15:20.056481Z"
 
 [[links]]
 target = "01a20920-3ffe-79f1-aa1d-a2969769aa9f"
@@ -85,3 +86,9 @@ label = "discovered from"
 [[links]]
 target = "019f0542-b0cc-70a2-9d97-5aa133ae5801"
 label = "follows"
+
+[[comments]]
+id = "01a2b812-0b78-7723-a95c-8679ebf976d5"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T15:15:20.056481Z"

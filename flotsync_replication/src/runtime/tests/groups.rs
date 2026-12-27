@@ -795,13 +795,19 @@ fn create_group_resumes_original_distribution_after_sqlite_reopen() {
     ));
     let alice = alice_member();
     let bob = bob_member();
+    let carol = carol_member();
     let raw_store = wait_for_test_reply(async {
         let provisioner = SqliteReplicationStoreProvisioner::create_file(&path)
             .await
             .unwrap();
-        provision_shared_test_identity(app_probe_id(), &provisioner, &alice, [bob.clone()])
-            .await
-            .unwrap();
+        provision_shared_test_identity(
+            app_probe_id(),
+            &provisioner,
+            &alice,
+            [bob.clone(), carol.clone()],
+        )
+        .await
+        .unwrap();
         Arc::new(provisioner.into_replication_store().await.unwrap())
     });
     let store = Arc::new(FailingStore::new(raw_store.clone()));
@@ -811,6 +817,17 @@ fn create_group_resumes_original_distribution_after_sqlite_reopen() {
         store.clone(),
         listener.clone(),
     ));
+    let existing_group_id = wait_for_test_reply(runtime.create_group(CreateGroupRequest {
+        members: vec![alice.clone(), carol.clone()],
+        ..Default::default()
+    }))
+    .expect("the existing group should open with an offline recipient");
+    let [existing_id] = store.batch_stage_requests().try_into().unwrap();
+    let existing_work = wait_for_test_reply(store.load_reliable_delivery_work(existing_id))
+        .unwrap()
+        .expect("the existing invitation should be published");
+    assert_eq!(existing_work.metadata.recipient, carol);
+
     store.fail_next_batch_publication(STORE_UNKNOWN.with_resolution(ErrorResolution::Repair));
     store.fail_next_batch_discard(STORE_UNKNOWN.with_resolution(ErrorResolution::Repair));
     let name = "Persistent creation".to_owned();
@@ -827,8 +844,9 @@ fn create_group_resumes_original_distribution_after_sqlite_reopen() {
     let GroupCreationStatus::Distributing { group_id } = failure.status() else {
         panic!("the permanent failure should leave the group distributing");
     };
+    assert_ne!(existing_group_id, group_id);
     let distributing = load_persisted_group(store.as_ref(), group_id);
-    let [failed_id] = store.batch_stage_requests().try_into().unwrap();
+    let [_, failed_id] = store.batch_stage_requests().try_into().unwrap();
     let expected_work = PendingGroupDistribution::Creation(GroupInvitation::new_creation(
         group_id,
         vec![alice, bob.clone()],
@@ -841,7 +859,13 @@ fn create_group_resumes_original_distribution_after_sqlite_reopen() {
         load_group_distribution(store.as_ref(), group_id),
         Some(expected_work.clone())
     );
-    assert_eq!(listener.captured_data_changes(), []);
+    let read_tokens = listener.captured_data_change_read_tokens();
+    assert_eq!(read_tokens.len(), 1);
+    assert_eq!(read_tokens[0].group_id(), existing_group_id);
+    assert_eq!(
+        listener.captured_data_change_lineages(),
+        [DataChangeLineage::GroupIntroduced]
+    );
     wait_for_test_reply(runtime.shutdown()).unwrap();
     drop(runtime);
     drop(store);
@@ -886,12 +910,35 @@ fn create_group_resumes_original_distribution_after_sqlite_reopen() {
     assert_eq!(opened.security_material, distributing.security_material);
     assert_eq!(opened.version_vector, distributing.version_vector);
     assert_eq!(load_group_distribution(store.as_ref(), group_id), None);
-    assert_eq!(listener.captured_data_changes(), []);
+    assert_eq!(opened.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_live_group_lifecycle(
+        &runtime,
+        existing_group_id,
+        &ReplicationGroupLifecycle::Open,
+    );
+    assert_eq!(
+        load_persisted_group(store.as_ref(), existing_group_id).lifecycle,
+        ReplicationGroupLifecycle::Open
+    );
+    assert_eq!(
+        load_group_distribution(store.as_ref(), existing_group_id),
+        None
+    );
     let metadata = wait_for_test_reply(store.load_reliable_delivery_work_metadata()).unwrap();
-    assert_eq!(metadata.len(), 1);
-    assert_ne!(metadata[0].message_id, failed_id);
-    assert_eq!(metadata[0].recipient, bob);
+    assert_eq!(metadata.len(), 2);
+    let recovered_id = metadata
+        .iter()
+        .find(|work| work.recipient == bob)
+        .expect("recovery should publish the pending invitation")
+        .message_id;
+    assert_ne!(recovered_id, failed_id);
+    assert_eq!(
+        wait_for_test_reply(store.load_reliable_delivery_work(existing_id)).unwrap(),
+        Some(existing_work)
+    );
     wait_for_test_reply(runtime.shutdown()).unwrap();
+    assert_eq!(store.batch_stage_requests(), [recovered_id]);
+    assert_eq!(listener.captured_data_change_read_tokens(), []);
     drop(runtime);
     drop(store);
     wait_for_test_reply(reopened.close()).unwrap();
@@ -922,6 +969,11 @@ fn create_group_invites_before_listener_reply_and_reports_created_on_rejection()
     let group_id = initial_token.group_id();
     let persisted = load_persisted_group(alice.store.as_ref(), group_id);
     assert_eq!(initial_token.version(), &persisted.version_vector);
+    assert_eq!(persisted.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(
+        load_group_distribution(alice.store.as_ref(), group_id),
+        None
+    );
     let groups = alice
         .runtime
         .group_state()
@@ -2486,7 +2538,7 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
     let (initial_snapshot, expected_rows, first_row_key) =
         batched_activation_snapshot(group_id, &dataset_id);
     let store = sqlite_store(alice_member.clone());
-    let members = vec![alice_member.clone(), bob_member.clone()];
+    let members = vec![bob_member.clone(), alice_member.clone()];
     let member_count = NonZeroUsize::new(members.len()).expect("group should have members");
     let mut unrelated_versions = VersionVector::initial(member_count);
     unrelated_versions.increment_at(0);
@@ -2494,7 +2546,7 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
         store.as_ref(),
         ReplicationGroupRecord {
             group_id: unrelated_group_id,
-            member_keys: test_group_member_keys(members.clone()),
+            member_keys: test_group_member_keys([alice_member, bob_member]),
             local_member_index: MemberIndex::new(0),
             group_schema: docs_group_schema(),
             version_vector: unrelated_versions.clone(),
@@ -2510,7 +2562,7 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
         ReplicationGroupRecord {
             group_id,
             member_keys: test_group_member_keys(members.clone()),
-            local_member_index: MemberIndex::new(0),
+            local_member_index: MemberIndex::new(1),
             group_schema: docs_group_schema(),
             version_vector: VersionVector::initial(member_count),
             lifecycle: ReplicationGroupLifecycle::Open,
@@ -2530,7 +2582,8 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
         )),
     );
     let listener = Arc::new(ListenerStub::default());
-    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
+    let observed_store = Arc::new(FailingStore::new(store.clone()));
+    let builder = runtime_builder(app_alice_id(), observed_store.clone(), listener.clone());
     let runtime = load_runtime(builder);
 
     listener.wait_for_data_change_count(1);
@@ -2567,11 +2620,9 @@ fn runtime_resumes_pending_group_activation_with_bounded_batches_and_group_read_
     );
     assert!(load_pending_group_activations(store.as_ref()).is_empty());
     assert!(load_group_material(store.as_ref(), group_id).is_some());
-    assert_eq!(
-        load_persisted_group(store.as_ref(), group_id).group_id,
-        group_id
-    );
+    assert_remote_activation_open(&runtime, store.as_ref(), group_id);
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+    assert_eq!(observed_store.batch_stage_requests(), []);
 }
 
 #[test]
@@ -2622,7 +2673,8 @@ fn runtime_resumes_pending_migration_proposal_activation() {
         }),
     );
     let listener = Arc::new(ListenerStub::default());
-    let builder = runtime_builder(app_alice_id(), store.clone(), listener.clone());
+    let observed_store = Arc::new(FailingStore::new(store.clone()));
+    let builder = runtime_builder(app_alice_id(), observed_store.clone(), listener.clone());
     let runtime = load_runtime(builder);
 
     listener.wait_for_data_change_count(1);
@@ -2645,10 +2697,7 @@ fn runtime_resumes_pending_migration_proposal_activation() {
     );
     assert!(listener.take_pending_group_events().is_empty());
     assert!(load_pending_group_activations(store.as_ref()).is_empty());
-    assert_eq!(
-        load_persisted_group(store.as_ref(), migration_id.new_group_id).group_id,
-        migration_id.new_group_id
-    );
+    assert_remote_activation_open(&runtime, store.as_ref(), migration_id.new_group_id);
     assert!(matches!(
         load_persisted_group(store.as_ref(), migration_id.old_group_id).lifecycle,
         ReplicationGroupLifecycle::Closed {
@@ -2657,6 +2706,20 @@ fn runtime_resumes_pending_migration_proposal_activation() {
         } if successor_group_id == migration_id.new_group_id
     ));
     wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+    assert_eq!(observed_store.batch_stage_requests(), []);
+}
+
+/// Check that a setup authored by another member opens without outgoing work.
+fn assert_remote_activation_open(
+    runtime: &ReplicationRuntime,
+    store: &impl ReplicationStore,
+    group_id: GroupId,
+) {
+    let activated = load_persisted_group(store, group_id);
+    assert_eq!(activated.local_member_index, MemberIndex::new(1));
+    assert_eq!(activated.lifecycle, ReplicationGroupLifecycle::Open);
+    assert_eq!(load_group_distribution(store, group_id), None);
+    assert_live_group_lifecycle(runtime, group_id, &ReplicationGroupLifecycle::Open);
 }
 
 #[test]
