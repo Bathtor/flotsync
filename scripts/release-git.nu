@@ -2,6 +2,7 @@
 
 const main_ref = 'refs/heads/main'
 const release_ref = 'refs/heads/release'
+const rehearsal_ref = 'refs/flotsync/verified-rehearsal'
 
 # Run Git without rewriting the caller's index during read-only operations.
 def git-result [args: list<string>]: nothing -> record {
@@ -158,6 +159,51 @@ def release-start [mode: string, head: string]: nothing -> record {
     }
 }
 
+# Record the identity explicitly because reflog traversal can report the ref's
+# current commit alongside an entry written for a different commit.
+def rehearsal-message [revision: string]: nothing -> string {
+    $"FlotSync release rehearsal passed for ($revision)"
+}
+
+# Return the verified commit for these exact inputs, or null when the local
+# record is missing, invalid or stale. A candidate-shaped commit alone does
+# not prove that the rehearsal tested it.
+def verified-rehearsal [start: record] {
+    let ref = (git-result [rev-parse --verify --quiet $rehearsal_ref])
+    if $ref.exit_code == 1 {
+        return null
+    }
+    if $ref.exit_code != 0 {
+        warn-rehearsal 'resolve ref' $ref
+        return null
+    }
+    let symbolic = (git-result [symbolic-ref --quiet $rehearsal_ref])
+    if $symbolic.exit_code not-in [0 1] {
+        warn-rehearsal 'inspect ref type' $symbolic
+    }
+    if $symbolic.exit_code == 1 {
+        let revision = ($ref.stdout | str trim)
+        let log = (git-result [reflog show -1 --format=%gs $rehearsal_ref])
+        if $log.exit_code != 0 {
+            warn-rehearsal 'read verification reflog' $log
+        }
+        if $log.exit_code == 0 and ($log.stdout | str trim) == (rehearsal-message $revision) {
+            let info = (try { candidate-info $revision } catch {|failure|
+                print --stderr $"Ignoring saved rehearsal ($revision): ($failure.msg)"
+                null
+            })
+            if $info != null and $info.source == $start.source and $info.previous == $start.previous {
+                $revision
+            }
+        }
+    }
+}
+
+# Explain a Git lookup failure before preparation falls back to a full build.
+def warn-rehearsal [operation: string, result: record] {
+    print --stderr $"Ignoring ($rehearsal_ref): could not ($operation) \(Git exit ($result.exit_code)\). ($result.stderr | str trim)"
+}
+
 # Remove only this invocation's worktree, including failed transformations.
 def remove-worktree [worktree: path] {
     let registrations = (git-output [worktree list --porcelain -z] | split row (char nul))
@@ -166,8 +212,9 @@ def remove-worktree [worktree: path] {
     }
 }
 
-# Call action from a temporary detached worktree. The context gives the source
-# commit, previous release commit (if any), starting revision, and scratch paths.
+# Prepare from a matching rehearsal when possible. Otherwise call action in a
+# detached worktree with the source, previous release, starting revision and
+# scratch paths. For dry-run, action must return the successfully verified commit.
 # The caller's branch and index stay untouched. Action output and errors propagate.
 export def with-release-worktree [mode: string, action: closure] {
     # Git environment overrides could direct later commands to the caller's index
@@ -181,6 +228,12 @@ export def with-release-worktree [mode: string, action: closure] {
     require-clean
     let head = (git-output [rev-parse --verify HEAD] | str trim)
     let start = (release-start $mode $head)
+    let rehearsed = if $mode == 'prepare' { verified-rehearsal $start }
+    if $rehearsed != null {
+        push-candidate $start $rehearsed (release-version $rehearsed)
+        print $"Prepared ($rehearsed) from the verified rehearsal."
+        return
+    }
     let temp = (mktemp -d -t flotsync-release.XXXXXXXX | path expand)
     let worktree = ($temp | path join workspace)
     let context = ($start | merge {mode: $mode, temp: $temp, worktree: $worktree})
@@ -188,7 +241,11 @@ export def with-release-worktree [mode: string, action: closure] {
         git-output --options [-c core.hooksPath=/dev/null] [worktree add --detach $worktree $context.revision] | ignore
         let output = (do {
             cd $worktree
-            do $action $context
+            let result = (do $action $context)
+            if $mode == 'dry-run' {
+                require-candidate $context $result
+            }
+            $result
         })
         {output: $output}
     } catch {|failure| {failure: $failure} })
@@ -209,7 +266,13 @@ export def with-release-worktree [mode: string, action: closure] {
     if $outcome.failure? != null {
         error make $outcome.failure.raw
     }
-    $outcome.output
+    if $mode == 'dry-run' {
+        let message = (rehearsal-message $outcome.output)
+        git-output-with-identity [update-ref --no-deref --create-reflog -m $message $rehearsal_ref $outcome.output] | ignore
+        print $"Saved verified rehearsal ($outcome.output)."
+    } else {
+        $outcome.output
+    }
 }
 
 # Reject operations outside the action's worktree or when its HEAD names a branch.
@@ -247,11 +310,12 @@ def candidate-paths [packages: list<string>]: nothing -> list<string> {
     $paths
 }
 
-# Use configured Git identity when available. Fresh CI checkouts may have none.
-def write-commit [args: list<string>]: nothing -> string {
+# Use configured Git identity for commits and reflog entries when available.
+# Fresh CI checkouts may have none.
+def git-output-with-identity [args: list<string>]: nothing -> string {
     let author = (git-result [var GIT_AUTHOR_IDENT])
     let committer = (git-result [var GIT_COMMITTER_IDENT])
-    let commit = if $author.exit_code == 0 and $committer.exit_code == 0 {
+    if $author.exit_code == 0 and $committer.exit_code == 0 {
         git-output $args
     } else {
         with-env {
@@ -263,7 +327,6 @@ def write-commit [args: list<string>]: nothing -> string {
             git-output $args
         }
     }
-    $commit | str trim
 }
 
 # Commit transformed release files with the previous release as the first parent
@@ -282,9 +345,9 @@ export def commit-candidate [context: record]: nothing -> string {
     git-output --options [--literal-pathspecs] [add -- ...$paths] | ignore
     let tree = (git-output [write-tree] | str trim)
     let previous = if $context.previous == null { [] } else { [-p $context.previous] }
-    let candidate = (write-commit [
+    let candidate = (git-output-with-identity [
         commit-tree $tree --no-gpg-sign ...$previous -p $context.source -m (candidate-message $context.source)
-    ])
+    ] | str trim)
     git-output [reset --soft $candidate] | ignore
     require-clean
     $candidate
@@ -312,20 +375,35 @@ def release-tag [revision: string, version: string]: nothing -> record {
     { ref: $ref, exists: ($remote != null) }
 }
 
-# Advance origin/release after the caller has verified the clean candidate.
-# Recheck the branch tips immediately before a normal fast-forward push.
-export def promote-candidate [context: record, candidate: string, version: string] {
+# Require the selected source and previous release as the clean candidate's parents.
+def require-candidate [context: record, candidate: string] {
     require-worktree $context
     require-clean
     let info = (candidate-info $candidate)
-    if $context.mode != 'prepare' or (local-commit HEAD) != $candidate or $info.source != $context.source or $info.previous != $context.previous {
-        error make {msg: 'Promotion requires the candidate produced during this preparation.'}
+    let head = (local-commit HEAD)
+    if $head != $candidate or $info.source != $context.source or $info.previous != $context.previous {
+        error make {msg: $"Candidate ($candidate) must match worktree HEAD ($head), source ($context.source) and previous release ($context.previous | default 'none'). Its parents indicate source ($info.source) and previous release ($info.previous | default 'none')."}
     }
+}
+
+# Advance origin/release only from the expected tip, including an absent tip.
+# The candidate's first parent is the expected tip when one exists.
+def push-candidate [context: record, candidate: string, version: string] {
     release-tag $candidate $version | ignore
     if (remote-object $main_ref) != $context.source or (remote-object $release_ref) != $context.previous {
         error make {msg: 'Origin changed during preparation. Start again from the current main and release tips.'}
     }
-    git-output [push --no-follow-tags origin $"($candidate):($release_ref)"] | ignore
+    let expected = ($context.previous | default '')
+    git-output [push --no-follow-tags $"--force-with-lease=($release_ref):($expected)" origin $"($candidate):($release_ref)"] | ignore
+}
+
+# Advance origin/release after the caller has verified the clean candidate.
+export def promote-candidate [context: record, candidate: string, version: string] {
+    if $context.mode != 'prepare' {
+        error make {msg: 'Promotion requires preparation mode.'}
+    }
+    require-candidate $context $candidate
+    push-candidate $context $candidate $version
 }
 
 # Require that origin still advertises this candidate before publishing or tagging.

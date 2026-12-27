@@ -2,14 +2,16 @@
 
 Run these commands from the root of a clean checkout. You need Nushell, Git,
 Rust, Cargo, tar and the native build dependencies. Tests need local socket
-access. Only rehearsal and preparation require Buf.
+access. Building a new release candidate requires Buf.
 
 ## 1. Rehearse locally
 
 `nu scripts/publish.nu --dry-run`
 
-On success, all ten packaged libraries build and their tests pass.
-Nothing is pushed or published.
+On success, all ten packaged libraries build, their library tests pass, and
+the `flotsync_messages` `public_api` integration test passes. The exact verified
+commit is saved locally in `refs/flotsync/verified-rehearsal`. A failed rehearsal
+leaves the previous successful rehearsal available. Nothing is pushed or published.
 
 ## 2. Prepare the release
 
@@ -19,6 +21,12 @@ Run this on `main` at the tip of `origin/main` with permission to push `release`
 
 On success, `origin/release` points to the verified candidate. This step uploads
 nothing to crates.io.
+
+Preparation reuses the saved commit if its verification record matches the
+commit and its source and previous release match the current `origin/main`
+and `origin/release`. Otherwise preparation builds and verifies a new candidate.
+To delete the ref and its verification reflog, run
+`git update-ref --no-deref -d refs/flotsync/verified-rehearsal`.
 
 If preparation reports an incomplete previous release, finish publishing that
 release before preparing another one.
@@ -45,6 +53,10 @@ checksum differs, investigate the registry entry before retrying.
 
 ## Optional inspection
 
-Check out the prepared commit and run `nu scripts/publish.nu --verify` to
-repeat verification without Buf. Add `--export-to archives` to `--verify` or
-`--dry-run` to keep the verified `.crate` files. The folder must not exist yet.
+Use a checkout with full Git history. Verification checks the local
+`origin/main` ref when present and falls back to local `main` only when
+`origin/main` is absent. The selected ref's history must contain the release
+source. Check out the prepared commit and run
+`nu scripts/publish.nu --verify` to repeat verification without Buf. Add
+`--export-to archives` to `--verify` or `--dry-run` to keep the verified `.crate`
+files. The folder must not exist yet.

@@ -4,7 +4,7 @@ use release-packages.nu [release-versions release-plan release-outcomes publish-
 # Rehearse, prepare, verify or publish the FlotSync library release.
 def main [
     --dry-run  # Verify a release candidate locally (the default).
-    --prepare  # Verify a release candidate and push it to the release branch.
+    --prepare  # Push a verified candidate to the release branch, verifying a new one if needed.
     --verify  # Verify the checked-out prepared revision without generating protobuf code.
     --publish  # Publish the prepared revision to crates.io and tag it.
     --export-to: path  # Copy verified dry-run or verify archives to a new folder.
@@ -44,7 +44,7 @@ def export-destination [mode: string, requested: any] {
 def release [context: record, destination: any] {
     let versions = (release-versions (workspace-packages))
     mut outcomes = (release-outcomes $versions 'archive verification not completed')
-    let failure = (try {
+    let result = (try {
         let creating_candidate = ($context.mode in ['dry-run' prepare])
         if $creating_candidate {
             print $"Preparing ($context.source)"
@@ -85,12 +85,15 @@ def release [context: record, destination: any] {
             }
             _ => { print $"Local verification passed for ($revision)." }
         }
-        null
-    } catch {|err| $err })
+        { revision: $revision }
+    } catch {|err| { failure: $err } })
 
     print ($outcomes | table --expand)
-    if $failure != null {
-        error make $failure.raw
+    if $result.failure? != null {
+        error make $result.failure.raw
+    }
+    if $context.mode == 'dry-run' {
+        $result.revision
     }
 }
 
