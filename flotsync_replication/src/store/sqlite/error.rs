@@ -30,6 +30,8 @@ pub(super) enum SqliteOperation {
     Connect,
     /// Acquire one pooled connection.
     AcquireConnection,
+    /// Configure the database file's journal mode.
+    ConfigureJournalMode,
     /// Begin an explicit read or write transaction.
     BeginTransaction,
     /// Execute or fetch one SQL statement.
@@ -48,6 +50,7 @@ impl SqliteOperation {
         match self {
             Self::Connect => "connection",
             Self::AcquireConnection => "connection acquisition",
+            Self::ConfigureJournalMode => "journal mode configuration",
             Self::BeginTransaction => "transaction begin",
             Self::ExecuteQuery => "query execution",
             Self::CommitTransaction => "transaction commit",
@@ -64,7 +67,7 @@ impl SqliteOperation {
                 ErrorScope::Transaction
             }
             Self::ExecuteQuery => ErrorScope::Operation,
-            Self::InitialiseSchema => ErrorScope::Store,
+            Self::ConfigureJournalMode | Self::InitialiseSchema => ErrorScope::Store,
         }
     }
 }
@@ -79,7 +82,7 @@ pub(super) enum SqliteStoreError {
         /// Original `SQLx` failure, including any SQLite extended result code.
         source: sqlx::Error,
     },
-    /// `SQLx` failed during an explicit connection or transaction phase.
+    /// `SQLx` failed during connection management, store initialisation, or a transaction phase.
     #[snafu(display("SQLite {} failed: {source}", operation.description()))]
     SqlxPhase {
         /// Phase that determines the smallest safe recovery scope.
@@ -102,6 +105,12 @@ pub(super) enum SqliteStoreError {
         path: PathBuf,
         /// Original filesystem failure.
         source: std::io::Error,
+    },
+    /// SQLite reported a different journal mode when asked to enable WAL.
+    #[snafu(display("SQLite reported journal mode '{journal_mode}' after requesting WAL."))]
+    UnexpectedJournalMode {
+        /// Records the journal mode SQLite returned after the WAL request.
+        journal_mode: String,
     },
     /// A SQLite store operation was requested after orderly closure started.
     #[snafu(display("The SQLite replication store is closed."))]
@@ -378,6 +387,11 @@ pub(super) const SQLX_CONNECT_SNAFU: SqlxPhaseSnafu<SqliteOperation> = SqlxPhase
 pub(super) const SQLX_ACQUIRE_CONNECTION_SNAFU: SqlxPhaseSnafu<SqliteOperation> = SqlxPhaseSnafu {
     operation: SqliteOperation::AcquireConnection,
 };
+/// Identifies failures that occur while configuring the database file's journal mode.
+pub(super) const SQLX_CONFIGURE_JOURNAL_MODE_SNAFU: SqlxPhaseSnafu<SqliteOperation> =
+    SqlxPhaseSnafu {
+        operation: SqliteOperation::ConfigureJournalMode,
+    };
 /// `SQLx` context for beginning an explicit transaction.
 pub(super) const SQLX_BEGIN_TRANSACTION_SNAFU: SqlxPhaseSnafu<SqliteOperation> = SqlxPhaseSnafu {
     operation: SqliteOperation::BeginTransaction,
@@ -402,9 +416,9 @@ impl SqliteStoreError {
         match self {
             Self::Sqlx { source } => classify_sqlx(SqliteOperation::ExecuteQuery, source),
             Self::SqlxPhase { operation, source } => classify_sqlx(*operation, source),
-            Self::ParseSqliteUrl { .. } | Self::MissingLocalMemberIdentity => {
-                configuration(ErrorScope::Store)
-            }
+            Self::ParseSqliteUrl { .. }
+            | Self::UnexpectedJournalMode { .. }
+            | Self::MissingLocalMemberIdentity => configuration(ErrorScope::Store),
             Self::CreateDatabaseFile { source, .. } => classify_create_file_error(source),
             Self::Closed => STORE_UNKNOWN
                 .with_scope(ErrorScope::Connection)
