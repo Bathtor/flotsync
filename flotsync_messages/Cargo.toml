@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_messages"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Protobuf bindings and wire format conversions for FlotSync"
 
@@ -13,6 +13,9 @@ workspace = true
 [package.repository]
 workspace = true
 
+[package.readme]
+workspace = true
+
 [dependencies]
 buffa = "0.9"
 
@@ -21,20 +24,20 @@ workspace = true
 
 [dependencies.flotsync_core]
 path = "../flotsync_core"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_data_types]
 path = "../flotsync_data_types"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
 default-features = false
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.futures-util]
 workspace = true
@@ -60,7 +63,7 @@ criterion = "0.8"
 [dev-dependencies.flotsync_data_types]
 path = "../flotsync_data_types"
 features = ["test-support"]
-version = "0.0.1"
+version = "0.0.2"
 
 [[bench]]
 name = "history_snapshot_formats"

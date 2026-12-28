@@ -1,0 +1,18 @@
+id = "01a2b8c0-6794-7833-8d4b-c98ec9a295f7"
+ref = "flotsync-bza"
+title = "Share the project README across published FlotSync crates"
+body = "Define the README in workspace package metadata and inherit it in all ten libraries in PUBLISH_ORDER. Remove their individual README files. Use GitHub links that also work from crates.io. Keep crate descriptions and versions unchanged. Check the packaged READMEs at the next release, with no publication for this change."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+created_at = "2026-12-27T18:25:46.900915Z"
+updated_at = "2026-12-27T18:30:05.723224Z"
+closed_at = "2026-12-27T18:30:05.723224Z"
+
+[[comments]]
+id = "01a2b8c4-5a9b-7d90-ba17-0f1d20e95d49"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-27T18:30:05.723224Z"

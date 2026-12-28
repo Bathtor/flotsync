@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_udpour"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Multipart UDP datagrams for FlotSync"
 
@@ -13,6 +13,9 @@ workspace = true
 [package.repository]
 workspace = true
 
+[package.readme]
+workspace = true
+
 [dependencies]
 crc32c = "0.6"
 
@@ -21,12 +24,12 @@ workspace = true
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
 features = ["kompact-runtime"]
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.kompact]
 workspace = true

@@ -1,0 +1,35 @@
+id = "01a2bd67-c078-7e51-9b47-05eff30e7f82"
+ref = "flotsync-txl"
+title = "Investigate SQLITE_BUSY on first connection to a fresh replication store"
+body = """
+MaintainRS observed a fresh SQLite database fail to open with FlotSync 0.0.1 and SQLx 0.9.1 on aarch64-linux. See maintain-rs-l1t and https://github.com/Bathtor/maintain-rs/actions/runs/52322471787/job/161820461283 at bce3c9f. The test namespaces_and_independent_stores_select_independent_secrets initialises two independent stores sequentially in separate temporary directories with a shared mock secret provider. The first is still open when the second calls SqliteReplicationStoreProvisioner::create_file. The second returned SqlxPhase Connect, SQLite code 5 (database is locked), classified ConcurrentAccess / Retry, before schema initialisation. This may also affect first-time production provisioning.
+
+Investigate flotsync_replication/src/store/sqlite/mod.rs, especially file_connect_options and from_connect_options. The pool requests WAL, min_connections(1), max_connections(8), no idle timeout and no maximum lifetime. SQLx starts background minimum connection maintenance alongside foreground pool initialisation. Concurrent WAL setup on a new file is a hypothesis, not a confirmed cause.
+
+Agreed plan. Remove WAL from per-connection options. On file creation and reopening, request WAL once on the acquired pooled connection before schema initialisation and check the returned mode. Explain the SQLx startup race in a comment. Preserve shared-memory behaviour, pool settings, create-new semantics, connection-local settings and reporting of real contention. Use existing tests and local experiments for validation, including independent files and reopening. No permanent regression harness or retries. Review with Sol before handover."""
+status = "closed"
+status_reason = "completed"
+type = "bug"
+priority = 2
+assignee = "codex"
+created_at = "2026-12-28T16:07:03.033Z"
+updated_at = "2026-12-28T16:28:26.85513Z"
+closed_at = "2026-12-28T16:28:26.85513Z"
+
+[[comments]]
+id = "01a2bd6c-4959-7f70-a9cf-037d758c2625"
+author = "codex"
+body = "Investigation on macOS ARM64, SQLx 0.9.1. PoolInner::new_arc starts one-shot minimum maintenance even with both timeouts disabled (pool/inner.rs 520–540). PoolOptions::connect_with also calls try_min_connections then acquire (pool/options.rs 544–557). If maintenance counts a connection before it is idle, acquire can open a second one. Both execute journal_mode=WAL before foreign_keys and synchronous. With system SQLite 3.54.0 and a 5000 ms busy timeout, paired concurrent WAL PRAGMAs on 400 pre-created empty files yielded 10 locked errors in 800 calls. Repeating on those WAL files yielded zero, as did serial pairs on 400 fresh files under parallel load. Existing sqlite_file_store_reopens_with_its_provisioned_identity passed 500/500 runs with eight concurrent processes. This isolates SQLite contention but does not confirm the failing SQLx interleaving or Linux ARM64 incident. Proposed change pending agreement is to use minimum zero for file pools only. connect_with still opens and tests one connection. Preserve minimum one for shared memory, eight maximum, create_new and error handling."
+created_at = "2026-12-28T16:12:00.217558Z"
+
+[[comments]]
+id = "01a2bd78-e6be-7e93-b576-01346b6a14f9"
+author = "codex"
+body = "Implemented the agreed pooled WAL request and verified the returned mode. Sol addressed documentation feedback on the race and failure phases. Review found no outstanding issues. On macOS ARM64 all 82 SQLite unit tests passed, along with 500 independent create/close/reopen runs. Observed four concurrent WAL sidecars in an additional run. A separate SQLite experiment paired synchronous=FULL setup with a single WAL request on each of 500 fresh files. All 500 reported wal and neither connection saw an error. Original SQLx interleaving and Linux ARM64 remain unverified. Changed Rust files pass rustfmt and have no pedantic Clippy warnings. Package fmt check reports an unrelated difference in runtime/host/topology.rs."
+created_at = "2026-12-28T16:25:46.942744Z"
+
+[[comments]]
+id = "01a2bd7b-5767-7662-bc91-71a25d02b521"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-28T16:28:26.85513Z"

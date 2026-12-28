@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_core"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Identifiers, version vectors and ordering primitives for FlotSync"
 
@@ -13,6 +13,9 @@ workspace = true
 [package.repository]
 workspace = true
 
+[package.readme]
+workspace = true
+
 [dependencies]
 regex = "1"
 ahash = "0.8"
@@ -21,7 +24,7 @@ niceware = "1"
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
 default-features = false
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.itertools]
 workspace = true

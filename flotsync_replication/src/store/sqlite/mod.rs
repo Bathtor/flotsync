@@ -113,7 +113,7 @@ use sqlx::{
     Sqlite,
     SqliteConnection,
     SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{
     collections::HashMap,
@@ -170,7 +170,7 @@ impl SqliteReplicationStoreProvisioner {
             })?
             .foreign_keys(true)
             .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        Self::from_connect_options(connect_options).await
+        Self::from_connect_options(connect_options, SqliteStoreBacking::Memory).await
     }
 
     /// Create one new disk-backed `SQLite` store provisioner.
@@ -189,7 +189,7 @@ impl SqliteReplicationStoreProvisioner {
             .open(&path)
             .with_context(|_| CreateDatabaseFileSnafu { path: path.clone() })?;
         drop(reserved_file);
-        Self::from_connect_options(Self::file_connect_options(path)).await
+        Self::open_file(path).await
     }
 
     /// Open one existing disk-backed `SQLite` store provisioner.
@@ -200,7 +200,13 @@ impl SqliteReplicationStoreProvisioner {
     ///
     /// See `StoreError` for failure conditions.
     pub async fn open_file(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::from_connect_options(Self::file_connect_options(path)).await
+        let connect_options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .synchronous(SqliteSynchronous::Full)
+            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        Self::from_connect_options(connect_options, SqliteStoreBacking::File).await
     }
 
     /// Close every SQLite connection before releasing this provisioner.
@@ -232,20 +238,10 @@ impl SqliteReplicationStoreProvisioner {
         })
     }
 
-    /// Configure concurrent startup writes while application reconciliation holds a read snapshot.
-    fn file_connect_options(path: impl AsRef<Path>) -> SqliteConnectOptions {
-        SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Full)
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
-    }
-
-    /// Build a provisioner from fully configured `SQLite` connection options.
+    /// Opens the pool, enables WAL for a database file, and initialises the store schema.
     async fn from_connect_options(
         connect_options: SqliteConnectOptions,
+        backing: SqliteStoreBacking,
     ) -> Result<Self, StoreError> {
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
@@ -260,6 +256,19 @@ impl SqliteReplicationStoreProvisioner {
             .acquire()
             .await
             .context(SQLX_ACQUIRE_CONNECTION_SNAFU)?;
+        if matches!(backing, SqliteStoreBacking::File) {
+            // SQLx 0.9.1 can open connections concurrently during pool startup. Applying
+            // WAL on each connection can return SQLITE_BUSY when they race to change a
+            // fresh file's persistent journal mode (flotsync-txl). Request WAL once here.
+            let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+                .fetch_one(&mut *connection)
+                .await
+                .context(SQLX_CONFIGURE_JOURNAL_MODE_SNAFU)?;
+            ensure!(
+                journal_mode.eq_ignore_ascii_case("wal"),
+                UnexpectedJournalModeSnafu { journal_mode }
+            );
+        }
         initialise_schema(&mut connection).await?;
         drop(connection);
 
@@ -555,6 +564,14 @@ impl Drop for SqliteReplicationStore {
 /// a collision that requires `2^64` intervening allocations.
 fn allocate_sequence_id(sequence: &AtomicU64) -> u64 {
     sequence.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Identifies the storage backing so the store can initialise SQLite accordingly.
+enum SqliteStoreBacking {
+    /// The store lives in a shared in-memory database.
+    Memory,
+    /// The store lives in a database file and requires write-ahead logging.
+    File,
 }
 
 /// Transferable owner of one SQLite connection pool and its orderly-shutdown state.

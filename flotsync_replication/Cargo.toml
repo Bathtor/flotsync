@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_replication"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Application API and runtime for FlotSync replication"
 
@@ -11,6 +11,9 @@ workspace = true
 workspace = true
 
 [package.repository]
+workspace = true
+
+[package.readme]
 workspace = true
 
 [features]
@@ -41,34 +44,34 @@ workspace = true
 
 [dependencies.flotsync_core]
 path = "../flotsync_core"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_data_types]
 path = "../flotsync_data_types"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_discovery]
 path = "../flotsync_discovery"
 default-features = false
 features = ["peer-announcement-via-kompact"]
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_messages]
 path = "../flotsync_messages"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_routes]
 path = "../flotsync_routes"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_security]
 path = "../flotsync_security"
 default-features = false
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
@@ -76,7 +79,7 @@ features = [
     "async-timeouts",
     "kompact-runtime",
 ]
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.futures-util]
 workspace = true
@@ -121,12 +124,12 @@ workspace = true
 [dev-dependencies.flotsync_routes]
 path = "../flotsync_routes"
 features = ["test-support"]
-version = "0.0.1"
+version = "0.0.2"
 
 [dev-dependencies.flotsync_security]
 path = "../flotsync_security"
 features = ["test-support"]
-version = "0.0.1"
+version = "0.0.2"
 
 [dev-dependencies.indoc]
 workspace = true

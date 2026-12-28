@@ -21,6 +21,7 @@ resolver = "3"
 rust-version = "1.96"
 license = "MIT"
 repository = "https://github.com/Bathtor/flotsync"
+readme = "README.md"
 
 [workspace.dependencies]
 ahash = "0.8"

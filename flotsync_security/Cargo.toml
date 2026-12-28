@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_security"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Identity keys, authentication and encryption for FlotSync replication"
 
@@ -11,6 +11,9 @@ workspace = true
 workspace = true
 
 [package.repository]
+workspace = true
+
+[package.readme]
 workspace = true
 
 [features]
@@ -45,15 +48,15 @@ features = ["digest"]
 
 [dependencies.flotsync_core]
 path = "../flotsync_core"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_messages]
 path = "../flotsync_messages"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
-version = "0.0.1"
+version = "0.0.2"
 
 [dependencies.hpke]
 version = "0.15"
