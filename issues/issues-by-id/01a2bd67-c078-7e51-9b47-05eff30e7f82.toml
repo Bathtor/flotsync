@@ -1,0 +1,14 @@
+id = "01a2bd67-c078-7e51-9b47-05eff30e7f82"
+ref = "flotsync-txl"
+title = "Investigate SQLITE_BUSY on first connection to a fresh replication store"
+body = """
+MaintainRS observed a fresh SQLite database fail to open with FlotSync 0.0.1 and SQLx 0.9.1 on aarch64-linux. See maintain-rs-l1t and https://github.com/Bathtor/maintain-rs/actions/runs/52322471787/job/161820461283 at bce3c9f. The test namespaces_and_independent_stores_select_independent_secrets initialises two independent stores sequentially in separate temporary directories with a shared mock secret provider. The first is still open when the second calls SqliteReplicationStoreProvisioner::create_file. The second returned SqlxPhase Connect, SQLite code 5 (database is locked), classified ConcurrentAccess / Retry, before schema initialisation. This may also affect first-time production provisioning.
+
+Investigate flotsync_replication/src/store/sqlite/mod.rs, especially file_connect_options and from_connect_options. The pool requests WAL, min_connections(1), max_connections(8), no idle timeout and no maximum lifetime. SQLx starts background minimum connection maintenance alongside foreground pool initialisation. Concurrent WAL setup on a new file is a hypothesis, not a confirmed cause.
+
+Reproduce with isolated fresh files under load, including Linux ARM64 where possible. Trace initial connections and PRAGMAs, confirm the cause and cover the fix with a regression test. Verify independent creation, closure and reopening without weakening create-new semantics, hiding genuine contention or retrying the whole test suite."""
+status = "open"
+type = "bug"
+priority = 2
+created_at = "2026-12-28T16:07:03.033Z"
+updated_at = "2026-12-28T16:07:03.033Z"
