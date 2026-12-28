@@ -41,11 +41,11 @@ concurrent edits, restarts and group membership changes.
 ## Using FlotSync
 
 Start with [`flotsync_replication`][flotsync_replication], the application API
-and runtime. For the 0.0.1 release, add this dependency to `Cargo.toml`.
+and runtime. For the 0.0.2 release, add this dependency to `Cargo.toml`.
 
 ```toml
 [dependencies]
-flotsync_replication = "0.0.1"
+flotsync_replication = "0.0.2"
 ```
 
 The minimum supported Rust version is 1.96. Published packages include the

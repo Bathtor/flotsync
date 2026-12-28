@@ -1585,14 +1585,14 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flotsync_build_support"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rustversion",
 ]
 
 [[package]]
 name = "flotsync_core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ahash",
  "base64 0.23.1",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_data_types"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ahash",
  "bytes",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_discovery"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.23.1",
  "bitflags",
@@ -1650,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_discovery_cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "clap",
  "flotsync_discovery",
@@ -1660,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_io"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "crossbeam-channel",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_io_examples"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "clap",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_messages"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "buffa",
  "buffa-build",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_replication"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_replication_examples"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "clap",
  "enumset",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_routes"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "borrowize",
  "bytes",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_security"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_udpour"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "flotsync_utils"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-util",
  "hashbrown 0.17.2",
