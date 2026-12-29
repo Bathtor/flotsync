@@ -1,0 +1,31 @@
+id = "01a2c1f5-c4aa-7613-aad9-1fec723d4c8e"
+ref = "flotsync-i0b"
+title = "Limit logging for externally repeatable inbound events"
+body = """
+Audit production Trace logs for events whose frequency is effectively limited under default behaviour. Identify candidates for higher severity and distinguish lifecycle transitions, timers and requests from raw traffic. Check that events which always terminate a component can be diagnosed. Promote UP-1 to UP-6 to Debug. These cover internal summary start, retry, matching response and timeout, the inactive route probe count after a local bind, and stopping peer announcements when advertised routes are empty. Verify replication, routes and discovery tests.
+
+Apply approved LOG-1 to LOG-4 changes. Use Trace for unrestricted per-frame ingress, repeatable reliable delivery envelope and acknowledgement diagnostics including dropped completion handles, repeated conflicting proposals and UDPour acknowledgement and inbound purge events. Preserve the existing messages, fields, control flow and bounded diagnostics. Exclude examples. Verify delivery, conflict and UDPour behaviour with existing tests and check formatting and pedantic Clippy."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+created_at = "2026-12-29T13:20:39.082642Z"
+updated_at = "2026-12-29T13:34:22.117329Z"
+closed_at = "2026-12-29T13:34:22.117329Z"
+
+[[links]]
+target = "01a2c1c1-80c5-7432-9716-e5804c61f2aa"
+label = "discovered from"
+
+[[comments]]
+id = "01a2c1f9-2130-7bf1-b331-6fce91a0476d"
+author = "Codex"
+body = "Reviewed the 91 existing production trace! calls. Recommend Debug for summary start, retry, matching response and timeout, which require local group opening or a new direct connection for a shared group and matching operation state. Also consider Debug for the aggregate probe count after a changed local bind and for stopping announcements on local route withdrawal. Keep raw packet logs at Trace. Per-route lease expiry and full route-set changes can still scale with externally supplied addresses. No additional fatal inbound messages at Trace found. Applied LOG-1 to LOG-4 at 18 sites, examples excluded. All 591 replication and UDPour library tests passed."
+created_at = "2026-12-29T13:24:19.376737Z"
+
+[[comments]]
+id = "01a2c202-53a5-7e63-8a28-aa95a4f29f9e"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-29T13:34:22.117329Z"

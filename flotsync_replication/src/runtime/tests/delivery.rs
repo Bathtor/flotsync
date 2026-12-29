@@ -127,13 +127,32 @@ fn route_reestablishment_repairs_update_missed_while_disconnected() {
     alice_runtime
         .install_group_for_test(group_id, members.clone())
         .expect("alice group should install");
+    let initial_title = "repaired on initial connection";
+    let initial_row_id = seed_first_title_update(
+        alice_runtime,
+        &alice_member,
+        group_id,
+        50_253,
+        initial_title,
+    );
     bob_runtime
         .install_group_for_test(group_id, members)
         .expect("bob group should install");
+    bob_fixture.listener.wait_for_data_change_count(1);
+    let initial_change = CapturedDataChange {
+        rows: vec![CapturedRowChange::Upsert {
+            row_id: initial_row_id,
+            title: initial_title.to_owned(),
+        }],
+    };
+    assert_eq!(
+        bob_fixture.listener.captured_data_changes(),
+        std::slice::from_ref(&initial_change)
+    );
 
     alice_runtime.withdraw_direct_peer_routes_for_test(bob_member.clone());
     bob_runtime.withdraw_direct_peer_routes_for_test(alice_member.clone());
-    let row_id = test_row_id(group_id, dataset_id.clone(), 50_252);
+    let row_id = test_row_id(group_id, dataset_id, 50_252);
     let read_token = group_read_token(alice_runtime.as_ref(), group_id);
     publish_changes(
         alice_runtime.as_ref(),
@@ -145,18 +164,24 @@ fn route_reestablishment_repairs_update_missed_while_disconnected() {
             },
         }],
     );
-    assert!(bob_fixture.listener.captured_data_changes().is_empty());
-
-    publish_direct_peer_routes(alice_runtime, &alice_member, bob_runtime, &bob_member);
-    bob_fixture.listener.wait_for_data_change_count(1);
     assert_eq!(
         bob_fixture.listener.captured_data_changes(),
-        vec![CapturedDataChange {
-            rows: vec![CapturedRowChange::Upsert {
-                row_id,
-                title: "repaired after reconnect".to_owned(),
-            }],
-        }]
+        std::slice::from_ref(&initial_change)
+    );
+
+    publish_direct_peer_routes(alice_runtime, &alice_member, bob_runtime, &bob_member);
+    bob_fixture.listener.wait_for_data_change_count(2);
+    assert_eq!(
+        bob_fixture.listener.captured_data_changes(),
+        [
+            initial_change,
+            CapturedDataChange {
+                rows: vec![CapturedRowChange::Upsert {
+                    row_id,
+                    title: "repaired after reconnect".to_owned(),
+                }],
+            },
+        ]
     );
 }
 
@@ -503,6 +528,110 @@ fn group_invitation_reaches_trusted_member_without_shared_group() {
     .expect("create_group should succeed");
 
     accept_one_creation_invitation(&bob_fixture.listener, group_id, &members);
+}
+
+#[test]
+fn accepting_invitation_catches_up_with_already_reachable_inviter() {
+    assert_invitation_catch_up(true);
+}
+
+#[test]
+fn accepting_invitation_catches_up_when_inviter_becomes_reachable() {
+    assert_invitation_catch_up(false);
+}
+
+/// Checks automatic catch-up with the inviter's route published before or after acceptance.
+fn assert_invitation_catch_up(inviter_reachable_before_acceptance: bool) {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    let (alice, bob) = load_title_runtime_pair_with_trust();
+    let members = vec![alice.local_member.clone(), bob.local_member.clone()];
+    alice.runtime.publish_direct_peer_route_for_test(
+        bob.local_member.clone(),
+        bob.runtime.advertised_loopback_udp_addr_for_test(),
+    );
+    let group_id = wait_for_test_reply(alice.runtime.create_group(CreateGroupRequest {
+        members: members.clone(),
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    }))
+    .expect("inviter should create and distribute the group");
+    let initial_versions = VersionVector::initial(NonZeroUsize::new(2).unwrap());
+    let title = "published before acceptance";
+    let row_id =
+        seed_first_title_update(&alice.runtime, &alice.local_member, group_id, 50_401, title);
+
+    let publish_inviter_route = || {
+        bob.runtime.publish_direct_peer_route_for_test(
+            alice.local_member.clone(),
+            alice.runtime.advertised_loopback_udp_addr_for_test(),
+        );
+    };
+    if inviter_reachable_before_acceptance {
+        publish_inviter_route();
+    }
+    assert_eq!(
+        bob.runtime
+            .knows_direct_peer_route_for_test(&alice.local_member),
+        inviter_reachable_before_acceptance
+    );
+    accept_one_creation_invitation(&bob.listener, group_id, &members);
+    if !inviter_reachable_before_acceptance {
+        assert_eq!(
+            group_read_token(&bob.runtime, group_id).version(),
+            &initial_versions
+        );
+        publish_inviter_route();
+    }
+
+    bob.listener.wait_for_data_change_count(2);
+    assert_eq!(
+        bob.listener.captured_data_changes(),
+        [
+            CapturedDataChange { rows: Vec::new() },
+            CapturedDataChange {
+                rows: vec![CapturedRowChange::Upsert {
+                    row_id,
+                    title: title.to_owned(),
+                }],
+            },
+        ]
+    );
+    assert_eq!(
+        group_read_token(&bob.runtime, group_id).version(),
+        &initial_versions.with_version_at(0, 1)
+    );
+}
+
+/// Seeds the first member's first update in a two-member title group without a live broadcast.
+fn seed_first_title_update(
+    runtime: &ReplicationRuntime,
+    first_member: &MemberIdentity,
+    group_id: GroupId,
+    row_raw: u128,
+    title: &str,
+) -> RowId {
+    let (row_id, update) = title_update_message(
+        group_id,
+        docs_dataset_id(),
+        row_raw,
+        title,
+        UpdateId {
+            node_index: 0,
+            version: 1,
+        },
+        VersionVector::initial(NonZeroUsize::new(2).unwrap()),
+    );
+    runtime
+        .apply_update_batch_for_test(
+            first_member.clone(),
+            UpdateBatchMessage {
+                group_id,
+                updates: vec![update],
+            },
+        )
+        .expect("initial update should persist without a live broadcast");
+    row_id
 }
 
 #[test]

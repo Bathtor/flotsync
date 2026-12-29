@@ -1,0 +1,38 @@
+id = "01a2c1c1-80d9-7b20-b38c-6a851b063d11"
+ref = "flotsync-m41"
+title = "Investigate reliable delivery retries and warnings for pending invitations and outstanding summaries"
+body = """
+MaintainRS Preview recorded 15 warnings in two related delivery scenarios. All affected messages eventually completed or were acknowledged. There was no observed permanent delivery failure.
+
+For group 8658ce72, three recipient acknowledgements timed out. A summary operation still awaiting acknowledgement was resubmitted and rejected as a duplicate three times at roughly 30-second intervals. All three messages were acknowledged by 12:00:33.982 UTC.
+
+For group 741c8341, two incoming summary operations arrived while the invitation was pending. The runtime reported an unknown hosted group and dropped the completion handle nine times across the two operations. The same operation retried about every ten seconds. Both completed shortly after acceptance around 12:14:13.
+
+Check whether the summary and delivery retry schedules overlap unnecessarily. Determine how pending invitations should affect retries and diagnostics. Verify acceptance, decline and unanswered invitations. Preserve reliable delivery, avoid acknowledging unprocessed work and keep genuine failures distinguishable from expected waits.
+
+MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026 UTC. Selected lines with original line numbers, shortened IDs and peripheral fields omitted.
+
+```text
+11212  2026-12-29T11:59:13.949112Z WARN Reliable delivery recipient ack timed out for message_id=msg#613cf76d sender=8179ed2a.c889c071 recipient=fea3149b.31744f6e after 10s; retrying envelope delivery
+11779  2026-12-29T11:59:33.951172Z TRCE Retrying peer summary request, operation: 613cf76d, group: 8658ce72
+11788  2026-12-29T11:59:33.951337Z WARN Reliable delivery rejected duplicate submit for existing msg#613cf76d
+13860  2026-12-29T12:00:33.982249Z DEBG Reliable delivery observed recipient ack for message_id=msg#613cf76d
+33504  2026-12-29T12:13:04.677107Z TRCE Received replication summary request, operation: b0c4dd2f, group: 741c8341
+33510  2026-12-29T12:13:04.677155Z TRCE dropping inbound reliable delivery message msg#b0c4dd2f from fea3149b.31744f6e to 8179ed2a.c889c071 after recoverable error: Inbound update targeted unknown hosted group 741c8341.
+33511  2026-12-29T12:13:04.677163Z WARN Reliable delivery dropped processed wait for message_id=msg#b0c4dd2f because the completion handle was dropped
+33720  2026-12-29T12:13:14.67899Z WARN Reliable delivery dropped processed wait for message_id=msg#b0c4dd2f because the completion handle was dropped
+34805  2026-12-29T12:13:57.495893Z WARN Reliable delivery dropped processed wait for message_id=msg#b2c99086 because the completion handle was dropped
+35540  2026-12-29T12:14:14.681629Z DEBG Reliable delivery observed processed completion for msg#b0c4dd2f
+35643  2026-12-29T12:14:17.458318Z DEBG Reliable delivery observed processed completion for msg#b2c99086
+```"""
+status = "open"
+type = "task"
+priority = 1
+created_at = "2026-12-29T12:23:33.849909Z"
+updated_at = "2026-12-29T13:03:45.694749Z"
+
+[[comments]]
+id = "01a2c1e6-4e1e-7450-b284-04507977341a"
+author = "Codex"
+body = "During flotsync-iyp validation, route_reestablishment_repairs_update_missed_while_disconnected timed out waiting for a listener update with all replication features enabled. Reproduce by publishing both routes, installing both groups open, immediately withdrawing both routes, writing offline and reconnecting. Initial summaries may now be in flight at disconnection. A reconnect while an operation is pending suppresses a second request, and the timeout only marks the operation retryable. Check whether a delayed pre-disconnection response or timeout can leave the offline write undiscovered on a stable route. Verify this ordering deterministically alongside outstanding summary handling, preserving suppression of duplicate in-flight submissions. The exact interleaving in the failing run is unconfirmed."
+created_at = "2026-12-29T13:03:45.694749Z"

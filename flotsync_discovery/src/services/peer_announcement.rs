@@ -602,7 +602,7 @@ impl PeerAnnouncementComponent {
         }
         self.advertised_routes = routes;
         if self.advertised_routes.is_empty() {
-            trace!(
+            debug!(
                 self.log(),
                 "stopping peer announcements because no advertised routes are available"
             );

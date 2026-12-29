@@ -1,0 +1,33 @@
+id = "01a2c1c1-80ec-7783-8f7c-ee8ae069c1fd"
+ref = "flotsync-jpb"
+title = "Investigate repeated reachability changes and summary exchanges on UDP route lease renewal"
+body = """
+During a MaintainRS Preview session the same LAN peer repeatedly became unreachable and reachable again around every 30 seconds. The export contains 34 route lease expirations. In the examples below the gap is about 4–5 ms. Each recovery starts summary requests for shared groups. After the second group was joined, both groups were queried on each transition.
+
+Check whether these transitions are expected during routine lease renewal and how much redundant replication traffic they generate. Compare a continuously responsive peer with a lost peer and a genuine reconnection. Avoid spurious availability changes and redundant summary exchanges while preserving detection of real outages and any required periodic reconciliation.
+
+The transition at 12:14:34 also triggered the first outgoing summary for a newly joined group. Verify initial sync independently before changing renewal behaviour. See maintain-rs-m5t.28.
+
+MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026 UTC. Selected lines with original line numbers, shortened IDs and peripheral fields omitted.
+
+```text
+35004  2026-12-29T12:14:04.077077Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+35005  2026-12-29T12:14:04.077108Z TRCE Peer reachability changed, endpoints: None, reachable: false
+35041  2026-12-29T12:14:04.081244Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+35042  2026-12-29T12:14:04.081256Z TRCE Starting peer synchronisation with a summary request, operation: 1c6993cc, group: 8658ce72
+36145  2026-12-29T12:14:34.081113Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+36146  2026-12-29T12:14:34.081143Z TRCE Peer reachability changed, endpoints: None, reachable: false
+36182  2026-12-29T12:14:34.085736Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+36183  2026-12-29T12:14:34.085748Z TRCE Starting peer synchronisation with a summary request, operation: 5744a60e, group: 8658ce72
+36184  2026-12-29T12:14:34.085753Z TRCE Starting peer synchronisation with a summary request, operation: 5751e435, group: 741c8341
+37179  2026-12-29T12:15:04.085154Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+37180  2026-12-29T12:15:04.085202Z TRCE Peer reachability changed, endpoints: None, reachable: false
+37215  2026-12-29T12:15:04.089782Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+37216  2026-12-29T12:15:04.08979Z TRCE Starting peer synchronisation with a summary request, operation: 798e9f06, group: 8658ce72
+37217  2026-12-29T12:15:04.089796Z TRCE Starting peer synchronisation with a summary request, operation: 47c6a913, group: 741c8341
+```"""
+status = "open"
+type = "task"
+priority = 1
+created_at = "2026-12-29T12:23:33.868368Z"
+updated_at = "2026-12-29T12:47:06.90374Z"

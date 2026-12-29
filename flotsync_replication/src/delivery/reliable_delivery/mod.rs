@@ -746,7 +746,7 @@ impl ReliableDeliveryComponent {
                 self.handle_inbound_recipient_ack(*ack)
             }
             other => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery ignored unsupported inbound frame variant={other:?}"
                 );
@@ -801,11 +801,11 @@ impl ReliableDeliveryComponent {
                         processed,
                     },
                 ));
-            debug!(
+            trace!(
                 async_self.log(),
                 "Reliable delivery waiting for processed completion for {message_id}"
             );
-            debug!(
+            trace!(
                 async_self.log(),
                 "Reliable delivery spawned processed wait task for {message_id}"
             );
@@ -833,20 +833,20 @@ impl ReliableDeliveryComponent {
 
         match state {
             PendingInboundDeliveryState::AwaitingProcessed => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery dropped duplicate inbound envelope message_id={message_id} while awaiting processed completion"
                 );
             }
             PendingInboundDeliveryState::AckPending => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery observed duplicate inbound envelope message_id={message_id} while recipient ack is pending; retrying ack dispatch"
                 );
                 self.try_dispatch_inbound_ack(message_id);
             }
             PendingInboundDeliveryState::AckInFlight => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery dropped duplicate inbound envelope message_id={message_id} while recipient ack is already in flight"
                 );
@@ -875,14 +875,14 @@ impl ReliableDeliveryComponent {
                 )
             })
         else {
-            debug!(
+            trace!(
                 self.log(),
                 "Reliable delivery ignored recipient ack for unknown message_id={}", message_id
             );
             return Handled::OK;
         };
         if ack.header.original_sender != expected_original_sender {
-            warn!(
+            trace!(
                 self.log(),
                 "Reliable delivery dropped recipient ack for message_id={} with wrong original_sender={} expected={}",
                 message_id,
@@ -892,7 +892,7 @@ impl ReliableDeliveryComponent {
             return Handled::OK;
         }
         if ack.header.recipient != expected_recipient {
-            warn!(
+            trace!(
                 self.log(),
                 "Reliable delivery dropped recipient ack for message_id={} with wrong recipient={} expected={}",
                 message_id,
@@ -942,7 +942,7 @@ impl ReliableDeliveryComponent {
     ) {
         match processed_future.await {
             Ok(()) => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery observed processed completion for {message_id}"
                 );
@@ -958,7 +958,7 @@ impl ReliableDeliveryComponent {
                 // A later redelivery can therefore re-surface the item to the
                 // application instead of falsely acknowledging unprocessed
                 // work.
-                warn!(
+                trace!(
                     self.log(),
                     "Reliable delivery dropped processed wait for message_id={message_id} because the completion handle was dropped"
                 );
@@ -1022,7 +1022,7 @@ impl ReliableDeliveryComponent {
         {
             self.dispatch_recipient_ack(message_id, ack, route).await;
         } else {
-            debug!(
+            trace!(
                 self.log(),
                 "Reliable delivery processed message_id={message_id} before observing a direct route back to original sender={original_sender}; recipient ack will retry"
             );

@@ -59,7 +59,7 @@ use uuid::Uuid;
 pub(super) enum SummaryRequestManagerMessage {
     /// Ask one group member for its current group version vector.
     RequestSummary(Ask<SummaryRequest, Result<Summary, SummaryError>>),
-    /// Restart catch-up for a group that has opened after distributing its setup.
+    /// Requests peer summaries after a group opens on installation or after distribution.
     GroupOpened {
         /// Identifies the group whose new lifecycle has been published.
         group_id: GroupId,
@@ -290,7 +290,7 @@ impl SummaryRequestManagerComponent {
             timeout_timer: Some(timeout_timer.clone()),
         };
         if self.internal_summaries.insert_unique(request).is_ok() {
-            trace!(self.log(), "Starting peer synchronisation with a summary request";
+            debug!(self.log(), "Starting peer synchronisation with a summary request";
                 "peer" => %target.peer, "group" => %target.group_id, "operation" => %operation_id);
             self.submit_internal_summary_message(target, operation_id);
             Ok(())
@@ -319,7 +319,7 @@ impl SummaryRequestManagerComponent {
         };
         request.timeout_timer = Some(timeout_timer);
         drop(request);
-        trace!(self.log(), "Retrying peer summary request";
+        debug!(self.log(), "Retrying peer summary request";
             "peer" => %target.peer, "group" => %target.group_id, "operation" => %operation_id);
         self.submit_internal_summary_message(target, operation_id);
         Ok(())
@@ -358,8 +358,7 @@ impl SummaryRequestManagerComponent {
         {
             for peer in group.members() {
                 if self.available_direct_peers.contains(&peer) {
-                    // Distribution precedes the first opening and cannot start internal requests.
-                    // Existing work here can only have started after opening on a route event.
+                    // A route event may already have observed the newly published open group.
                     self.submit_internal_summary_request(&InternalSummaryTarget {
                         group_id,
                         peer,
@@ -467,7 +466,7 @@ impl SummaryRequestManagerComponent {
                 if let Some(timeout_timer) = request.timeout_timer {
                     self.cancel_timer(timeout_timer);
                 }
-                trace!(self.log(), "Received matching peer summary";
+                debug!(self.log(), "Received matching peer summary";
                     "peer" => %summary.responder, "group" => %summary.group_id, "operation" => %correlation_id);
             }
         }
@@ -485,7 +484,7 @@ impl SummaryRequestManagerComponent {
             && request.timeout_timer.as_ref() == Some(expected_timer)
         {
             request.timeout_timer = None;
-            trace!(logger, "Peer summary request timed out and can retry when a route becomes available or the group opens";
+            debug!(logger, "Peer summary request timed out and can retry when a route becomes available or the group opens";
                 "peer" => %request.target.peer, "group" => %request.target.group_id, "operation" => %correlation_id);
         }
         Handled::OK

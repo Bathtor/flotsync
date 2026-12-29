@@ -456,7 +456,7 @@ impl RouteEstablishmentComponent {
                 option_when!(state.should_watch() && !state.has_active_timeout(), *route)
             })
             .collect::<Vec<_>>();
-        trace!(
+        debug!(
             self.log(),
             "route establishment probing {} inactive watched route(s)",
             routes.len()
