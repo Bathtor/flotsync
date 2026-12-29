@@ -1,0 +1,91 @@
+id = "01a2be02-6394-7e32-a2f6-d135866f5672"
+ref = "flotsync-urm1"
+title = "Make replication runtime diagnostics available to embedding applications"
+body = """
+## Use case
+
+MaintainRS is testing synchronisation between two devices on the same local network. The instances appear unable to communicate, but the application logs give no indication of where communication fails. We need to diagnose this from installed release builds without attaching a debugger or launching from a terminal. The downstream task is maintain-rs-m5t.24.
+
+## Requirements
+
+R1. The embedding application must be able to arrange for flotsync runtime logs to be written to files at an application-selected location.
+
+R2. Applications can request Debug and higher without Trace in release builds using runtime_log_filtering. Full investigation of externally controlled events requires explicitly enabling Trace.
+
+R3. Entries must include timestamps, severity, originating component and sufficient identifiers to correlate events concerning the same peer across both devices.
+
+R4. Logging must cover the entire replication runtime lifecycle, including initialisation failures.
+
+## Questions the logs must answer
+
+D1. Which network interfaces are available and selected for discovery? Why were others excluded?
+
+D2. Which addresses and ports are listening? Did any binding fail, and why?
+
+D3. Are peer announcements being sent? On which interfaces and to which destinations? Are sends failing?
+
+D4. Are announcements arriving? From which endpoints? Are they accepted or ignored, and why?
+
+D5. Is a discovered peer recognised as relevant to the local instance? If not, why?
+
+D6. Are introductions attempted, received and accepted? What prevents a route from being established?
+
+D7. Does peer verification succeed? Is required key material missing or being rejected?
+
+D8. When does a peer become reachable or unreachable? Why is connectivity lost? Are retries attempted?
+
+D9. Does synchronisation with a reachable peer begin? Is there outstanding work? Does it complete, stall or fail, and why?
+
+## Constraints
+
+C1. No changes to Kompact are required or expected.
+
+C2. Avoid excessive repetitive logging during normal operation. Prefer existing state changes and direct events. Do not aggregate diagnostics.
+
+C3. Sensitivity tagging and sanitisation are deferred by review decision. See the follow-up comment.
+
+C4. The choice of logging mechanism and internal severity assignments belongs to flotsync.
+
+## Acceptance criterion
+
+Given logs from two instances attempting to synchronise on the same LAN, it should be possible to identify the last successful stage of communication on each device and any locally observable reason why progress stopped.
+
+## Current implementation and review plan
+
+- Use the private Display enum for broadcast exclusions and a shared system snapshot function. Keep discovery behaviour and correlation by transmission ID. Remove log_interfaces and apply AGENTS.md levels consistently to D1–D9. Use Trace for externally controlled events until throttling exists and at most Debug for regular intervals under a minute. Add rate limiting TODOs at malformed announcements and rejected introductions, linked to this issue. No aggregates or reporting state.
+- Disable Kompact defaults across the workspace, preserving use_local_executor. Let slog default to Debug/Info. The additive flotsync_replication feature runtime_log_filtering requests Trace including release. When enabled without explicit logging, apply stdout filters matching Kompact defaults (Trace with debug assertions, Info otherwise). Other dependencies may impose stricter ceilings.
+- Provide ReplicationRuntimeBuilder::logging with RuntimeLogging::default().stdout(level).file(FileLogging::new(path).min_level(level).max_file_size(bytes).max_backup_files(count)). Permit each destination alone and both with independent thresholds. Use rolling-file with positive limits, default 10 MiB and four backups. Append on restart and rotate on the next write after reaching the threshold.
+- Validate and open during load with typed errors before input validation. Use per-runtime asynchronous slog output and KompactConfig::logger with timestamps, component, severity, instance and peer correlation. Flush on failed startup and normal shutdown. Compose outputs with slog::Duplicate and use slog_async::AsyncGuard to join the worker on the blocking pool and release the file for immediate reuse. Keep the existing queue policy. Accept the late logging risk for now.
+- Preserve original errors, propagation and global log:: behaviour. Sensitivity tagging and rate limiting remain separate follow-ups as described in comments. Keep one file-output smoke test only. Check both feature configurations, formatting and pedantic Clippy. Estimated review delta 10–25 LOC for features, 50–100 for API and defaults, 60–120 for severity and TODOs."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "codex"
+created_at = "2026-12-28T18:55:57.332328Z"
+updated_at = "2026-12-29T09:33:46.058143Z"
+closed_at = "2026-12-29T09:33:46.058143Z"
+
+[[comments]]
+id = "01a2be37-bed5-7c70-91b9-47fbbcba537b"
+author = "codex"
+body = "Follow-up from review — revisit sensitivity tagging and the policy for writing diagnostic events to different outputs as a separate design. Consider application and backend error text, Kompact handler failures, private key material and replicated content, and how to preserve typed sources. C3 enforcement is deferred for this change. Existing error formatting may include sensitive information. Aggregate diagnostics belong in a future diagnostics interface."
+created_at = "2026-12-28T19:54:14.101437Z"
+
+[[comments]]
+id = "01a2bea9-2fff-7741-9b3e-1b75572e7ac5"
+author = "codex"
+body = "Manual review C06 and C11 — revisit rate limiting externally triggered logs for malformed peer announcements (peer_announcement_observation.rs) and rejected introductions (route_establishment/component.rs), including the no-publishable-claim path. Review related per-datagram messages as well. Limit log flooding and blocking of component workers without changing protocol handling. This is separate from aggregate diagnostics. Defer implementation."
+created_at = "2026-12-28T21:58:08.639178Z"
+
+[[comments]]
+id = "01a2c11d-958b-7be3-ac2d-8f238f5cae25"
+author = "lkroll"
+body = "Review decision B prioritises file reuse on shutdown. If outstanding requests log after AsyncGuard stops the worker, Kompact’s fused logger may panic. Revisit logger ownership if this occurs."
+created_at = "2026-12-29T09:24:31.243675Z"
+
+[[comments]]
+id = "01a2c126-0cca-7a41-a1e6-1199e3393f86"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-29T09:33:46.058143Z"

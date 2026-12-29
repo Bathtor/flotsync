@@ -136,7 +136,7 @@ impl KeyMaterialDiscoveryComponent {
             return;
         }
         let Some(endpoint) = self.local_endpoint.binding() else {
-            debug!(
+            trace!(
                 self.log(),
                 "key-material discovery cannot request {:?} while local endpoint is unbound", key
             );
@@ -149,7 +149,7 @@ impl KeyMaterialDiscoveryComponent {
         {
             Ok(status) => status,
             Err(error) => {
-                debug!(
+                trace!(
                     self.log(),
                     "key-material discovery could not check key status for {} {}: {}",
                     request.member,
@@ -181,7 +181,7 @@ impl KeyMaterialDiscoveryComponent {
             .send_endpoint_frame(endpoint, target, &frame, "key-bundle lookup request")
             .await
         {
-            debug!(
+            trace!(
                 self.log(),
                 "key-material discovery could not encode key-bundle lookup request for {}: {}",
                 target,
@@ -241,6 +241,8 @@ impl KeyMaterialDiscoveryComponent {
             .is_some_and(|pending| pending.nonce == nonce && pending.timer == *actual_timer)
         {
             self.pending.remove(key);
+            trace!(self.log(), "Discovery key lookup expired without accepted material";
+                "peer" => %key.member, "route" => ?key.route);
         }
         Handled::OK
     }
@@ -271,7 +273,7 @@ impl KeyMaterialDiscoveryComponent {
                 | discovery_proto::discovery_frame::Body::Introduction(_),
             ) => Handled::OK,
             None => {
-                debug!(
+                trace!(
                     self.log(),
                     "ignored key-material discovery endpoint frame from {} without a discovery body",
                     source
@@ -325,14 +327,14 @@ impl KeyMaterialDiscoveryComponent {
         }
         let public_key_bundle = self.credentials.local_discovery_public_key_bundle();
         if public_key_bundle.fingerprint() != request.key_fingerprint {
-            error!(
+            trace!(
                 self.log(),
                 "local discovery key fingerprint did not match local public bundle fingerprint"
             );
             return Handled::OK;
         }
         let Some(endpoint) = self.local_endpoint.binding() else {
-            debug!(
+            trace!(
                 self.log(),
                 "ignored key-bundle lookup request from {} while local endpoint was unbound",
                 source
@@ -350,7 +352,7 @@ impl KeyMaterialDiscoveryComponent {
         let signature = match self.credentials.sign_discovery_payload(&payload) {
             Ok(signature) => signature,
             Err(error) => {
-                error!(
+                trace!(
                     self.log(),
                     "failed to sign key-bundle lookup response for {}: {}", source, error
                 );
@@ -370,7 +372,7 @@ impl KeyMaterialDiscoveryComponent {
             .send_endpoint_frame(endpoint, source, &frame, "key-bundle lookup response")
             .await
         {
-            debug!(
+            trace!(
                 self.log(),
                 "key-material discovery could not encode key-bundle lookup response for {}: {}",
                 source,
@@ -460,12 +462,14 @@ impl KeyMaterialDiscoveryComponent {
             .await
         {
             Ok(()) => {
+                trace!(self.log(), "Verified and stored discovery key material received from peer";
+                    "source" => %source, "peer" => %key.member, "fingerprint" => %key.key_fingerprint);
                 if let Some(pending) = self.pending.remove(&key) {
                     self.cancel_timer(pending.timer);
                 }
             }
             Err(error) => {
-                debug!(
+                trace!(
                     self.log(),
                     "failed to ensure direct discovery key bundle from {}: {}", source, error
                 );
@@ -519,7 +523,7 @@ impl KeyMaterialDiscoveryComponent {
                 transmission_id,
                 reason,
             } => {
-                debug!(
+                trace!(
                     self.log(),
                     "key-material discovery UDP send {} on socket {} failed: {:?}",
                     transmission_id,

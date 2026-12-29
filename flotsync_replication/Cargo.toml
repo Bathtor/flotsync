@@ -11,6 +11,7 @@ readme.workspace = true
 [features]
 default = ["local-secret-manager"]
 local-secret-manager = ["flotsync_security/local-secret-manager"]
+runtime_log_filtering = ["slog/max_level_trace", "slog/release_max_level_trace"]
 test-support = ["flotsync_security/test-support"]
 
 [dependencies]
@@ -36,7 +37,11 @@ itertools = { workspace = true }
 kompact = { workspace = true }
 log = { workspace = true }
 roaring = { workspace = true }
+rolling-file = "0.2"
 sealed = { workspace = true }
+slog = "2"
+slog-async = "2"
+slog-term = "2"
 smallvec = { workspace = true }
 smol = { workspace = true }
 snafu = { workspace = true }

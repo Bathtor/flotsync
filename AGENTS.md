@@ -155,6 +155,20 @@ match lifecycle {
 - Reserve manual `map_err(...)` for real error translation cases that `context(...)` cannot express cleanly.
 - Do not manually construct Snafu boxed-source variants with `Box::new(source)`; use `result.boxed().context(SelectorSnafu)` or `context(...)`/`with_context(...)` instead.
 
+### Logging
+
+- **Trace** — Fine-grained implementation details and individual processing steps.
+- **Debug** — Operational decisions, protocol exchanges, validation outcomes and retry attempts.
+- **Info** — Significant lifecycle events, state transitions and operational milestones.
+- **Warning** — Unexpected conditions that warrant attention but allow continued operation.
+- **Error** — Failures that prevent an operational responsibility from being fulfilled.
+
+The following limits take precedence over the general guidance.
+
+- Events whose occurrence can be externally controlled must not be logged above Trace while we lack rate limiting.
+- Events that recur regularly at intervals shorter than one minute must not be logged above Debug.
+- Never promote severity to circumvent compile-time or runtime logging filters.
+
 ### Kompact
 
 - In Kompact components, the `async_self` argument in `spawn_local` and `Handled::block_on` has access to all of the component's `&mut self` state. Do not clone fields just to pass them into the closure!

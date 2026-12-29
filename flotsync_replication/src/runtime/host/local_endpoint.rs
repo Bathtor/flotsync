@@ -176,7 +176,8 @@ impl LocalEndpointManager {
 
     /// Recompute and publish endpoint-selection changes for one bound local endpoint.
     fn refresh_endpoint_selection(&mut self, local_addr: SocketAddr) {
-        let snapshot = if local_addr.ip().is_unspecified() {
+        let wildcard = local_addr.ip().is_unspecified();
+        let snapshot = if wildcard {
             self.interface_snapshot_provider.snapshot()
         } else {
             InterfaceSnapshot::default()
@@ -184,41 +185,48 @@ impl LocalEndpointManager {
         let selection = self
             .endpoint_selection_policy
             .select_endpoints(local_addr, &snapshot);
-        let Some(previous_selection) = &self.last_endpoint_selection else {
+        if self.last_endpoint_selection.as_ref() != Some(&selection) {
+            if wildcard {
+                self.log_wildcard_exclusions(local_addr, &snapshot);
+            }
             self.log_selected_endpoints(local_addr, &selection);
             self.last_endpoint_selection = Some(selection.clone());
             self.endpoint_selection_port.trigger(selection);
-            return;
-        };
-        if selection == *previous_selection {
-            trace!(
-                self.log(),
-                "local endpoint selection unchanged for local endpoint {}: {:?}",
-                local_addr,
-                selection.endpoints
-            );
-            return;
         }
-        debug!(
-            self.log(),
-            "local endpoint selection changed for local endpoint {} from {:?} to {:?}",
-            local_addr,
-            previous_selection.endpoints,
-            selection.endpoints
-        );
-        self.last_endpoint_selection = Some(selection.clone());
-        self.endpoint_selection_port.trigger(selection);
     }
 
-    /// Log the first endpoint selection for a bound endpoint.
+    /// Reports why the wildcard endpoint excludes interfaces and their addresses.
+    fn log_wildcard_exclusions(&self, local_addr: SocketAddr, snapshot: &InterfaceSnapshot) {
+        for interface in &snapshot.interfaces {
+            if let Some(reason) = self
+                .endpoint_selection_policy
+                .interface_exclusion(interface)
+            {
+                debug!(self.log(), "Excluded interface from advertised discovery endpoints";
+                    "interface" => &interface.name, "addresses" => ?interface.addresses, "reason" => ?reason);
+            } else {
+                for address in &interface.addresses {
+                    if let Some(reason) = self
+                        .endpoint_selection_policy
+                        .address_exclusion(local_addr, *address)
+                    {
+                        debug!(self.log(), "Excluded address from advertised discovery endpoints";
+                            "interface" => &interface.name, "address" => %address, "reason" => ?reason);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Logs the initial discovery endpoints or a change to the selected endpoints.
     fn log_selected_endpoints(&self, local_addr: SocketAddr, selection: &EndpointSelection) {
         if selection.is_empty() {
-            debug!(
+            warn!(
                 self.log(),
                 "local endpoint {} has no selected discovery endpoints", local_addr
             );
         } else {
-            debug!(
+            info!(
                 self.log(),
                 "local endpoint {} selected discovery endpoints {:?}",
                 local_addr,
@@ -317,6 +325,7 @@ impl Require<UdpPort> for LocalEndpointManager {
                     socket_id,
                     local_addr,
                 } if current_request_id == request_id => {
+                    info!(self.log(), "Replication UDP endpoint bound"; "address" => %local_addr, "socket" => %socket_id);
                     let binding = LocalEndpointBinding {
                         socket_id,
                         local_addr,
@@ -331,6 +340,7 @@ impl Require<UdpPort> for LocalEndpointManager {
                     local_addr,
                     reason,
                 } if current_request_id == request_id => {
+                    error!(self.log(), "Replication UDP endpoint bind failed"; "address" => %local_addr, "reason" => ?reason);
                     let _ = promise.fulfil(Err(RuntimeControlError::failed(format!(
                         "bind at {local_addr} failed: {reason:?}"
                     ))));

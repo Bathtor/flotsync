@@ -624,7 +624,7 @@ impl ReplicationRuntimeComponent {
         let action = failure.error.failure_action();
         match action {
             InboundFailureAction::Drop => {
-                warn!(
+                trace!(
                     self.log(),
                     "dropping inbound {} after recoverable error: {}",
                     failure.context,
@@ -2653,6 +2653,8 @@ impl ReplicationRuntimeComponent {
         message: SummaryRequestMessage,
     ) -> HandlerResult {
         let store = self.store.clone();
+        trace!(self.log(), "Received replication summary request";
+            "delivery" => %context, "group" => %message.group_id, "operation" => %message.correlation_id);
         Handled::block_on(self, async move |mut async_self| {
             let reply = async {
                 let summary = Self::load_summary_message_from_store(store, message).await?;
@@ -2663,6 +2665,9 @@ impl ReplicationRuntimeComponent {
                 let failure = InboundDeliveryFailure::new(context, error);
                 let action = async_self.record_inbound_failure(&failure);
                 panic_if_fatal_inbound_failure(action, &failure);
+            } else {
+                trace!(async_self.log(), "Submitted replication summary response";
+                    "delivery" => %context, "group" => %message.group_id, "operation" => %message.correlation_id);
             }
             Handled::OK
         })
@@ -3584,6 +3589,8 @@ impl ReplicationRuntimeComponent {
         batch_sender: MemberIdentity,
         message: UpdateBatchMessage,
     ) -> HandlerResult {
+        trace!(self.log(), "Received peer catch-up batch";
+            "peer" => %batch_sender, "group" => %message.group_id, "updates" => message.updates.len());
         // Keep batch application on the component's blocking path. These
         // helpers borrow component state mutably across awaits, and the
         // component is intentionally not Sync, so the future cannot be safely
@@ -3855,6 +3862,8 @@ impl ReplicationRuntimeComponent {
             .group_distribution_attempts
             .contains_key(&summary.group_id)
         {
+            trace!(self.log(), "Deferred peer catch-up while local group distribution is in progress";
+                "peer" => %summary.responder, "group" => %summary.group_id);
             return Handled::OK;
         }
         // A blocking update suspends this component's spawned tasks. If a
@@ -3864,17 +3873,22 @@ impl ReplicationRuntimeComponent {
         Handled::block_on(self, async move |async_self| {
             let store = async_self.store.clone();
             let local_member = async_self.local_member.clone();
+            let group_id = summary.group_id;
+            let peer = summary.responder.clone();
             if let Some(observation) = Self::inspect_summary_catch_up(store, local_member, summary)
                 .await
                 .whatever_benign("failed to inspect local progress for summary catch-up")?
             {
+                trace!(async_self.log(), "Compared peer summary with local replication progress";
+                    "peer" => %peer, "group" => %group_id, "missing_ranges" => observation.needed_ranges.len());
                 async_self.notify_catch_up_available(
                     observation.group_id,
                     observation.observed_available,
                 );
                 async_self.notify_catch_up_needed(observation.group_id, observation.needed_ranges);
             } else {
-                // The group is missing or still distributing.
+                trace!(async_self.log(), "Peer summary did not start catch-up because the local group is missing or does not yet accept replication";
+                    "peer" => %peer, "group" => %group_id);
             }
             Handled::OK
         })

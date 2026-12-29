@@ -1,4 +1,8 @@
 //! Application-facing replication runtime and API contracts.
+//!
+//! The `runtime_log_filtering` feature keeps Trace and higher available for runtime filtering,
+//! including in release builds. Other dependencies can still select stricter compile-time
+//! `slog` limits for the application.
 
 /// Highest producer/group version accepted by the replication runtime.
 ///
@@ -56,12 +60,16 @@ pub use local_identity::{
 };
 pub use runtime::{
     ApplicationSynchronisation,
+    FileLogging,
     GroupChangesSynchronisation,
     GroupSnapshotSynchronisation,
+    LogLevel,
     ReplicationRuntime,
     ReplicationRuntimeBuilder,
     ReplicationRuntimeLoad,
     RetiredGroupSynchronisation,
+    RuntimeLogging,
+    RuntimeLoggingError,
     SingleGroupSynchronisation,
 };
 pub use store::{SqliteReplicationStore, SqliteReplicationStoreProvisioner};

@@ -49,6 +49,7 @@ mod group_state;
 pub mod handle;
 pub(crate) mod host;
 mod in_memory;
+mod logging;
 mod pending_group;
 mod replay;
 mod store_security_validation;
@@ -69,6 +70,7 @@ pub use handle::{
     RetiredGroupSynchronisation,
     SingleGroupSynchronisation,
 };
+pub use logging::{FileLogging, LogLevel, RuntimeLogging, RuntimeLoggingError};
 
 /// Deliver an API reply and record the caller's location if its observer was dropped.
 #[track_caller]
