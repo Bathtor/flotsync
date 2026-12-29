@@ -31,8 +31,8 @@ MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026
 35540  2026-12-29T12:14:14.681629Z DEBG Reliable delivery observed processed completion for msg#b0c4dd2f
 35643  2026-12-29T12:14:17.458318Z DEBG Reliable delivery observed processed completion for msg#b2c99086
 ```"""
-status = "in-progress"
-status_reason = "Delivery feedback complete. Awaiting flotsync-m41.1 and flotsync-m41.2."
+status = "closed"
+status_reason = "Completed delivery feedback, reconnect refreshes and bounded automatic summary enquiries."
 type = "task"
 priority = 1
 assignee = "Codex"
@@ -41,10 +41,17 @@ children = [
     "01a2c262-a7ff-7411-8b41-32f2ffde62f2",
 ]
 created_at = "2026-12-29T12:23:33.849909Z"
-updated_at = "2026-12-29T16:40:29.977004Z"
+updated_at = "2026-12-29T17:41:46.28704Z"
+closed_at = "2026-12-29T17:41:46.28704Z"
 
 [[comments]]
 id = "01a2c1e6-4e1e-7450-b284-04507977341a"
 author = "Codex"
 body = "During flotsync-iyp validation, route_reestablishment_repairs_update_missed_while_disconnected timed out waiting for a listener update with all replication features enabled. Reproduce by publishing both routes, installing both groups open, immediately withdrawing both routes, writing offline and reconnecting. Initial summaries may now be in flight at disconnection. A reconnect while an operation is pending suppresses a second request, and the timeout only marks the operation retryable. Check whether a delayed pre-disconnection response or timeout can leave the offline write undiscovered on a stable route. Verify this ordering deterministically alongside outstanding summary handling, preserving suppression of duplicate in-flight submissions. The exact interleaving in the failing run is unconfirmed."
 created_at = "2026-12-29T13:03:45.694749Z"
+
+[[comments]]
+id = "01a2c2e4-d4af-7b33-b7df-be86080df20c"
+author = "lkroll"
+body = "Completed delivery feedback, reconnect refreshes and bounded automatic summary enquiries."
+created_at = "2026-12-29T17:41:46.28704Z"

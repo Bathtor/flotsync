@@ -93,9 +93,6 @@ pub(super) fn validate_summary_membership(
     Ok(())
 }
 
-/// Internal summary operations indexed by semantic target and operation UUID.
-type InternalSummaryRequests = BiHashMap<InternalSummaryRequest, RandomState>;
-
 /// Outstanding application summary request waiting for a matching runtime reply.
 struct PendingSummaryRequest {
     group_id: GroupId,
@@ -119,8 +116,8 @@ struct InternalSummaryRequest {
     operation_id: Uuid,
     /// Records delivery admission and the wait for a matching response.
     state: InternalSummaryState,
-    /// Records that a direct reconnect during admission or the response wait requires another
-    /// observation. Multiple reconnects before this operation ends share the same request.
+    /// Records that a direct reconnect requires a fresh observation once this operation ends.
+    /// Reconnects coalesce while the original request is being delivered or awaiting a response.
     refresh_requested: bool,
 }
 
@@ -130,12 +127,25 @@ enum InternalSummaryState {
     Submitting,
     /// A matching peer summary is expected before the scheduled response timeout.
     AwaitingResponse(ScheduledTimer),
-    /// The response timed out or delivery reported a pending duplicate. A later trigger may
-    /// enquire using the same message ID on group opening or start fresh on reconnect.
+    /// The response timed out or delivery reported a pending duplicate. A group opening or a
+    /// direct reconnect can enquire using the existing message ID.
     Retryable,
+    /// Delivery reported a pending duplicate and a deferred refresh requires another enquiry.
+    /// The timer paces enquiries even if direct routes flap before it fires.
+    EnquiryScheduled(ScheduledTimer),
     /// Delivery reported a verified acknowledgement. Group opening may start a fresh operation
     /// once the reported reservation deadline passes. A reconnect may start one immediately.
     Acknowledged { reserved_until: Instant },
+}
+
+impl InternalSummaryState {
+    /// Returns `Some` for an active response or enquiry timer and `None` for other states.
+    fn timer(&self) -> Option<&ScheduledTimer> {
+        match self {
+            Self::AwaitingResponse(timer) | Self::EnquiryScheduled(timer) => Some(timer),
+            Self::Submitting | Self::Retryable | Self::Acknowledged { .. } => None,
+        }
+    }
 }
 
 impl BiHashItem for InternalSummaryRequest {
@@ -208,9 +218,9 @@ impl SummaryInboundFailure {
 ///
 /// Besides application requests, the component observes direct-route transitions
 /// and group openings and starts summary-based synchronisation. It tracks
-/// one current internal operation per group and peer. Reconnects during admission or a
-/// response wait coalesce into one subsequent refresh. Reliable delivery may continue
-/// delivering older operations after a refresh starts.
+/// one current internal operation per group and peer. Reconnects coalesce into one subsequent
+/// refresh. A response timeout leaves the existing ID indexed so reconnects can enquire about
+/// delivery. A matching response or a delivery acknowledgement permits a fresh operation.
 #[derive(ComponentDefinition)]
 pub(super) struct SummaryRequestManagerComponent {
     ctx: ComponentContext<Self>,
@@ -221,6 +231,8 @@ pub(super) struct SummaryRequestManagerComponent {
     request_timeout: Duration,
     pending_summaries: HashMap<Uuid, PendingSummaryRequest>,
     /// Internal operations with atomic semantic-target and correlation indexes.
+    // TODO(flotsync-vtw): Reliable delivery restores queued requests after a restart. A new
+    // summary manager starts with an empty index and can queue another request for the same pair.
     internal_summaries: InternalSummaryRequests,
     /// Peers whose latest complete direct-route snapshot was non-empty.
     available_direct_peers: TrieSet,
@@ -290,7 +302,7 @@ impl SummaryRequestManagerComponent {
         match existing {
             None => self.start_internal_summary_request(target),
             Some((operation_id, InternalSummaryState::Retryable)) => {
-                self.retry_internal_summary_request(target, operation_id)
+                self.enquire_internal_summary_delivery(operation_id)
             }
             Some((operation_id, InternalSummaryState::Acknowledged { reserved_until }))
                 if self.ctx.system().now() >= *reserved_until =>
@@ -299,7 +311,7 @@ impl SummaryRequestManagerComponent {
                 self.start_internal_summary_request(target)
             }
             Some(_) => {
-                // Admission or response is pending, or the acknowledged ID is still reserved.
+                // Admission, response or an enquiry timer is pending, or the ID is reserved.
                 Ok(())
             }
         }
@@ -307,31 +319,51 @@ impl SummaryRequestManagerComponent {
 
     /// Require a fresh observation after direct routes become available.
     ///
-    /// Any indexed operation predates this availability transition. Wait for its outstanding
-    /// admission or response before refreshing, or replace it if the response wait already ended.
+    /// Any indexed operation predates this availability transition. Its response or a confirmed
+    /// delivery acknowledgement permits a fresh request. Enquire about delivery if the response
+    /// wait has already timed out and no enquiry is pending.
     /// Returns an unrecoverable error if removal or insertion violates the operation indexes.
     fn refresh_internal_summary_on_availability(
         &mut self,
         target: &InternalSummaryTarget,
     ) -> Result<(), HandlerError> {
-        let previous_operation = if let Some(mut request) = self.internal_summaries.get1_mut(target)
-        {
+        /// Describes what to do once the operation index is available for mutation again.
+        enum ReconnectAction {
+            /// Starts a new operation for a target without one.
+            Start,
+            /// Submits a delivery enquiry for the timed-out or pending operation.
+            Enquire(Uuid),
+            /// Finishes the acknowledged operation and considers a fresh request.
+            Finish(Uuid),
+            /// Lets the outstanding admission reply or timer consider the refresh.
+            Wait,
+        }
+
+        let action = if let Some(mut request) = self.internal_summaries.get1_mut(target) {
+            request.refresh_requested = true;
             match request.state {
-                InternalSummaryState::Submitting | InternalSummaryState::AwaitingResponse(_) => {
-                    request.refresh_requested = true;
-                    return Ok(());
+                InternalSummaryState::Retryable => ReconnectAction::Enquire(request.operation_id),
+                InternalSummaryState::Acknowledged { .. } => {
+                    ReconnectAction::Finish(request.operation_id)
                 }
-                InternalSummaryState::Retryable | InternalSummaryState::Acknowledged { .. } => {
-                    Some(request.operation_id)
-                }
+                InternalSummaryState::Submitting
+                | InternalSummaryState::AwaitingResponse(_)
+                | InternalSummaryState::EnquiryScheduled(_) => ReconnectAction::Wait,
             }
         } else {
-            None
+            ReconnectAction::Start
         };
-        if let Some(operation_id) = previous_operation {
-            self.remove_internal_summary(operation_id)?;
+        match action {
+            ReconnectAction::Start => self.start_internal_summary_request(target),
+            ReconnectAction::Enquire(operation_id) => {
+                self.enquire_internal_summary_delivery(operation_id)
+            }
+            ReconnectAction::Finish(operation_id) => self.finish_internal_summary(operation_id),
+            ReconnectAction::Wait => {
+                // The operation has recorded the refresh request and is already waiting.
+                Ok(())
+            }
         }
-        self.start_internal_summary_request(target)
     }
 
     /// Start tracking and submit a new internal summary operation.
@@ -359,30 +391,42 @@ impl SummaryRequestManagerComponent {
         }
     }
 
-    /// Retry a timed-out operation while preserving its reliable message identity.
-    fn retry_internal_summary_request(
+    /// Enquire about delivery with the existing message ID. The operation must be indexed in
+    /// the retryable state, and the caller must have checked current eligibility and reachability.
+    /// Returns an unrecoverable error if the operation is missing or cannot submit in its state.
+    fn enquire_internal_summary_delivery(
         &mut self,
-        target: &InternalSummaryTarget,
         operation_id: Uuid,
     ) -> Result<(), HandlerError> {
-        let Some(mut request) = self.internal_summaries.get1_mut(target) else {
-            return None.whatever_unrecoverable(format!(
-                "checked internal summary operation disappeared for group {} and peer {}",
-                target.group_id, target.peer
-            ));
+        let target = {
+            let mut request = self
+                .internal_summaries
+                .get2_mut(operation_id)
+                .with_whatever_unrecoverable(|| {
+                    format!("internal summary operation {operation_id} disappeared before enquiry")
+                })?;
+            if !matches!(request.state, InternalSummaryState::Retryable) {
+                return None.whatever_unrecoverable(format!(
+                    "internal summary operation {operation_id} cannot enquire while waiting"
+                ));
+            }
+            request.state = InternalSummaryState::Submitting;
+            request.target.clone()
         };
-        request.state = InternalSummaryState::Submitting;
-        drop(request);
-        debug!(self.log(), "Retrying peer summary request";
+        debug!(self.log(), "Enquiring about delivery of a peer summary request";
             "peer" => %target.peer, "group" => %target.group_id, "operation" => %operation_id);
-        self.submit_internal_summary_message(target, operation_id);
+        self.submit_internal_summary_message(&target, operation_id);
         Ok(())
     }
 
-    /// Set the response timeout for one internal operation attempt.
-    fn schedule_internal_summary_timeout(&mut self, correlation_id: Uuid) -> ScheduledTimer {
-        self.schedule_once(self.request_timeout, move |component, expected_timer| {
-            component.handle_internal_summary_timeout(correlation_id, &expected_timer)
+    /// Schedules either a response deadline or a paced delivery enquiry for the operation.
+    fn schedule_internal_summary_timer(
+        &mut self,
+        operation_id: Uuid,
+        delay: Duration,
+    ) -> ScheduledTimer {
+        self.schedule_once(delay, move |component, expected_timer| {
+            component.handle_internal_summary_timer(operation_id, &expected_timer)
         })
     }
 
@@ -412,23 +456,37 @@ impl SummaryRequestManagerComponent {
     /// Returns an unrecoverable error if the operation disappears after confirming it is submitting.
     fn handle_summary_submission(&mut self, result: ReliableDeliverySubmitResult) -> HandlerResult {
         let operation_id = result.message_id.0;
-        if self
-            .internal_summaries
-            .get2(&operation_id)
-            .is_some_and(|request| matches!(request.state, InternalSummaryState::Submitting))
+        if let Some(request) = self.internal_summaries.get2(&operation_id)
+            && matches!(request.state, InternalSummaryState::Submitting)
         {
-            // The submission is dispatched before its reply can be sent. A response can arrive
-            // via a separate queue first and remove the operation before this reply is handled.
+            // Delivery sends one reply per submission and we never overlap admissions for this
+            // ID. A response can still remove the operation before the admission reply arrives.
             let state = match result.outcome {
-                ReliableDeliverySubmitOutcome::Admitted => InternalSummaryState::AwaitingResponse(
-                    self.schedule_internal_summary_timeout(operation_id),
-                ),
+                ReliableDeliverySubmitOutcome::Admitted => {
+                    let timer =
+                        self.schedule_internal_summary_timer(operation_id, self.request_timeout);
+                    InternalSummaryState::AwaitingResponse(timer)
+                }
                 ReliableDeliverySubmitOutcome::Duplicate(
                     ReliableDeliveryDuplicateStatus::Pending,
-                ) => InternalSummaryState::Retryable,
+                ) => {
+                    if request.refresh_requested {
+                        let delay = self.request_timeout.max(MIN_SUMMARY_ENQUIRY_INTERVAL);
+                        let timer = self.schedule_internal_summary_timer(operation_id, delay);
+                        InternalSummaryState::EnquiryScheduled(timer)
+                    } else {
+                        InternalSummaryState::Retryable
+                    }
+                }
                 ReliableDeliverySubmitOutcome::Duplicate(
                     ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until },
-                ) => InternalSummaryState::Acknowledged { reserved_until },
+                ) => {
+                    if request.refresh_requested {
+                        self.finish_internal_summary(operation_id)?;
+                        return Handled::OK;
+                    }
+                    InternalSummaryState::Acknowledged { reserved_until }
+                }
                 ReliableDeliverySubmitOutcome::Duplicate(
                     ReliableDeliveryDuplicateStatus::PermanentlyFailed { reason, .. },
                 ) => {
@@ -436,20 +494,19 @@ impl SummaryRequestManagerComponent {
                     // Debug to avoid reporting the same failure again at Warning.
                     debug!(self.log(), "Abandoning peer summary request after permanent delivery failure";
                         "operation" => %operation_id, "reason" => ?reason);
-                    self.finish_internal_summary(operation_id)?;
+                    self.remove_internal_summary(operation_id)?;
                     return Handled::OK;
                 }
             };
-            self.update_internal_summary_state(operation_id, state)?;
+            self.set_internal_summary_state(operation_id, state)?;
         }
         Handled::OK
     }
 
-    /// Updates an indexed operation and fulfils any deferred refresh once the wait has ended.
+    /// Assigns the next state of an indexed operation whose admission or timer just completed.
     ///
-    /// Returns an unrecoverable error if the operation is missing or the refresh violates the
-    /// operation indexes.
-    fn update_internal_summary_state(
+    /// Returns an unrecoverable error if the checked operation is missing.
+    fn set_internal_summary_state(
         &mut self,
         operation_id: Uuid,
         state: InternalSummaryState,
@@ -460,16 +517,7 @@ impl SummaryRequestManagerComponent {
             .with_whatever_unrecoverable(|| {
                 format!("internal summary operation {operation_id} disappeared before state update")
             })?;
-        let refresh_ready = request.refresh_requested
-            && matches!(
-                state,
-                InternalSummaryState::Retryable | InternalSummaryState::Acknowledged { .. }
-            );
         request.state = state;
-        drop(request);
-        if refresh_ready {
-            self.finish_internal_summary(operation_id)?;
-        }
         Ok(())
     }
 
@@ -487,30 +535,37 @@ impl SummaryRequestManagerComponent {
             })
     }
 
-    /// Stops tracking an indexed operation and starts its deferred refresh if possible.
+    /// Stops tracking an operation after a matching summary or a delivery acknowledgement.
     ///
-    /// An offline peer gets a fresh request on its next reconnection if the group still qualifies.
+    /// Starts a deferred refresh if the peer is reachable and the group still qualifies.
     /// Returns an unrecoverable error if the operation is missing or the refresh conflicts
     /// with another indexed operation.
     fn finish_internal_summary(&mut self, operation_id: Uuid) -> Result<(), HandlerError> {
         let request = self.remove_internal_summary(operation_id)?;
-        if let InternalSummaryState::AwaitingResponse(timer) = request.state {
-            self.cancel_timer(timer);
+        if let Some(timer) = request.state.timer() {
+            self.cancel_timer(timer.clone());
         }
+        if self.has_eligible_summary_refresh(&request) {
+            self.start_internal_summary_request(&request.target)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when a refresh is requested, the peer is directly reachable and it is
+    /// still a member of a group accepting replication. Returns `false` otherwise.
+    fn has_eligible_summary_refresh(&self, request: &InternalSummaryRequest) -> bool {
         if request.refresh_requested && self.available_direct_peers.contains(&request.target.peer) {
             let snapshot = self.group_state.runtime_snapshot();
             let group_id = &request.target.group_id;
-            if snapshot
+            snapshot
                 .group(group_id)
                 .is_some_and(|group| group.lifecycle().accepts_inbound_replication())
                 && snapshot
                     .members(group_id)
                     .is_some_and(|members| members.contains(&request.target.peer))
-            {
-                self.start_internal_summary_request(&request.target)?;
-            }
+        } else {
+            false
         }
-        Ok(())
     }
 
     /// Request a summary from each currently reachable member of the opened group.
@@ -629,18 +684,25 @@ impl SummaryRequestManagerComponent {
         Ok(())
     }
 
-    /// Mark one operation retryable after its current response timeout or fulfil a deferred refresh.
-    fn handle_internal_summary_timeout(
+    /// Marks the operation retryable when its response wait or enquiry delay ends. Only a
+    /// reachable, eligible peer with an outstanding refresh prompts a delivery enquiry.
+    fn handle_internal_summary_timer(
         &mut self,
-        correlation_id: Uuid,
+        operation_id: Uuid,
         expected_timer: &ScheduledTimer,
     ) -> HandlerResult {
-        if let Some(request) = self.internal_summaries.get2(&correlation_id)
-            && matches!(&request.state, InternalSummaryState::AwaitingResponse(timer) if timer == expected_timer)
+        if let Some(request) = self.internal_summaries.get2(&operation_id)
+            && request.state.timer() == Some(expected_timer)
         {
-            debug!(self.log(), "Peer summary request timed out";
-                "peer" => %request.target.peer, "group" => %request.target.group_id, "operation" => %correlation_id);
-            self.update_internal_summary_state(correlation_id, InternalSummaryState::Retryable)?;
+            if matches!(request.state, InternalSummaryState::AwaitingResponse(_)) {
+                debug!(self.log(), "Peer summary request timed out";
+                    "peer" => %request.target.peer, "group" => %request.target.group_id, "operation" => %operation_id);
+            }
+            let refresh_ready = self.has_eligible_summary_refresh(request);
+            self.set_internal_summary_state(operation_id, InternalSummaryState::Retryable)?;
+            if refresh_ready {
+                self.enquire_internal_summary_delivery(operation_id)?;
+            }
         }
         Handled::OK
     }
@@ -787,7 +849,21 @@ impl SummaryRequestManagerComponent {
     }
 }
 
-ignore_lifecycle!(SummaryRequestManagerComponent);
+impl ComponentLifecycle for SummaryRequestManagerComponent {
+    fn on_kill(&mut self) -> HandlerResult {
+        // A stopped component can resume its waits when restarted. A killed component will
+        // never process another timer, even if a handle keeps the definition alive.
+        let timers: Vec<_> = self
+            .internal_summaries
+            .iter()
+            .filter_map(|request| request.state.timer().cloned())
+            .collect();
+        for timer in timers {
+            self.cancel_timer(timer);
+        }
+        Handled::OK
+    }
+}
 
 impl Require<ReliableDeliveryPort> for SummaryRequestManagerComponent {
     fn handle(&mut self, indication: ReliableDeliveryPortIndication) -> HandlerResult {
@@ -817,6 +893,12 @@ impl Actor for SummaryRequestManagerComponent {
         }
     }
 }
+
+/// Keeps pending-delivery enquiries paced even with a short response timeout.
+const MIN_SUMMARY_ENQUIRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Internal summary operations indexed by semantic target and operation UUID.
+type InternalSummaryRequests = BiHashMap<InternalSummaryRequest, RandomState>;
 
 fn panic_if_fatal_inbound_failure(action: InboundFailureAction, failure: &SummaryInboundFailure) {
     if matches!(action, InboundFailureAction::Fatal) {
@@ -1116,24 +1198,25 @@ mod tests {
             });
         }
 
-        /// Fires a response timeout without waiting for wall-clock expiry.
+        /// Fires the current response or enquiry timer without waiting for wall-clock expiry.
         ///
-        /// The supplied operation must be indexed and waiting for a response. Returns the
+        /// The supplied operation must be indexed and waiting on a timer. Returns the
         /// timer identity so the test can simulate a stale callback.
-        fn time_out_internal_summary(&self, operation_id: Uuid) -> ScheduledTimer {
+        fn fire_internal_summary_timer(&self, operation_id: Uuid) -> ScheduledTimer {
             self.manager.on_definition(|component| {
                 let request = component
                     .internal_summaries
                     .get2(&operation_id)
                     .expect("internal summary should be indexed by operation id");
-                let InternalSummaryState::AwaitingResponse(timer) = &request.state else {
-                    panic!("internal summary should be waiting for its response");
-                };
-                let timer = timer.clone();
+                let timer = request
+                    .state
+                    .timer()
+                    .expect("summary timer must exist")
+                    .clone();
                 component.cancel_timer(timer.clone());
                 let _handled = component
-                    .handle_internal_summary_timeout(operation_id, &timer)
-                    .expect("process the fired response timeout");
+                    .handle_internal_summary_timer(operation_id, &timer)
+                    .expect("process the fired summary timer");
                 timer
             })
         }
@@ -1419,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_internal_summary_starts_fresh_only_after_reconnect() {
+    fn timed_out_internal_summary_enquires_only_after_reconnect() {
         let alice = member("alice");
         let bob = member("bob");
         let group_id = GroupId(Uuid::from_u128(6));
@@ -1457,21 +1540,17 @@ mod tests {
             peer: bob,
             routes: vec![test_route(10_011)],
         });
-        let _second = harness.receive_fresh_summary_request(&first);
+        assert_eq!(harness.receive_summary_request(), first);
+        harness.expect_no_summary_request();
         harness.shutdown();
     }
 
     #[test]
-    fn missing_internal_summary_retry_is_unrecoverable() {
+    fn missing_internal_summary_enquiry_is_unrecoverable() {
         let harness =
             SummaryRequestManagerHarness::new(member("alice"), &TestGroupMemberships::default());
-        let missing_target = InternalSummaryTarget {
-            group_id: GroupId(Uuid::from_u128(7)),
-            peer: member("bob"),
-        };
-
         let handled = harness.manager.on_definition(|component| {
-            component.retry_internal_summary_request(&missing_target, Uuid::from_u128(8))
+            component.enquire_internal_summary_delivery(Uuid::from_u128(8))
         });
 
         assert!(matches!(handled, Err(HandlerError::Unrecoverable(_))));
@@ -1484,6 +1563,18 @@ mod tests {
         InternalSummaryTarget,
         SubmittedSummaryRequest,
     ) {
+        // These tests drive expiry explicitly after observing the required route transitions.
+        start_summary_with_timeout(Duration::from_mins(2))
+    }
+
+    /// Starts an internal summary with a response deadline selected by the test.
+    fn start_summary_with_timeout(
+        request_timeout: Duration,
+    ) -> (
+        SummaryRequestManagerHarness,
+        InternalSummaryTarget,
+        SubmittedSummaryRequest,
+    ) {
         let alice = member("alice");
         let bob = member("bob");
         let group_id = GroupId(Uuid::from_u128(10));
@@ -1491,11 +1582,10 @@ mod tests {
             group_id,
             group_members([alice.clone(), bob.clone()]),
         )]);
-        // These tests drive expiry explicitly after observing the required route transitions.
         let harness = SummaryRequestManagerHarness::with_request_timeout(
             alice,
             &memberships,
-            Duration::from_mins(2),
+            request_timeout,
         );
         let target = InternalSummaryTarget {
             group_id,
@@ -1509,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_before_admission_refreshes_after_response_timeout() {
+    fn reconnect_before_admission_enquires_after_response_timeout() {
         let (harness, target, first) = start_summary_without_feedback();
         harness.change_peer_route(&target.peer, None);
         harness.change_peer_route(&target.peer, Some(10_014));
@@ -1517,21 +1607,37 @@ mod tests {
         harness.report_summary_submission(&first, ReliableDeliverySubmitOutcome::Admitted);
         harness.expect_no_summary_request();
 
-        let old_timer = harness.time_out_internal_summary(first.correlation_id);
-        let fresh = harness.receive_fresh_summary_request(&first);
-        harness.report_summary_submission(&fresh, ReliableDeliverySubmitOutcome::Admitted);
+        let old_timer = harness.fire_internal_summary_timer(first.correlation_id);
+        let enquiry = harness.receive_summary_request();
+        assert_eq!(enquiry, first);
+        harness.report_summary_submission(&enquiry, ReliableDeliverySubmitOutcome::Admitted);
+        // A re-admitted request waits for its response with a new timer and the same ID.
         harness.manager.on_definition(|component| {
-            for operation_id in [first.correlation_id, fresh.correlation_id] {
-                let _handled = component
-                    .handle_internal_summary_timeout(operation_id, &old_timer)
-                    .expect("ignore stale timeout");
-            }
+            let _handled = component
+                .handle_internal_summary_timer(first.correlation_id, &old_timer)
+                .expect("ignore stale timeout");
             let current = component
                 .internal_summaries
                 .get1(&target)
-                .expect("fresh request should still be waiting");
+                .expect("re-admitted request should still be waiting");
             assert!(matches!(
                 current.state,
+                InternalSummaryState::AwaitingResponse(_)
+            ));
+        });
+        harness.deliver_summary(target.group_id, target.peer.clone(), first.correlation_id);
+        let fresh = harness.receive_fresh_summary_request(&first);
+        harness.report_summary_submission(&fresh, ReliableDeliverySubmitOutcome::Admitted);
+        harness.manager.on_definition(|component| {
+            let _handled = component
+                .handle_internal_summary_timer(fresh.correlation_id, &old_timer)
+                .expect("ignore old operation's timer for the fresh request");
+            assert!(matches!(
+                component
+                    .internal_summaries
+                    .get2(&fresh.correlation_id)
+                    .unwrap()
+                    .state,
                 InternalSummaryState::AwaitingResponse(_)
             ));
         });
@@ -1548,17 +1654,17 @@ mod tests {
         harness.change_peer_route(&target.peer, None);
         harness.change_peer_route(&target.peer, Some(10_015));
         harness.change_peer_route(&target.peer, None);
-        let _timer = harness.time_out_internal_summary(first.correlation_id);
+        let _timer = harness.fire_internal_summary_timer(first.correlation_id);
         harness.expect_no_summary_request();
 
         harness.change_peer_route(&target.peer, Some(10_015));
-        let _fresh = harness.receive_fresh_summary_request(&first);
+        assert_eq!(harness.receive_summary_request(), first);
         harness.expect_no_summary_request();
         harness.shutdown();
     }
 
     #[test]
-    fn reconnect_during_admission_enquiry_refreshes_after_duplicate_feedback() {
+    fn reconnect_during_enquiry_uses_duplicate_delivery_status() {
         use crate::delivery::contracts::ReliableDeliveryPermanentFailure;
 
         let reserved_until = Instant::now() + WAIT_TIMEOUT;
@@ -1572,7 +1678,7 @@ mod tests {
         ] {
             let (harness, target, first) = start_summary_without_feedback();
             harness.report_summary_submission(&first, ReliableDeliverySubmitOutcome::Admitted);
-            let _timer = harness.time_out_internal_summary(first.correlation_id);
+            let _timer = harness.fire_internal_summary_timer(first.correlation_id);
             harness.manager.on_definition(|component| {
                 let _handled = component
                     .handle_group_opened(target.group_id)
@@ -1588,9 +1694,131 @@ mod tests {
                 ReliableDeliverySubmitOutcome::Duplicate(status),
             );
 
-            let _fresh = harness.receive_fresh_summary_request(&first);
+            match status {
+                ReliableDeliveryDuplicateStatus::Pending => {
+                    harness.expect_no_summary_request();
+                    let _timer = harness.fire_internal_summary_timer(first.correlation_id);
+                    assert_eq!(harness.receive_summary_request(), first);
+                }
+                ReliableDeliveryDuplicateStatus::Acknowledged { .. } => {
+                    let _fresh = harness.receive_fresh_summary_request(&first);
+                }
+                ReliableDeliveryDuplicateStatus::PermanentlyFailed { .. } => {
+                    harness.expect_no_summary_request();
+                    harness.manager.on_definition(|component| {
+                        assert!(component.internal_summaries.get1(&target).is_none());
+                        assert!(
+                            component
+                                .internal_summaries
+                                .get2(&first.correlation_id)
+                                .is_none()
+                        );
+                    });
+                }
+            }
             harness.shutdown();
         }
+    }
+
+    #[test]
+    fn silent_reconnects_keep_the_same_operation_during_pending_delivery() {
+        let (harness, target, first) = start_summary_without_feedback();
+        harness.report_summary_submission(&first, ReliableDeliverySubmitOutcome::Admitted);
+        let _response_timer = harness.fire_internal_summary_timer(first.correlation_id);
+        harness.change_peer_route(&target.peer, None);
+
+        for port in [10_018, 10_019, 10_020] {
+            harness.change_peer_route(&target.peer, Some(port));
+            let enquiry = harness.receive_summary_request();
+            assert_eq!(enquiry, first);
+
+            // Report Pending after route loss. Reconnecting before the timer must still wait.
+            harness.change_peer_route(&target.peer, None);
+            harness.report_summary_submission(
+                &enquiry,
+                ReliableDeliverySubmitOutcome::Duplicate(ReliableDeliveryDuplicateStatus::Pending),
+            );
+            harness.change_peer_route(&target.peer, Some(port));
+            harness.expect_no_summary_request();
+
+            // A timer that fires offline must neither submit nor discard the operation.
+            harness.change_peer_route(&target.peer, None);
+            let _enquiry_timer = harness.fire_internal_summary_timer(first.correlation_id);
+            harness.expect_no_summary_request();
+            harness.expect_internal_summary_indexed(
+                target.group_id,
+                target.peer.clone(),
+                first.correlation_id,
+            );
+        }
+
+        harness.change_peer_route(&target.peer, Some(10_021));
+        let enquiry = harness.receive_summary_request();
+        assert_eq!(enquiry, first);
+        // A delayed response permits one refresh before the enquiry reports admission.
+        harness.deliver_summary(target.group_id, target.peer.clone(), first.correlation_id);
+        let fresh = harness.receive_fresh_summary_request(&first);
+        harness.report_summary_submission(
+            &enquiry,
+            ReliableDeliverySubmitOutcome::Duplicate(ReliableDeliveryDuplicateStatus::Pending),
+        );
+        harness.deliver_summary(target.group_id, target.peer, fresh.correlation_id);
+        harness.expect_no_summary_request();
+        harness.shutdown();
+    }
+
+    #[test]
+    fn stable_route_enquiries_continue_until_delivery_is_acknowledged() {
+        let (harness, target, first) = start_summary_with_timeout(Duration::ZERO);
+        harness.change_peer_route(&target.peer, None);
+        harness.change_peer_route(&target.peer, Some(10_022));
+        harness.report_summary_submission(&first, ReliableDeliverySubmitOutcome::Admitted);
+        assert_eq!(harness.receive_summary_request(), first);
+
+        for _ in 0..2 {
+            let before_pending_feedback = Instant::now();
+            harness.report_summary_submission(
+                &first,
+                ReliableDeliverySubmitOutcome::Duplicate(ReliableDeliveryDuplicateStatus::Pending),
+            );
+            assert_eq!(harness.receive_summary_request(), first);
+            assert!(
+                before_pending_feedback.elapsed() >= MIN_SUMMARY_ENQUIRY_INTERVAL / 2,
+                "even a zero response timeout must leave a delay before the next enquiry"
+            );
+        }
+
+        harness.report_summary_submission(
+            &first,
+            ReliableDeliverySubmitOutcome::Duplicate(
+                ReliableDeliveryDuplicateStatus::Acknowledged {
+                    reserved_until: Instant::now() + WAIT_TIMEOUT,
+                },
+            ),
+        );
+        let fresh = harness.receive_fresh_summary_request(&first);
+        harness.deliver_summary(target.group_id, target.peer, fresh.correlation_id);
+        harness.expect_no_summary_request();
+        harness.shutdown();
+    }
+
+    #[test]
+    fn scheduled_enquiry_rechecks_group_eligibility() {
+        let (harness, target, first) = start_summary_without_feedback();
+        harness.change_peer_route(&target.peer, None);
+        harness.change_peer_route(&target.peer, Some(10_023));
+        harness.report_summary_submission(
+            &first,
+            ReliableDeliverySubmitOutcome::Duplicate(ReliableDeliveryDuplicateStatus::Pending),
+        );
+        harness
+            .group_state
+            .replace(RuntimeGroupStateSnapshot::new());
+
+        let _timer = harness.fire_internal_summary_timer(first.correlation_id);
+        harness.expect_internal_summary_indexed(target.group_id, target.peer, first.correlation_id);
+        harness.expect_no_summary_request();
+        harness.shutdown();
     }
 
     #[test]
