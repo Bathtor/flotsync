@@ -1,0 +1,13 @@
+id = "01a2c262-a7ff-7411-8b41-32f2ffde62f2"
+ref = "flotsync-m41.2"
+title = "Evaluate delivery guarantees for summary traffic and unknown groups"
+body = """
+M41-3. Decide whether automatic summary enquiries need persistent reliable delivery, bounded attempts or a best-effort channel. Compare using existing facilities with introducing a new channel. Assess requests and responses independently, including application requests, restart, route loss, stale work and progress on stable routes. No channel change has been agreed.
+
+Preserve cheap silent rejection for irrelevant traffic and avoid responding to unsolicited group requests. Group broadcast checks hosted membership early. Recipient-addressed reliable delivery checks the recipient and also carries invitations before membership exists. Consider how to distinguish bootstrap traffic safely before costly decoding. Do not acknowledge unprocessed work or infer acceptance from the invitation acknowledgement. Account for requests arriving before an invitation, pending decisions, acceptance, decline and indefinitely unanswered invitations. Verify bounded resource use, retry and diagnostic behaviour, and catch-up on acceptance. See the parent diagnostics for group 741c8341 and flotsync-iyp for automatic catch-up."""
+status = "open"
+type = "task"
+priority = 1
+parent = "01a2c1c1-80d9-7b20-b38c-6a851b063d11"
+created_at = "2026-12-29T15:19:35.167995Z"
+updated_at = "2026-12-29T15:19:35.167995Z"

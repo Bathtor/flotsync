@@ -22,9 +22,12 @@ use crate::{
     },
     delivery::{
         contracts::{
+            ReliableDeliveryDuplicateStatus,
             ReliableDeliveryPort,
             ReliableDeliveryPortIndication,
             ReliableDeliveryPortRequest,
+            ReliableDeliverySubmitOutcome,
+            ReliableDeliverySubmitResult,
         },
         reliable_delivery::{
             ReliableDeliveryDeliver,
@@ -50,7 +53,7 @@ use snafu::prelude::*;
 use std::{
     collections::{HashMap, hash_map::RandomState},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -64,6 +67,8 @@ pub(super) enum SummaryRequestManagerMessage {
         /// Identifies the group whose new lifecycle has been published.
         group_id: GroupId,
     },
+    /// Reports admission of one internal summary request.
+    SummarySubmission(ReliableDeliverySubmitResult),
 }
 
 /// Validate the requested group and target against current local membership.
@@ -106,19 +111,28 @@ struct InternalSummaryTarget {
     peer: MemberIdentity,
 }
 
-/// Identity and timeout state for one internal summary operation.
-///
-/// A missing `timeout_timer` means that the last attempt timed out and may be
-/// resubmitted when a route transition or group opening schedules it. `operation_id` is both its wire
-/// correlation and reliable-delivery message identity, so a continuation cannot
-/// create distinct reliable-delivery requests for the same operation.
+/// Identity and progress of one internal summary operation.
 struct InternalSummaryRequest {
     /// Semantic group and peer key used to suppress duplicate operations.
     target: InternalSummaryTarget,
     /// Wire correlation and reliable-delivery message identity for this operation.
     operation_id: Uuid,
-    /// Expected response timer, or `None` once the current attempt has timed out.
-    timeout_timer: Option<ScheduledTimer>,
+    /// Records delivery admission and the wait for a matching response.
+    state: InternalSummaryState,
+}
+
+/// Controls when an existing internal summary operation may submit again.
+enum InternalSummaryState {
+    /// Reliable delivery owes one admission reply for the current submission.
+    Submitting,
+    /// A matching peer summary is expected before the scheduled response timeout.
+    AwaitingResponse(ScheduledTimer),
+    /// The response timed out or delivery reported a pending duplicate. A later trigger may
+    /// enquire using the same message ID.
+    Retryable,
+    /// Delivery reported a verified acknowledgement. A later trigger may start a fresh operation
+    /// once the reported reservation deadline passes.
+    Acknowledged { reserved_until: Instant },
 }
 
 impl BiHashItem for InternalSummaryRequest {
@@ -238,11 +252,12 @@ impl SummaryRequestManagerComponent {
         recipient: MemberIdentity,
         message_id: MessageId,
         message: &RuntimeMessage,
+        reply_to: Option<Recipient<ReliableDeliverySubmitResult>>,
     ) {
         let payload = message.encode_proto_to_bytes();
         self.reliable_delivery_port
-            .trigger(ReliableDeliveryPortRequest::Submit(
-                ReliableDeliverySubmit {
+            .trigger(ReliableDeliveryPortRequest::Submit {
+                submit: ReliableDeliverySubmit {
                     envelope: ReliableMessageEnvelope::<PlaintextPayload> {
                         header: ReliableMessageHeader {
                             sender: self.local_member.clone(),
@@ -255,7 +270,8 @@ impl SummaryRequestManagerComponent {
                         payload: PlaintextPayload { bytes: payload },
                     },
                 },
-            ));
+                reply_to,
+            });
     }
 
     /// Submit or retry an internal summary when a route becomes available or a group opens.
@@ -266,12 +282,20 @@ impl SummaryRequestManagerComponent {
         let existing = self
             .internal_summaries
             .get1(target)
-            .map(|request| (request.operation_id, request.timeout_timer.is_none()));
+            .map(|request| (request.operation_id, &request.state));
         match existing {
             None => self.start_internal_summary_request(target),
-            Some((operation_id, true)) => self.retry_internal_summary_request(target, operation_id),
-            Some((_, false)) => {
-                // The current attempt is still pending, so this trigger adds no work.
+            Some((operation_id, InternalSummaryState::Retryable)) => {
+                self.retry_internal_summary_request(target, operation_id)
+            }
+            Some((operation_id, InternalSummaryState::Acknowledged { reserved_until }))
+                if self.ctx.system().now() >= *reserved_until =>
+            {
+                self.remove_internal_summary(operation_id)?;
+                self.start_internal_summary_request(target)
+            }
+            Some(_) => {
+                // Admission or response is pending, or the acknowledged ID is still reserved.
                 Ok(())
             }
         }
@@ -283,11 +307,10 @@ impl SummaryRequestManagerComponent {
         target: &InternalSummaryTarget,
     ) -> Result<(), HandlerError> {
         let operation_id = Uuid::new_v4();
-        let timeout_timer = self.schedule_internal_summary_timeout(operation_id);
         let request = InternalSummaryRequest {
             target: target.clone(),
             operation_id,
-            timeout_timer: Some(timeout_timer.clone()),
+            state: InternalSummaryState::Submitting,
         };
         if self.internal_summaries.insert_unique(request).is_ok() {
             debug!(self.log(), "Starting peer synchronisation with a summary request";
@@ -295,7 +318,6 @@ impl SummaryRequestManagerComponent {
             self.submit_internal_summary_message(target, operation_id);
             Ok(())
         } else {
-            self.cancel_timer(timeout_timer);
             None.whatever_unrecoverable(format!(
                 "new internal summary operation unexpectedly conflicts for group {} and peer {}",
                 target.group_id, target.peer
@@ -309,15 +331,13 @@ impl SummaryRequestManagerComponent {
         target: &InternalSummaryTarget,
         operation_id: Uuid,
     ) -> Result<(), HandlerError> {
-        let timeout_timer = self.schedule_internal_summary_timeout(operation_id);
         let Some(mut request) = self.internal_summaries.get1_mut(target) else {
-            self.cancel_timer(timeout_timer);
             return None.whatever_unrecoverable(format!(
                 "checked internal summary operation disappeared for group {} and peer {}",
                 target.group_id, target.peer
             ));
         };
-        request.timeout_timer = Some(timeout_timer);
+        request.state = InternalSummaryState::Submitting;
         drop(request);
         debug!(self.log(), "Retrying peer summary request";
             "peer" => %target.peer, "group" => %target.group_id, "operation" => %operation_id);
@@ -342,11 +362,73 @@ impl SummaryRequestManagerComponent {
             group_id: target.group_id,
             correlation_id: operation_id,
         });
+        let reply_to = self
+            .actor_ref()
+            .recipient_with(SummaryRequestManagerMessage::SummarySubmission);
         self.submit_reliable_runtime_message(
             target.peer.clone(),
             MessageId(operation_id),
             &message,
+            Some(reply_to),
         );
+    }
+
+    /// Updates the operation after its one outstanding admission reply and ignores obsolete feedback.
+    ///
+    /// Returns an unrecoverable error if the operation disappears after confirming it is submitting.
+    fn handle_summary_submission(&mut self, result: ReliableDeliverySubmitResult) -> HandlerResult {
+        let operation_id = result.message_id.0;
+        if self
+            .internal_summaries
+            .get2(&operation_id)
+            .is_some_and(|request| matches!(request.state, InternalSummaryState::Submitting))
+        {
+            // The submission is dispatched before its reply can be sent. A response can arrive
+            // via a separate queue first and remove the operation before this reply is handled.
+            let state = match result.outcome {
+                ReliableDeliverySubmitOutcome::Admitted => InternalSummaryState::AwaitingResponse(
+                    self.schedule_internal_summary_timeout(operation_id),
+                ),
+                ReliableDeliverySubmitOutcome::Duplicate(
+                    ReliableDeliveryDuplicateStatus::Pending,
+                ) => InternalSummaryState::Retryable,
+                ReliableDeliverySubmitOutcome::Duplicate(
+                    ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until },
+                ) => InternalSummaryState::Acknowledged { reserved_until },
+                ReliableDeliverySubmitOutcome::Duplicate(
+                    ReliableDeliveryDuplicateStatus::PermanentlyFailed { reason, .. },
+                ) => {
+                    // Reliable delivery already logs the failure at Error. Log our decision at
+                    // Debug to avoid reporting the same failure again at Warning.
+                    debug!(self.log(), "Abandoning peer summary request after permanent delivery failure";
+                        "operation" => %operation_id, "reason" => ?reason);
+                    self.remove_internal_summary(operation_id)?;
+                    return Handled::OK;
+                }
+            };
+            let mut request = self
+                .internal_summaries
+                .get2_mut(operation_id)
+                .with_whatever_unrecoverable(|| {
+                    format!("internal summary operation {operation_id} disappeared while applying admission feedback")
+                })?;
+            request.state = state;
+        }
+        Handled::OK
+    }
+
+    /// Removes an operation that the caller has confirmed is indexed.
+    ///
+    /// Returns an unrecoverable error if the checked operation cannot be removed.
+    fn remove_internal_summary(
+        &mut self,
+        operation_id: Uuid,
+    ) -> Result<InternalSummaryRequest, HandlerError> {
+        self.internal_summaries
+            .remove2(operation_id)
+            .with_whatever_unrecoverable(|| {
+                format!("internal summary operation {operation_id} disappeared before removal")
+            })
     }
 
     /// Request a summary from each currently reachable member of the opened group.
@@ -457,13 +539,8 @@ impl SummaryRequestManagerComponent {
                     summary.responder
                 );
             } else {
-                let request = self
-                    .internal_summaries
-                    .remove2(correlation_id)
-                    .whatever_unrecoverable(
-                        "validated internal summary operation must remain indexed",
-                    )?;
-                if let Some(timeout_timer) = request.timeout_timer {
+                let request = self.remove_internal_summary(correlation_id)?;
+                if let InternalSummaryState::AwaitingResponse(timeout_timer) = request.state {
                     self.cancel_timer(timeout_timer);
                 }
                 debug!(self.log(), "Received matching peer summary";
@@ -481,9 +558,9 @@ impl SummaryRequestManagerComponent {
     ) -> HandlerResult {
         let logger = self.log().clone();
         if let Some(mut request) = self.internal_summaries.get2_mut(correlation_id)
-            && request.timeout_timer.as_ref() == Some(expected_timer)
+            && matches!(&request.state, InternalSummaryState::AwaitingResponse(timer) if timer == expected_timer)
         {
-            request.timeout_timer = None;
+            request.state = InternalSummaryState::Retryable;
             debug!(logger, "Peer summary request timed out and can retry when a route becomes available or the group opens";
                 "peer" => %request.target.peer, "group" => %request.target.group_id, "operation" => %correlation_id);
         }
@@ -622,7 +699,12 @@ impl SummaryRequestManagerComponent {
             group_id: request.group_id,
             correlation_id,
         });
-        self.submit_reliable_runtime_message(request.target, MessageId(correlation_id), &message);
+        self.submit_reliable_runtime_message(
+            request.target,
+            MessageId(correlation_id),
+            &message,
+            None,
+        );
         Handled::OK
     }
 }
@@ -650,6 +732,9 @@ impl Actor for SummaryRequestManagerComponent {
             SummaryRequestManagerMessage::RequestSummary(ask) => self.handle_request_summary(ask),
             SummaryRequestManagerMessage::GroupOpened { group_id } => {
                 self.handle_group_opened(group_id)
+            }
+            SummaryRequestManagerMessage::SummarySubmission(result) => {
+                self.handle_summary_submission(result)
             }
         }
     }
@@ -824,6 +909,16 @@ mod tests {
         }
 
         fn receive_summary_request(&self) -> SubmittedSummaryRequest {
+            self.receive_summary_submission().0
+        }
+
+        /// Observes an ordinary submission and returns its decoded request and optional reply recipient.
+        fn receive_summary_submission(
+            &self,
+        ) -> (
+            SubmittedSummaryRequest,
+            Option<Recipient<ReliableDeliverySubmitResult>>,
+        ) {
             let observed = self
                 .reliable_delivery
                 .actor_ref()
@@ -832,7 +927,8 @@ mod tests {
                 .expect("summary request should be submitted")
                 .expect("reliable-delivery probe should stay live");
             self.reliable_delivery_cursor.set(observed.index() + 1);
-            let ReliableDeliveryPortRequest::Submit(submit) = observed.request() else {
+            let ReliableDeliveryPortRequest::Submit { submit, reply_to } = observed.request()
+            else {
                 panic!("summary request should use ordinary reliable delivery");
             };
             let memberships = self.group_state.runtime_snapshot();
@@ -845,12 +941,15 @@ mod tests {
             let RuntimeMessage::SummaryRequest(message) = message else {
                 panic!("expected SummaryRequest runtime message");
             };
-            SubmittedSummaryRequest {
-                group_id: message.group_id,
-                recipient: submit.envelope.header.recipient.clone(),
-                correlation_id: message.correlation_id,
-                message_id: submit.envelope.header.message_id,
-            }
+            (
+                SubmittedSummaryRequest {
+                    group_id: message.group_id,
+                    recipient: submit.envelope.header.recipient.clone(),
+                    correlation_id: message.correlation_id,
+                    message_id: submit.envelope.header.message_id,
+                },
+                reply_to.clone(),
+            )
         }
 
         fn deliver_summary(
@@ -883,7 +982,7 @@ mod tests {
                 |component| {
                     matches!(
                         component.internal_summaries.get1(&target),
-                        Some(request) if request.timeout_timer.is_none()
+                        Some(request) if matches!(request.state, InternalSummaryState::Retryable)
                     )
                 },
                 "internal summary request should become retryable",
@@ -960,7 +1059,8 @@ mod tests {
         let reply = harness.manager.actor_ref().ask_with(|promise| {
             SummaryRequestManagerMessage::RequestSummary(Ask::new(promise, request))
         });
-        let submitted = harness.receive_summary_request();
+        let (submitted, reply_to) = harness.receive_summary_submission();
+        assert!(reply_to.is_none());
         harness.deliver_summary(group_id, bob.clone(), Uuid::new_v4());
         harness.deliver_summary(other_group, bob.clone(), submitted.correlation_id);
         harness.deliver_summary(group_id, alice, submitted.correlation_id);
@@ -1189,9 +1289,15 @@ mod tests {
             peer: bob.clone(),
             routes: vec![test_route(10_010)],
         });
-        let first = harness.receive_summary_request();
+        let (first, reply_to) = harness.receive_summary_submission();
         assert_eq!(first.message_id, MessageId(first.correlation_id));
         harness.expect_internal_summary_indexed(group_id, bob.clone(), first.correlation_id);
+        reply_to
+            .expect("internal submission reports admission")
+            .tell(ReliableDeliverySubmitResult {
+                message_id: first.message_id,
+                outcome: ReliableDeliverySubmitOutcome::Admitted,
+            });
         harness.wait_for_internal_summary_retryable(group_id, bob.clone());
 
         harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
@@ -1224,6 +1330,142 @@ mod tests {
         });
 
         assert!(matches!(handled, Err(HandlerError::Unrecoverable(_))));
+        harness.shutdown();
+    }
+
+    /// Starts an internal summary and observes its first submission without replying.
+    fn start_summary_without_feedback() -> (
+        SummaryRequestManagerHarness,
+        InternalSummaryTarget,
+        SubmittedSummaryRequest,
+    ) {
+        let alice = member("alice");
+        let bob = member("bob");
+        let group_id = GroupId(Uuid::from_u128(10));
+        let memberships = TestGroupMemberships::from_groups([(
+            group_id,
+            group_members([alice.clone(), bob.clone()]),
+        )]);
+        let harness = SummaryRequestManagerHarness::new(alice, &memberships);
+        let target = InternalSummaryTarget {
+            group_id,
+            peer: bob.clone(),
+        };
+        harness.manager.on_definition(|component| {
+            component
+                .submit_internal_summary_request(&target)
+                .expect("start summary");
+        });
+        let first = harness.receive_summary_request();
+        (harness, target, first)
+    }
+
+    #[test]
+    fn pending_duplicate_can_enquire_on_next_trigger_and_acknowledgement_suppresses_it() {
+        let (harness, target, first) = start_summary_without_feedback();
+        harness.manager.on_definition(|component| {
+            // While admission is outstanding, another trigger is suppressed.
+            component
+                .submit_internal_summary_request(&target)
+                .expect("suppress trigger");
+            let _handled = component
+                .handle_summary_submission(ReliableDeliverySubmitResult {
+                    message_id: first.message_id,
+                    outcome: ReliableDeliverySubmitOutcome::Duplicate(
+                        ReliableDeliveryDuplicateStatus::Pending,
+                    ),
+                })
+                .expect("report pending");
+            assert!(matches!(
+                component.internal_summaries.get1(&target).unwrap().state,
+                InternalSummaryState::Retryable
+            ));
+            component
+                .submit_internal_summary_request(&target)
+                .expect("enquire with the same ID");
+        });
+        let enquiry = harness.receive_summary_request();
+        assert_eq!(enquiry, first);
+        harness.manager.on_definition(|component| {
+            let reserved_until = component.ctx.system().now() + WAIT_TIMEOUT;
+            let _handled = component
+                .handle_summary_submission(ReliableDeliverySubmitResult {
+                    message_id: enquiry.message_id,
+                    outcome: ReliableDeliverySubmitOutcome::Duplicate(
+                        ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until },
+                    ),
+                })
+                .expect("report acknowledgement");
+            component
+                .submit_internal_summary_request(&target)
+                .expect("suppress trigger before expiry");
+        });
+        harness.expect_no_summary_request();
+        harness.manager.on_definition(|component| {
+            // Set the observed deadline to the current time without waiting on the clock.
+            let mut request = component
+                .internal_summaries
+                .get1_mut(&target)
+                .expect("track acknowledged summary");
+            request.state = InternalSummaryState::Acknowledged {
+                reserved_until: component.ctx.system().now(),
+            };
+            drop(request);
+            component
+                .submit_internal_summary_request(&target)
+                .expect("start new operation after expiry");
+        });
+        let renewed = harness.receive_summary_request();
+        assert_ne!(renewed.correlation_id, first.correlation_id);
+        assert_eq!(renewed.message_id, MessageId(renewed.correlation_id));
+        harness.shutdown();
+    }
+
+    #[test]
+    fn late_feedback_for_completed_summary_cannot_change_a_new_operation() {
+        let (harness, target, first) = start_summary_without_feedback();
+        harness.deliver_summary(target.group_id, target.peer.clone(), first.correlation_id);
+        harness.manager.on_definition(|component| {
+            component
+                .submit_internal_summary_request(&target)
+                .expect("start a new operation after response");
+            let _handled = component
+                .handle_summary_submission(ReliableDeliverySubmitResult {
+                    message_id: first.message_id,
+                    outcome: ReliableDeliverySubmitOutcome::Admitted,
+                })
+                .expect("ignore delayed feedback");
+            let current = component
+                .internal_summaries
+                .get1(&target)
+                .expect("new operation must be indexed");
+            assert_ne!(current.operation_id, first.correlation_id);
+            assert!(matches!(current.state, InternalSummaryState::Submitting));
+        });
+        let second = harness.receive_summary_request();
+        harness.manager.on_definition(|component| {
+            use crate::delivery::contracts::ReliableDeliveryPermanentFailure;
+
+            let status = ReliableDeliveryDuplicateStatus::PermanentlyFailed {
+                reason: ReliableDeliveryPermanentFailure::PreparationRejected,
+                reserved_until: component.ctx.system().now() + WAIT_TIMEOUT,
+            };
+            let outcome = ReliableDeliverySubmitOutcome::Duplicate(status);
+            let _handled = component
+                .handle_summary_submission(ReliableDeliverySubmitResult {
+                    message_id: second.message_id,
+                    outcome,
+                })
+                .expect("end failed operation");
+            assert!(component.internal_summaries.get1(&target).is_none());
+            assert!(
+                component
+                    .internal_summaries
+                    .get2(&second.correlation_id)
+                    .is_none()
+            );
+        });
+        harness.expect_no_summary_request();
         harness.shutdown();
     }
 }

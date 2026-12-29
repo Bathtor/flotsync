@@ -1,0 +1,13 @@
+id = "01a2c262-a7db-7f33-aad5-8c011519aa3b"
+ref = "flotsync-m41.1"
+title = "Design summary refresh triggers across reconnects"
+body = """
+M41-2. Decide when a reconnect requires a fresh observation of peer progress. A delayed response may describe the peer before an offline write. Matching the earlier correlation can consume the only outstanding operation after the reconnect trigger was suppressed. The intermittent timeout during flotsync-iyp is a lead, not a confirmed ordering. See the parent comment and flotsync-jpb for route lease renewal behaviour.
+
+Trace disconnect before or after peer snapshot creation, reconnect before or after timeout, missing and delayed responses, repeated route changes and stable connectivity after reconnect. Distinguish retrying an operation from starting a fresh one. Design triggers that recover offline updates without unbounded parallel work or repeated refreshes for unchanged routes. Verify with deterministic event ordering and an end-to-end catch-up test. No trigger policy has been chosen."""
+status = "open"
+type = "task"
+priority = 1
+parent = "01a2c1c1-80d9-7b20-b38c-6a851b063d11"
+created_at = "2026-12-29T15:19:35.131535Z"
+updated_at = "2026-12-29T15:19:35.131535Z"

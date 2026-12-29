@@ -1778,7 +1778,10 @@ impl ReplicationRuntimeComponent {
         let submission =
             group_submission(&self.local_member, recipient, message.group_id(), payload);
         self.reliable_delivery
-            .trigger(ReliableDeliveryPortRequest::Submit(submission));
+            .trigger(ReliableDeliveryPortRequest::Submit {
+                submit: submission,
+                reply_to: None,
+            });
     }
 
     /// Register a staging attempt and request its first delivery write.

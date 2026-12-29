@@ -8,7 +8,13 @@ For group 8658ce72, three recipient acknowledgements timed out. A summary operat
 
 For group 741c8341, two incoming summary operations arrived while the invitation was pending. The runtime reported an unknown hosted group and dropped the completion handle nine times across the two operations. The same operation retried about every ten seconds. Both completed shortly after acceptance around 12:14:13.
 
-Check whether the summary and delivery retry schedules overlap unnecessarily. Determine how pending invitations should affect retries and diagnostics. Verify acceptance, decline and unanswered invitations. Preserve reliable delivery, avoid acknowledging unprocessed work and keep genuine failures distinguishable from expected waits.
+M41-1 agreed plan. Coordinate internal summary retries with reliable delivery using pull-only feedback. Keep one ordinary Submit with optional reply_to. Reply privately once per submission when supplied, with the message ID and Admitted or Duplicate(status). Without a recipient preserve duplicate warnings. Never store reply recipients or push later acknowledgements or failures. Preserve staged admission and duplicate checks.
+
+Report Pending for ongoing delivery including transient retries. On a new duplicate submission report Acknowledged or PermanentlyFailed with the reservation deadline and, for failure, the category PreparationRejected, InvalidStoredEnvelope or InvalidTransportPayload. Preserve detailed local diagnostics and component-fatal handling. Start a configurable five-minute in-memory ID reservation when cleanup finishes, immediately if none is needed. During cleanup report a lower bound of now plus the reservation duration. Reuse the shared deadline queue and single timer. Enquiries do not extend expiry. After expiry or restart no historical result is guaranteed. Never acknowledge unprocessed work.
+
+Use explicit internal summary states with one admission outstanding per message ID and no extra attempt ID. Accept matching responses in any state and ignore obsolete feedback. Leave delivery responsible for pending retries. Suppress further enquiries until the acknowledged reservation deadline. End permanently failed operations without automatic resubmission. Use fresh UUIDs for new observations and preserve application-facing timeouts. Test admission, duplicates, failure classes, cleanup races, expiry, recovery, shutdown and feedback ordering.
+
+M41-2 is flotsync-m41.1, covering reconnect triggers and fresh observations. M41-3 is flotsync-m41.2, covering delivery guarantees, silent filtering and invitation outcomes including acceptance, decline and unanswered invitations. The original observations below apply across these tasks.
 
 MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026 UTC. Selected lines with original line numbers, shortened IDs and peripheral fields omitted.
 
@@ -25,11 +31,17 @@ MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026
 35540  2026-12-29T12:14:14.681629Z DEBG Reliable delivery observed processed completion for msg#b0c4dd2f
 35643  2026-12-29T12:14:17.458318Z DEBG Reliable delivery observed processed completion for msg#b2c99086
 ```"""
-status = "open"
+status = "in-progress"
+status_reason = "Delivery feedback complete. Awaiting flotsync-m41.1 and flotsync-m41.2."
 type = "task"
 priority = 1
+assignee = "Codex"
+children = [
+    "01a2c262-a7db-7f33-aad5-8c011519aa3b",
+    "01a2c262-a7ff-7411-8b41-32f2ffde62f2",
+]
 created_at = "2026-12-29T12:23:33.849909Z"
-updated_at = "2026-12-29T13:03:45.694749Z"
+updated_at = "2026-12-29T16:40:29.977004Z"
 
 [[comments]]
 id = "01a2c1e6-4e1e-7450-b284-04507977341a"
