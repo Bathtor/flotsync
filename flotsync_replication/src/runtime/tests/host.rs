@@ -6,6 +6,32 @@ use flotsync_utils::testing::assert_inferred_send;
 use kompact::prelude::ComponentDefinition as _;
 use smallvec::SmallVec;
 
+#[test]
+fn configured_runtime_writes_logs_to_file() {
+    let path = std::env::temp_dir().join(format!("flotsync-runtime-{}.log", Uuid::new_v4()));
+    let member = alice_member();
+    let store = sqlite_store(member.clone());
+    provision_test_security(store.as_ref(), &member, []);
+    let builder = runtime_builder(
+        app_alice_id(),
+        store.clone(),
+        Arc::new(ListenerStub::default()),
+    )
+    .security_secrets(test_replication_security_secrets())
+    .logging(crate::RuntimeLogging::default().file(crate::FileLogging::new(&path)));
+    let load = wait_for_test_reply(builder.load()).expect("runtime should load");
+    let ReplicationRuntimeLoad::Ready(runtime) = load else {
+        panic!("an empty store requires no reconciliation");
+    };
+    wait_for_test_reply(runtime.shutdown()).expect("runtime should shut down");
+
+    let logs = std::fs::read_to_string(&path).expect("runtime should write the log file");
+    std::fs::remove_file(path).expect("test log should be removable after shutdown");
+    assert!(logs.contains("Replication runtime is ready"));
+    assert!(logs.contains("Replication runtime shut down"));
+    assert!(logs.contains(&format!("local_member: {member}")));
+}
+
 /// Build one title-only upsert for startup scenarios.
 fn title_upsert(row_id: RowId, title: &str) -> RowMutation {
     RowMutation::Upsert {
@@ -2311,6 +2337,7 @@ fn runtime_host_can_publish_static_peer_routes_manually_in_tests() {
         config: ReplicationConfig::default(),
         security,
         runtime_config_fragments: smallvec::smallvec![runtime_config_toml],
+        logging: None,
     };
     let mut host = kompact::prelude::block_on(DeliveryRuntimeHost::prepare(args))
         .expect("host should prepare");
@@ -2336,6 +2363,7 @@ fn runtime_host_treats_zero_catch_up_batch_size_as_unlimited() {
         store: store.clone(),
         config: ReplicationConfig::default(),
         security,
+        logging: None,
         runtime_config_fragments: smallvec::smallvec![
             r"
                 [flotsync.replication.runtime.catch-up]

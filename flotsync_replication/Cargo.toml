@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_replication"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "Application API and runtime for FlotSync replication"
 
@@ -19,7 +19,17 @@ workspace = true
 [features]
 default = ["local-secret-manager"]
 local-secret-manager = ["flotsync_security/local-secret-manager"]
+runtime_log_filtering = [
+    "slog/max_level_trace",
+    "slog/release_max_level_trace",
+]
 test-support = ["flotsync_security/test-support"]
+
+[dependencies]
+rolling-file = "0.2"
+slog = "2"
+slog-async = "2"
+slog-term = "2"
 
 [dependencies.arc-swap]
 workspace = true
@@ -44,34 +54,34 @@ workspace = true
 
 [dependencies.flotsync_core]
 path = "../flotsync_core"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_data_types]
 path = "../flotsync_data_types"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_discovery]
 path = "../flotsync_discovery"
 default-features = false
 features = ["peer-announcement-via-kompact"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_messages]
 path = "../flotsync_messages"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_routes]
 path = "../flotsync_routes"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_security]
 path = "../flotsync_security"
 default-features = false
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
@@ -79,7 +89,7 @@ features = [
     "async-timeouts",
     "kompact-runtime",
 ]
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.futures-util]
 workspace = true
@@ -124,12 +134,12 @@ workspace = true
 [dev-dependencies.flotsync_routes]
 path = "../flotsync_routes"
 features = ["test-support"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dev-dependencies.flotsync_security]
 path = "../flotsync_security"
 features = ["test-support"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dev-dependencies.indoc]
 workspace = true

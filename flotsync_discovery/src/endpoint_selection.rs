@@ -47,14 +47,21 @@ impl EndpointSelection {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemInterfaceSnapshotProvider;
 
-impl InterfaceSnapshotProvider for SystemInterfaceSnapshotProvider {
-    fn snapshot(&self) -> InterfaceSnapshot {
+impl SystemInterfaceSnapshotProvider {
+    /// Reads the current network interfaces from the operating system. This call can block.
+    pub(crate) fn read_snapshot() -> InterfaceSnapshot {
         InterfaceSnapshot {
             interfaces: netdev::get_interfaces()
                 .into_iter()
                 .map(InterfaceSnapshotEntry::from_netdev)
                 .collect(),
         }
+    }
+}
+
+impl InterfaceSnapshotProvider for SystemInterfaceSnapshotProvider {
+    fn snapshot(&self) -> InterfaceSnapshot {
+        Self::read_snapshot()
     }
 }
 
@@ -214,6 +221,25 @@ impl fmt::Display for InterfaceAddress {
     }
 }
 
+/// Explains why an interface or address is excluded from wildcard endpoint selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointExclusion {
+    /// The interface is administratively down.
+    InterfaceDown,
+    /// The policy requires a running interface and the interface lacks that flag.
+    InterfaceNotRunning,
+    /// The interface has one or more categories excluded by the policy.
+    InterfaceCategory(EndpointSelectionPolicy),
+    /// The interface has no assigned addresses to consider.
+    NoInterfaceAddresses,
+    /// The address family differs from the wildcard bind's family.
+    AddressFamilyMismatch,
+    /// The address is unspecified, broadcast or multicast.
+    UnusableAddress,
+    /// The address has one or more categories excluded by the policy.
+    AddressCategory(EndpointSelectionPolicy),
+}
+
 bitflags! {
     /// Interface state and category flags used by endpoint selection.
     ///
@@ -292,58 +318,70 @@ impl EndpointSelectionPolicy {
     ) -> EndpointSelection {
         let mut endpoints = BTreeSet::new();
         for interface in &interfaces.interfaces {
-            if !self.interface_conforms_to_policy(interface) {
+            if self.interface_exclusion(interface).is_some() {
                 continue;
             }
             for address in &interface.addresses {
-                if let Some(endpoint) = self.endpoint_for_address(local_bound_addr, *address) {
-                    endpoints.insert(endpoint);
+                if self.address_exclusion(local_bound_addr, *address).is_none() {
+                    endpoints.insert(SocketAddr::new(address.ip, local_bound_addr.port()));
                 }
             }
         }
         EndpointSelection { endpoints }
     }
 
-    /// Return whether an interface state/category snapshot conforms to this policy.
-    fn interface_conforms_to_policy(self, interface: &InterfaceSnapshotEntry) -> bool {
+    /// Returns why a wildcard bind excludes an interface, or `None` if its addresses are eligible.
+    #[must_use]
+    pub fn interface_exclusion(
+        self,
+        interface: &InterfaceSnapshotEntry,
+    ) -> Option<EndpointExclusion> {
         if !interface.flags.contains(InterfaceFlags::UP) {
-            return false;
+            return Some(EndpointExclusion::InterfaceDown);
         }
 
         let required_flags = InterfaceFlags::from_bits_retain(
             self.bits() & EndpointSelectionPolicy::REQUIRE_RUNNING.bits(),
         );
         if !interface.flags.contains(required_flags) {
-            return false;
+            return Some(EndpointExclusion::InterfaceNotRunning);
         }
 
         let observed_categories = EndpointSelectionPolicy::from_bits_retain(
             interface.flags.bits() & POLICY_CONTROLLED_INTERFACE_FLAG_BITS,
         );
-        observed_categories.difference(self).is_empty()
-    }
-
-    /// Convert an interface address into a concrete endpoint if it conforms to this policy.
-    fn endpoint_for_address(
-        self,
-        local_bound_addr: SocketAddr,
-        address: InterfaceAddress,
-    ) -> Option<SocketAddr> {
-        if same_address_family(local_bound_addr.ip(), address.ip)
-            && self.address_conforms_to_policy(address.ip)
-        {
-            Some(SocketAddr::new(address.ip, local_bound_addr.port()))
+        let excluded = observed_categories.difference(self);
+        if !excluded.is_empty() {
+            Some(EndpointExclusion::InterfaceCategory(excluded))
+        } else if interface.addresses.is_empty() {
+            Some(EndpointExclusion::NoInterfaceAddresses)
         } else {
             None
         }
     }
 
-    /// Return whether an IP address state/category snapshot conforms to this policy.
-    fn address_conforms_to_policy(self, address: IpAddr) -> bool {
-        let Some(categories) = address_policy_categories(address) else {
-            return false;
+    /// Returns why a wildcard bind excludes an address, or `None` if it can be advertised.
+    ///
+    /// The caller must pass a bound wildcard address with a non-zero port and first check that
+    /// the interface is eligible.
+    #[must_use]
+    pub fn address_exclusion(
+        self,
+        local_bound_addr: SocketAddr,
+        address: InterfaceAddress,
+    ) -> Option<EndpointExclusion> {
+        if !same_address_family(local_bound_addr.ip(), address.ip) {
+            return Some(EndpointExclusion::AddressFamilyMismatch);
+        }
+        let Some(categories) = address_policy_categories(address.ip) else {
+            return Some(EndpointExclusion::UnusableAddress);
         };
-        categories.difference(self).is_empty()
+        let excluded = categories.difference(self);
+        if excluded.is_empty() {
+            None
+        } else {
+            Some(EndpointExclusion::AddressCategory(excluded))
+        }
     }
 }
 

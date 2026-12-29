@@ -325,7 +325,7 @@ impl RouteEstablishmentComponent {
         if self.local_endpoint.binding() != Some(binding) {
             return Handled::OK;
         }
-        debug!(
+        info!(
             self.log(),
             "route establishment endpoint became unavailable local_addr={} socket_id={}: {:?}",
             binding.local_addr,
@@ -361,15 +361,24 @@ impl RouteEstablishmentComponent {
         peer: PeerAnnouncementObserved,
     ) -> Vec<DiscoveryRoute> {
         if peer.instance_id == self.config.instance_id {
+            trace!(self.log(), "Ignored own peer announcement"; "discovery_instance" => %peer.instance_id);
             return Vec::new();
+        }
+        if peer.routes.is_empty() {
+            trace!(self.log(), "Ignored peer announcement without advertised routes"; "peer_instance" => %peer.instance_id);
         }
 
         let mut probes = Vec::with_capacity(peer.routes.len());
         for route in peer.routes {
             let route_state = self.route_state.entry(route).or_default();
+            let first_announcement = !route_state.interest.peer_announced;
             route_state.interest.peer_announced = true;
             if !route_state.has_active_timeout() {
                 probes.push(route);
+            }
+            if first_announcement {
+                trace!(self.log(), "Observed advertised peer route";
+                    "peer_instance" => %peer.instance_id, "route" => ?route);
             }
         }
         probes
@@ -479,7 +488,7 @@ impl RouteEstablishmentComponent {
             return;
         }
         let Some(endpoint) = self.local_endpoint.binding() else {
-            debug!(
+            trace!(
                 self.log(),
                 "route establishment recorded route {:?} while local endpoint was not bound", route
             );
@@ -488,6 +497,8 @@ impl RouteEstablishmentComponent {
         let DiscoveryRoute::Udp(target) = route;
 
         let nonce = Uuid::new_v4();
+        trace!(self.log(), "Attempting peer introduction request";
+            "destination" => %target, "nonce" => %nonce, "discovery_instance" => %self.config.instance_id);
         let frame = DiscoveryEndpointFrameView::IntroductionRequest {
             request_nonce: nonce,
         }
@@ -550,6 +561,7 @@ impl RouteEstablishmentComponent {
                 .verification
                 .expire_probe_if_matches(nonce, actual_timer)
         {
+            trace!(self.log(), "Peer introduction probe timed out"; "route" => ?route, "nonce" => %nonce);
             self.mark_route_stale(route);
         }
         Handled::OK
@@ -595,7 +607,7 @@ impl RouteEstablishmentComponent {
                 Handled::OK
             }
             None => {
-                debug!(
+                trace!(
                     self.log(),
                     "ignored discovery endpoint frame from {} without a discovery body", source
                 );
@@ -610,7 +622,7 @@ impl RouteEstablishmentComponent {
         inbound: &RouteTransportInboundDeliver<TransportRouteKey>,
     ) -> HandlerResult {
         let Some(source) = route_transport_inbound_source(inbound) else {
-            debug!(
+            trace!(
                 self.log(),
                 "ignored route establishment transport payload without UDP source metadata"
             );
@@ -640,7 +652,7 @@ impl RouteEstablishmentComponent {
                 }
             };
         let Some(endpoint) = self.local_endpoint.binding() else {
-            debug!(
+            trace!(
                 self.log(),
                 "ignored introduction request from {} while local endpoint was not bound", source
             );
@@ -655,6 +667,8 @@ impl RouteEstablishmentComponent {
             );
             return Handled::OK;
         }
+        trace!(self.log(), "Received peer introduction request";
+            "source" => %source, "nonce" => %request_nonce, "discovery_instance" => %self.config.instance_id);
 
         let instance_uuid = uuid_to_wire_bytes(self.config.instance_id);
         let request_nonce = uuid_to_wire_bytes(request_nonce);
@@ -683,7 +697,7 @@ impl RouteEstablishmentComponent {
             let signature = match self.credentials.sign_discovery_payload(&claim_payload) {
                 Ok(signature) => signature,
                 Err(error) => {
-                    error!(
+                    trace!(
                         self.log(),
                         "failed to sign route establishment introduction for {}: {}", source, error
                     );
@@ -756,6 +770,7 @@ impl RouteEstablishmentComponent {
             self.replace_identified_members(prepared.route, authenticated_members);
         }
         if accepted_members.is_empty() {
+            // TODO(flotsync-urm1): Rate-limit rejected introduction logs before raising their level.
             trace!(
                 self.log(),
                 "ignored introduction from {} because no verified claim was publishable", source
@@ -775,7 +790,7 @@ impl RouteEstablishmentComponent {
         claim: PendingClaimVerification,
     ) -> Option<AuthenticatedClaimOutcome> {
         if !self.route_interest_permits_member(route, &claim.member) {
-            debug!(
+            trace!(
                 self.log(),
                 "ignored introduction claim from {} for uninterested member {} on route {:?}",
                 source,
@@ -793,7 +808,7 @@ impl RouteEstablishmentComponent {
                 // Key material is present; continue to signature verification below.
             }
             Ok(DiscoveryKeyMaterialStatus::Missing) => {
-                debug!(
+                trace!(
                     self.log(),
                     "requested missing key material for introduction claim from {}: {} {}",
                     source,
@@ -804,7 +819,7 @@ impl RouteEstablishmentComponent {
                 return None;
             }
             Ok(DiscoveryKeyMaterialStatus::Unusable) => {
-                debug!(
+                trace!(
                     self.log(),
                     "ignored introduction claim from {} with unusable key material {} {}",
                     source,
@@ -814,7 +829,7 @@ impl RouteEstablishmentComponent {
                 return None;
             }
             Err(error) => {
-                debug!(
+                trace!(
                     self.log(),
                     "ignored introduction claim from {} after key-material status check failed: {}",
                     source,
@@ -826,6 +841,7 @@ impl RouteEstablishmentComponent {
         match verify_prepared_claim(self.credentials.as_ref(), claim).await {
             Ok(verified_claim) => {
                 let authenticated_member = verified_claim.member.clone();
+                trace!(self.log(), "Verified peer introduction claim"; "source" => %source, "peer" => %authenticated_member);
                 let publishable_member = self
                     .member_accepted_for_route_publication(source, memberships, verified_claim)
                     .await;
@@ -835,7 +851,7 @@ impl RouteEstablishmentComponent {
                 })
             }
             Err(error) => {
-                debug!(
+                trace!(
                     self.log(),
                     "ignored unverifiable introduction claim from {}: {}", source, error
                 );
@@ -856,9 +872,10 @@ impl RouteEstablishmentComponent {
             &verified_claim.member,
             &verified_claim.group_ids,
         ) {
-            debug!(
+            trace!(
                 self.log(),
-                "ignored introduction claim from {} because its group context contradicts local membership state",
+                "ignored introduction claim for {} from {} because its group context contradicts local membership state",
+                verified_claim.member,
                 source
             );
             return None;
@@ -870,9 +887,10 @@ impl RouteEstablishmentComponent {
         match route_publication {
             Ok(()) => Some(verified_claim.member),
             Err(error) => {
-                debug!(
+                trace!(
                     self.log(),
-                    "ignored introduction claim from {} without route-publication permission: {}",
+                    "ignored introduction claim for {} from {} without route-publication permission: {}",
+                    verified_claim.member,
                     source,
                     error
                 );
@@ -927,6 +945,8 @@ impl RouteEstablishmentComponent {
             );
             return None;
         }
+        trace!(self.log(), "Received response for peer introduction probe";
+            "source" => %source, "peer_instance" => %instance_id, "nonce" => %introduction_nonce);
 
         let claims = introduction
             .claims
@@ -939,9 +959,13 @@ impl RouteEstablishmentComponent {
                     &self.local_member,
                     claim,
                 ) {
-                    Ok(claim) => claim,
+                    Ok(Some(claim)) => Some(claim),
+                    Ok(None) => {
+                        trace!(self.log(), "Ignored introduction claim naming the local member"; "source" => %source);
+                        None
+                    }
                     Err(error) => {
-                        debug!(
+                        trace!(
                             self.log(),
                             "ignored invalid introduction claim from {}: {}", source, error
                         );
@@ -1013,6 +1037,7 @@ impl RouteEstablishmentComponent {
         {
             return Handled::OK;
         }
+        trace!(self.log(), "Peer route lease expired and will be probed again"; "route" => ?route);
         self.rebuild_published_member_routes();
         Handled::block_on(self, async move |mut async_self| {
             async_self.send_introduction_request(route).await;
@@ -1104,9 +1129,10 @@ impl RouteEstablishmentComponent {
             .local_endpoint
             .binding()
             .map(|endpoint| endpoint.local_addr);
-        let routes = self
-            .member_route_snapshots
-            .get(&member)
+        let endpoints = self.member_route_snapshots.get(&member);
+        trace!(self.log(), "Peer reachability changed";
+            "peer" => %member, "reachable" => endpoints.is_some(), "endpoints" => ?endpoints);
+        let routes = endpoints
             .into_iter()
             .flat_map(|routes| routes.iter().copied())
             .map(|remote_addr| SendRouteCandidate {
@@ -1130,6 +1156,8 @@ impl RouteEstablishmentComponent {
 impl ComponentLifecycle for RouteEstablishmentComponent {
     fn on_start(&mut self) -> HandlerResult {
         self.timing = self.load_timing_from_config().unrecoverable_err()?;
+        info!(self.log(), "Route establishment started";
+            "discovery_instance" => %self.config.instance_id, "local_member" => %self.local_member);
         Handled::OK
     }
 }

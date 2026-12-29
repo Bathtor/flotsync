@@ -21,7 +21,7 @@ use flotsync_io::prelude::SocketId;
 use flotsync_messages::serialisation::FlotsyncSerializable;
 use kompact::{
     KompactLogger,
-    prelude::{ActorRefStrong, Ask, debug, error, trace},
+    prelude::{ActorRefStrong, Ask, trace},
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -117,16 +117,16 @@ pub(crate) async fn submit_endpoint_discovery_frame(
             coverage_key,
             reason,
         }) => {
-            debug!(
+            trace!(
                 log,
                 "{} {} transport submit failed via {:?}: {:?}", owner, label, coverage_key, reason
             );
             false
         }
         Err(_error) => {
-            error!(
+            trace!(
                 log,
-                "{} {} transport submit promise was dropped", owner, label
+                "{} {} transport submit promise was dropped to {}", owner, label, target
             );
             false
         }

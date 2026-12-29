@@ -3749,6 +3749,7 @@ fn prepare_pending_group_test_host<S: ReplicationStore + 'static>(
         config,
         security,
         runtime_config_fragments: smallvec::SmallVec::new(),
+        logging: None,
     };
     wait_for_test_reply(DeliveryRuntimeHost::prepare(args)).expect("host should prepare")
 }

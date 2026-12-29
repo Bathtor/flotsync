@@ -1271,6 +1271,7 @@ pub(super) fn start_host(local_member: &MemberIdentity) -> TestDeliveryRuntimeHo
         config: ReplicationConfig::default(),
         security,
         runtime_config_fragments: smallvec::SmallVec::new(),
+        logging: None,
     };
     let host = kompact::prelude::block_on(DeliveryRuntimeHost::prepare(args))
         .expect("host should prepare");

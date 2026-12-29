@@ -133,18 +133,21 @@ impl PeerAnnouncementObservationComponent {
     }
 
     /// Decode one peer-announcement payload and publish it to the observation port.
-    fn handle_peer_announcement_payload(&mut self, payload: &IoPayload) {
+    fn handle_peer_announcement_payload(&mut self, source: SocketAddr, payload: &IoPayload) {
         let mut cursor = payload.cursor();
         let peer = match DecodedPeer::decode_proto_from_buf(&mut cursor) {
             Ok(peer) => peer,
             Err(error) => {
+                // TODO(flotsync-urm1): Rate-limit malformed announcement logs before raising their level.
                 trace!(
                     self.log(),
-                    "ignored malformed peer-announcement observation: {error}"
+                    "ignored malformed peer-announcement observation from {source}: {error}"
                 );
                 return;
             }
         };
+        trace!(self.log(), "Decoded peer announcement";
+            "source" => %source, "peer_instance" => %peer.instance_id, "routes" => ?peer.listening_on);
         self.announcement_port.trigger(PeerAnnouncementObserved {
             instance_id: peer.instance_id,
             routes: peer.listening_on,
@@ -284,9 +287,9 @@ impl Require<UdpPort> for PeerAnnouncementObservationComponent {
                 socket_id: active_socket,
             } => match indication {
                 UdpIndication::Received {
-                    socket_id, payload, ..
+                    socket_id, source, payload,
                 } if active_socket == socket_id => {
-                    self.handle_peer_announcement_payload(&payload);
+                    self.handle_peer_announcement_payload(source, &payload);
                     StateUpdate::ok(SocketState::Listening {
                         socket_id: active_socket,
                     })

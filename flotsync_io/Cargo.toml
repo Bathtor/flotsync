@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_io"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "Network I/O and Kompact socket integration for FlotSync"
 
@@ -34,7 +34,7 @@ slog-term = "2"
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
 features = ["kompact-runtime"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.bytes]
 workspace = true

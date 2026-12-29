@@ -7,6 +7,7 @@ use super::host::{DeliveryRuntimeHostTestExt, RuntimeHostTestSupport};
 use super::{
     ReplicationRuntimeMessage,
     host::{DeliveryRuntimeHost, DeliveryRuntimeHostPrepareArgs, RuntimeHostError},
+    logging::{RuntimeLog, RuntimeLogging},
     store_security_validation::{
         load_security_error_from_local_member,
         load_security_error_from_runtime,
@@ -165,6 +166,8 @@ pub struct ReplicationRuntimeBuilder {
     security_secrets: Option<ReplicationSecuritySecrets>,
     application_read_token: Option<ApplicationReadToken>,
     config: ReplicationConfig,
+    /// Selects per-runtime output when supplied. Omission uses the Kompact defaults.
+    logging: Option<RuntimeLogging>,
     /// Ordered TOML fragments merged while building the runtime system.
     ///
     /// TODO: Replace this temporary representation with a proper runtime configuration builder
@@ -334,6 +337,16 @@ impl ReplicationRuntimeBuilder {
         self
     }
 
+    /// Configures diagnostic output for this runtime instance.
+    ///
+    /// Output is opened during runtime loading. When this setter is omitted, the runtime uses
+    /// the Kompact logging defaults. With `runtime_log_filtering` enabled, standard output is
+    /// filtered to Trace and higher with debug assertions, and Info and higher otherwise.
+    pub fn logging(mut self, logging: RuntimeLogging) -> Self {
+        self.logging = Some(logging);
+        self
+    }
+
     /// Append one TOML fragment to the runtime configuration.
     ///
     /// This low-level override configures the runtime system and its transport components; it is
@@ -360,12 +373,39 @@ impl ReplicationRuntimeBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`LoadError::MissingBuilderInputs`] if required setters were omitted. Validation
-    /// completes before the store or runtime is accessed. See [`LoadError`] for loading failures.
-    pub async fn load(self) -> Result<ReplicationRuntimeLoad, LoadError> {
-        let inputs = ValidatedRuntimeInputs::try_from(self)?;
-        let runtime = load_replication_runtime_typed(inputs).await?;
-        Ok(runtime.into_public())
+    /// Returns [`LoadError::Logging`] if the selected log output cannot be opened, or
+    /// [`LoadError::MissingBuilderInputs`] if required setters were omitted. Both checks
+    /// happen before store access. See [`LoadError`] for other loading failures.
+    pub async fn load(mut self) -> Result<ReplicationRuntimeLoad, LoadError> {
+        let options = self.logging.take();
+        #[cfg(feature = "runtime_log_filtering")]
+        let options = options.or_else(|| Some(RuntimeLogging::with_kompact_defaults()));
+        let logging = match options {
+            Some(options) => {
+                let logging = options
+                    .open(self.application_id.clone())
+                    .await
+                    .with_context(|_| load_error::LoggingSnafu {
+                        application_id: self.application_id.clone(),
+                    })?;
+                info!(logging.logger(), "Loading replication runtime");
+                Some(logging)
+            }
+            None => None,
+        };
+        let security = self.security_secrets.take();
+        let result = match self.into_validated_inputs(security, "security_secrets") {
+            Ok(inputs) => load_replication_runtime_typed(inputs, logging.clone()).await,
+            Err(error) => Err(error),
+        };
+        if let (Err(error), Some(logging)) = (&result, logging) {
+            error!(
+                logging.logger(),
+                "Replication runtime failed to load: {error}"
+            );
+            logging.close().await;
+        }
+        result.map(TypedReplicationRuntimeLoad::into_public)
     }
 
     /// Validate this builder and pair its runtime inputs with already loaded test security.
@@ -427,15 +467,6 @@ pub(crate) struct ValidatedRuntimeInputs<S> {
     config: ReplicationConfig,
     runtime_config_fragments: SmallVec<[String; 1]>,
     security: S,
-}
-
-impl TryFrom<ReplicationRuntimeBuilder> for ValidatedRuntimeInputs<ReplicationSecuritySecrets> {
-    type Error = LoadError;
-
-    fn try_from(mut builder: ReplicationRuntimeBuilder) -> Result<Self, Self::Error> {
-        let security_secrets = builder.security_secrets.take();
-        builder.into_validated_inputs(security_secrets, "security_secrets")
-    }
 }
 
 /// Result of preparing one replication runtime at the application startup boundary.
@@ -687,6 +718,10 @@ impl ApplicationSynchronisation {
                 mut host,
                 ..
             } = pending;
+            warn!(
+                host.logger(),
+                "Runtime startup was not completed because application reconciliation was not fully consumed"
+            );
             if let Err(error) = groups.abort().await {
                 log::warn!(
                     "synchronisation provider cleanup also failed after premature completion: {error}"
@@ -890,6 +925,14 @@ impl PendingReplicationRuntime {
             config,
         } = self;
         let start_result = host.activate_runtime(listener).await;
+        if let Err(error) = &start_result {
+            error!(
+                host.logger(),
+                "Replication runtime activation failed: {error}"
+            );
+        } else {
+            info!(host.logger(), "Replication runtime is ready");
+        }
         if start_result.is_err()
             && let Err(shutdown_error) = host.shutdown().await
         {
@@ -908,6 +951,7 @@ impl PendingReplicationRuntime {
 
 async fn load_replication_runtime_typed(
     inputs: ValidatedRuntimeInputs<ReplicationSecuritySecrets>,
+    logging: Option<RuntimeLog>,
 ) -> Result<TypedReplicationRuntimeLoad, LoadError> {
     let ValidatedRuntimeInputs {
         application_id,
@@ -958,6 +1002,7 @@ async fn load_replication_runtime_typed(
     };
     load_replication_runtime_typed_with_security(
         inputs,
+        logging,
         #[cfg(test)]
         None,
     )
@@ -970,6 +1015,7 @@ pub(crate) async fn load_replication_runtime_typed_with_security_for_test(
 ) -> Result<Arc<ReplicationRuntime>, LoadError> {
     let load = load_replication_runtime_typed_with_security(
         inputs,
+        None,
         #[cfg(test)]
         None,
     )
@@ -992,6 +1038,7 @@ pub(super) async fn load_replication_runtime_typed_with_observed_startup_for_tes
 ) -> Result<TypedReplicationRuntimeLoad, LoadError> {
     load_replication_runtime_typed_with_security(
         inputs,
+        None,
         Some(RuntimeHostTestSupport::observing_group_broadcast_runtime()),
     )
     .await
@@ -1000,6 +1047,7 @@ pub(super) async fn load_replication_runtime_typed_with_observed_startup_for_tes
 /// Shared implementation for ordinary loading and the focused unit-test host seam.
 async fn load_replication_runtime_typed_with_security(
     inputs: ValidatedRuntimeInputs<DeliverySecurity>,
+    logging: Option<RuntimeLog>,
     #[cfg(test)] runtime_host_test_support: Option<RuntimeHostTestSupport>,
 ) -> Result<TypedReplicationRuntimeLoad, LoadError> {
     let ValidatedRuntimeInputs {
@@ -1019,6 +1067,10 @@ async fn load_replication_runtime_typed_with_security(
             .context(load_error::StoreAccessSnafu {
                 application_id: application_id.clone(),
             })?;
+    let logging = logging.map(|log| log.with_local_member(&local_member));
+    if let Some(log) = &logging {
+        info!(log.logger(), "Loaded replication identity and security");
+    }
     let prepared = prepare_application_state(
         &local_member,
         application_schemas,
@@ -1042,6 +1094,7 @@ async fn load_replication_runtime_typed_with_security(
         config: config.clone(),
         security,
         runtime_config_fragments,
+        logging,
     };
     let host_result = cfg_select! {
         test => match runtime_host_test_support {
@@ -1070,9 +1123,15 @@ async fn load_replication_runtime_typed_with_security(
             final_read_token,
             synchronisation,
             ..
-        } => Ok(TypedReplicationRuntimeLoad::Synchronising(
-            ApplicationSynchronisation::new(final_read_token, *synchronisation, pending),
-        )),
+        } => {
+            info!(
+                pending.host.logger(),
+                "Replication runtime is awaiting application reconciliation"
+            );
+            Ok(TypedReplicationRuntimeLoad::Synchronising(
+                ApplicationSynchronisation::new(final_read_token, *synchronisation, pending),
+            ))
+        }
     }
 }
 
@@ -1168,6 +1227,7 @@ impl ReplicationRuntime {
             security_secrets: None,
             application_read_token: None,
             config: ReplicationConfig::default(),
+            logging: None,
             runtime_config_fragments: SmallVec::new(),
         }
     }

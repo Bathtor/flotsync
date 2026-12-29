@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_routes"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "Route establishment and transport management for FlotSync"
 
@@ -24,36 +24,36 @@ workspace = true
 
 [dependencies.flotsync_core]
 path = "../flotsync_core"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_discovery]
 path = "../flotsync_discovery"
 default-features = false
 features = ["peer-announcement-via-kompact"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
 default-features = false
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_messages]
 path = "../flotsync_messages"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_security]
 path = "../flotsync_security"
 default-features = false
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_udpour]
 path = "../flotsync_udpour"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
 features = ["kompact-runtime"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.bytes]
 workspace = true
@@ -77,7 +77,7 @@ rand = "0.10"
 [dev-dependencies.flotsync_io]
 path = "../flotsync_io"
 features = ["test-support"]
-version = "0.0.2"
+version = "0.0.3"
 
 [dev-dependencies.futures-util]
 workspace = true

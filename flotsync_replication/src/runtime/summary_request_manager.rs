@@ -290,6 +290,8 @@ impl SummaryRequestManagerComponent {
             timeout_timer: Some(timeout_timer.clone()),
         };
         if self.internal_summaries.insert_unique(request).is_ok() {
+            trace!(self.log(), "Starting peer synchronisation with a summary request";
+                "peer" => %target.peer, "group" => %target.group_id, "operation" => %operation_id);
             self.submit_internal_summary_message(target, operation_id);
             Ok(())
         } else {
@@ -317,6 +319,8 @@ impl SummaryRequestManagerComponent {
         };
         request.timeout_timer = Some(timeout_timer);
         drop(request);
+        trace!(self.log(), "Retrying peer summary request";
+            "peer" => %target.peer, "group" => %target.group_id, "operation" => %operation_id);
         self.submit_internal_summary_message(target, operation_id);
         Ok(())
     }
@@ -372,16 +376,22 @@ impl SummaryRequestManagerComponent {
         peer: &MemberIdentity,
     ) -> Result<(), HandlerError> {
         let snapshot = self.group_state.runtime_snapshot();
-        for group_id in snapshot.groups_with_member(peer) {
-            if snapshot
-                .group(&group_id)
-                .is_some_and(|group| group.lifecycle().accepts_inbound_replication())
-            {
-                self.submit_internal_summary_request(&InternalSummaryTarget {
-                    group_id,
-                    peer: peer.clone(),
-                })?;
-            }
+        let mut eligible_groups = snapshot
+            .groups_with_member(peer)
+            .filter(|group_id| {
+                snapshot
+                    .group(group_id)
+                    .is_some_and(|group| group.lifecycle().accepts_inbound_replication())
+            })
+            .peekable();
+        if eligible_groups.peek().is_none() {
+            trace!(self.log(), "Reachable peer has no shared group ready to synchronise"; "peer" => %peer);
+        }
+        for group_id in eligible_groups {
+            self.submit_internal_summary_request(&InternalSummaryTarget {
+                group_id,
+                peer: peer.clone(),
+            })?;
         }
         Ok(())
     }
@@ -413,7 +423,7 @@ impl SummaryRequestManagerComponent {
     ) -> Result<(), HandlerError> {
         if let Some(pending) = self.pending_summaries.remove(&correlation_id) {
             if summary.group_id != pending.group_id || summary.responder != pending.target {
-                warn!(
+                trace!(
                     self.log(),
                     "ignoring mismatched summary response for group {} from {}",
                     summary.group_id,
@@ -441,7 +451,7 @@ impl SummaryRequestManagerComponent {
             if summary.group_id != request.target.group_id
                 || summary.responder != request.target.peer
             {
-                warn!(
+                trace!(
                     self.log(),
                     "ignoring mismatched internal summary response for group {} from {}",
                     summary.group_id,
@@ -457,6 +467,8 @@ impl SummaryRequestManagerComponent {
                 if let Some(timeout_timer) = request.timeout_timer {
                     self.cancel_timer(timeout_timer);
                 }
+                trace!(self.log(), "Received matching peer summary";
+                    "peer" => %summary.responder, "group" => %summary.group_id, "operation" => %correlation_id);
             }
         }
         Ok(())
@@ -468,10 +480,13 @@ impl SummaryRequestManagerComponent {
         correlation_id: Uuid,
         expected_timer: &ScheduledTimer,
     ) -> HandlerResult {
+        let logger = self.log().clone();
         if let Some(mut request) = self.internal_summaries.get2_mut(correlation_id)
             && request.timeout_timer.as_ref() == Some(expected_timer)
         {
             request.timeout_timer = None;
+            trace!(logger, "Peer summary request timed out and can retry when a route becomes available or the group opens";
+                "peer" => %request.target.peer, "group" => %request.target.group_id, "operation" => %correlation_id);
         }
         Handled::OK
     }
@@ -504,7 +519,7 @@ impl SummaryRequestManagerComponent {
         let action = failure.error.failure_action();
         match action {
             InboundFailureAction::Drop => {
-                warn!(
+                trace!(
                     self.log(),
                     "dropping inbound {} after recoverable error: {}",
                     failure.context,

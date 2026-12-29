@@ -450,6 +450,8 @@ impl CatchUpManagerComponent {
             }
             pending.to_message_ranges()
         };
+        trace!(self.log(), "Requesting outstanding catch-up updates";
+            "group" => %group_id, "missing_ranges" => all_needed_ranges.len());
         self.broadcast_need_range(group_id, all_needed_ranges);
         self.reset_retry_timer(group_id);
     }
@@ -516,6 +518,8 @@ impl CatchUpManagerComponent {
             self.pending_needs.remove(&group_id);
             return Handled::OK;
         }
+        debug!(self.log(), "Retrying catch-up for updates still missing locally";
+            "group" => %group_id, "missing_ranges" => ranges.len());
         self.broadcast_need_range(group_id, ranges);
         self.schedule_retry_if_needed(group_id);
         Handled::OK
@@ -564,6 +568,7 @@ impl CatchUpManagerComponent {
                 if pending.is_empty() {
                     timer_to_cancel = pending.retry_timer.take();
                     entry.remove();
+                    trace!(self.log(), "All requested catch-up updates are available locally"; "group" => %observed.group_id);
                     false
                 } else {
                     pending.retry_timer.is_none()
@@ -645,7 +650,7 @@ impl CatchUpManagerComponent {
                 )
             })?;
         if !members.contains(sender) {
-            warn!(
+            trace!(
                 self.log(),
                 "dropping NeedRange for group {} from non-member {}", message.group_id, sender
             );
@@ -663,7 +668,7 @@ impl CatchUpManagerComponent {
             }
         }
         if !invalid_producer_indexes.is_empty() {
-            warn!(
+            trace!(
                 self.log(),
                 "dropping invalid NeedRange producer indexes {:?} for group {} from {}",
                 invalid_producer_indexes,
@@ -697,7 +702,7 @@ impl CatchUpManagerComponent {
         answerable_versions.subtract_sets(&missing_locally);
         let answerable_ranges = answerable_versions.to_message_ranges();
         if answerable_ranges.is_empty() {
-            debug!(
+            trace!(
                 self.log(),
                 "cannot fulfil NeedRange for group {} from {} because none of the requested ranges are locally available",
                 group_id,
@@ -742,6 +747,8 @@ impl CatchUpManagerComponent {
                 Handled::OK
             }
             Ok(updates) => {
+                trace!(self.log(), "Submitting catch-up updates";
+                    "group" => %group_id, "updates" => updates.len());
                 let message = RuntimeMessage::UpdateBatch(UpdateBatchMessage { group_id, updates });
                 self.group_broadcast.trigger(
                     GroupBroadcastPortRequest::build_submit(DeliveryClass::BestEffort)
@@ -759,7 +766,7 @@ impl CatchUpManagerComponent {
                         "catch-up store became globally unusable while fulfilling NeedRange for group {group_id}"
                     ));
                 }
-                warn!(
+                trace!(
                     self.log(),
                     "failed to fulfil NeedRange for group {}: {}", group_id, error
                 );

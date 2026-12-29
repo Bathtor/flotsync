@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_data_types"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "Replicated data structures and schema-aware mutations for FlotSync"
 
@@ -28,7 +28,7 @@ workspace = true
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
-version = "0.0.2"
+version = "0.0.3"
 
 [dependencies.itertools]
 workspace = true

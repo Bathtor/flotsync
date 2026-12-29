@@ -10,6 +10,7 @@ use super::{
         RuntimeSecurityContext,
     },
     group_state::SharedGroupState,
+    logging::RuntimeLog,
     summary_request_manager::SummaryRequestManagerComponent,
 };
 #[cfg(test)]
@@ -232,6 +233,8 @@ pub(super) struct DeliveryRuntimeHostPrepareArgs<'a> {
     pub(super) security: DeliverySecurity,
     /// Ordered TOML fragments merged before the runtime system is built.
     pub(super) runtime_config_fragments: SmallVec<[String; 1]>,
+    /// Supplies custom log output when requested by the embedding application.
+    pub(super) logging: Option<RuntimeLog>,
 }
 
 /// Live internal host for the delivery-layer components used by replication.
@@ -247,6 +250,8 @@ pub(super) struct DeliveryRuntimeHostPrepareArgs<'a> {
 pub(crate) struct DeliveryRuntimeHost {
     system: Option<KompactSystem>,
     topology: Option<RuntimeTopology>,
+    /// Owns the ability to close configured outputs at the end of shutdown.
+    logging: Option<RuntimeLog>,
     group_memberships: Arc<SharedGroupState>,
     control_timeout: Duration,
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
@@ -319,8 +324,10 @@ impl DeliveryRuntimeHost {
             config,
             security,
             runtime_config_fragments,
+            logging,
         } = args;
-        let built_system = build_runtime_system(runtime_config_fragments).await?;
+        let logger = logging.as_ref().map(|log| log.logger().clone());
+        let built_system = build_runtime_system(runtime_config_fragments, logger).await?;
         let system = built_system.system.clone();
         #[cfg(test)]
         let test_support = test_support.materialise(&system);
@@ -388,6 +395,7 @@ impl DeliveryRuntimeHost {
         Ok(Self {
             system: Some(system),
             topology: Some(topology),
+            logging,
             group_memberships,
             control_timeout: host_config.control_timeout,
             external_udp_addr: local_endpoint.local_addr,
@@ -421,6 +429,25 @@ impl DeliveryRuntimeHost {
     }
 
     pub(crate) async fn shutdown(&mut self) -> Result<(), RuntimeHostError> {
+        let logger = self.system.as_ref().map(|system| system.logger().clone());
+        if let Some(logger) = &logger {
+            info!(logger, "Shutting down replication runtime");
+        }
+        let result = self.stop_system().await;
+        if let Some(logger) = &logger {
+            match &result {
+                Ok(()) => info!(logger, "Replication runtime shut down"),
+                Err(error) => error!(logger, "Replication runtime shutdown failed: {error}"),
+            }
+        }
+        if let Some(logging) = self.logging.take() {
+            logging.close().await;
+        }
+        result
+    }
+
+    /// Stops the topology and requests Kompact system shutdown.
+    async fn stop_system(&mut self) -> Result<(), RuntimeHostError> {
         let Some(topology) = self.topology.take() else {
             return Ok(());
         };
@@ -499,6 +526,10 @@ impl Drop for DeliveryRuntimeHost {
         let Some(system) = self.system.take() else {
             return;
         };
+        warn!(
+            system.logger(),
+            "Replication runtime host dropped without graceful shutdown"
+        );
         log::warn!(
             "replication runtime host dropped without graceful shutdown; call ReplicationApi::shutdown().await or ApplicationSynchronisation::shutdown().await before dropping its owning handle"
         );
@@ -540,17 +571,19 @@ impl ReplicationEventListener for StartupEventListener {
 /// Create the Kompact system without retaining its thread-local config state in this future.
 async fn build_runtime_system(
     runtime_config_fragments: SmallVec<[String; 1]>,
+    logger: Option<KompactLogger>,
 ) -> Result<BuiltRuntimeSystem, RuntimeHostError> {
     // KompactConfig contains Rc-backed builders and build() returns a local future. Keep both
     // entirely on the reusable blocking pool until Kompact provides a Send-compatible path:
     // https://github.com/kompics/kompact/issues/232
-    blocking::unblock(move || build_runtime_system_blocking(runtime_config_fragments)).await
+    blocking::unblock(move || build_runtime_system_blocking(runtime_config_fragments, logger)).await
 }
 
 /// Build the test-support system synchronously on a blocking-pool worker.
 #[cfg(any(test, feature = "test-support"))]
 fn build_runtime_system_blocking(
     runtime_config_fragments: SmallVec<[String; 1]>,
+    logger: Option<KompactLogger>,
 ) -> Result<BuiltRuntimeSystem, RuntimeHostError> {
     let local_endpoint_lease =
         reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
@@ -559,8 +592,7 @@ fn build_runtime_system_blocking(
     let mut config = kompact::test_support::test_kompact_config();
     set_test_system_label(&mut config, "replication-runtime-host-test-system");
     enable_bind_reuse_address(&mut config);
-    configure_replication_runtime(&mut config);
-    load_runtime_config_fragments(&mut config, runtime_config_fragments);
+    configure_runtime_system(&mut config, runtime_config_fragments, logger);
     config.set_config_value(
         &config_keys::LOCAL_ENDPOINT_BIND_ADDR,
         local_endpoint_bind_addr,
@@ -580,21 +612,26 @@ fn build_runtime_system_blocking(
 #[cfg(not(any(test, feature = "test-support")))]
 fn build_runtime_system_blocking(
     runtime_config_fragments: SmallVec<[String; 1]>,
+    logger: Option<KompactLogger>,
 ) -> Result<BuiltRuntimeSystem, RuntimeHostError> {
     let mut config = KompactConfig::default();
-    configure_replication_runtime(&mut config);
-    load_runtime_config_fragments(&mut config, runtime_config_fragments);
+    configure_runtime_system(&mut config, runtime_config_fragments, logger);
     let system = config.build().wait().context(BuildSystemSnafu)?;
     Ok(BuiltRuntimeSystem { system })
 }
 
-/// Merge owned runtime configuration fragments in their builder call order.
-fn load_runtime_config_fragments(
+/// Applies the common runtime configuration in builder call order.
+fn configure_runtime_system(
     config: &mut KompactConfig,
     runtime_config_fragments: SmallVec<[String; 1]>,
+    logger: Option<KompactLogger>,
 ) {
+    configure_replication_runtime(config);
     for runtime_config_toml in runtime_config_fragments {
         config.load_config_str(runtime_config_toml);
+    }
+    if let Some(logger) = logger {
+        config.logger(logger);
     }
 }
 

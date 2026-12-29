@@ -1,3 +1,5 @@
+#!/usr/bin/env nu
+
 use release-git.nu *
 use release-packages.nu [release-versions release-plan release-outcomes publish-packages prepared-versions require-unpublished registry-entry sparse-index-path]
 
@@ -45,17 +47,19 @@ def export-destination [mode: string, requested: any] {
 # Execute one release mode in its detached worktree and report crate outcomes.
 def release [context: record, destination: any] {
     print 'Reading workspace package metadata.'
-    let versions = (release-versions (workspace-packages))
-    mut outcomes = (release-outcomes $versions 'archive verification not completed')
+    let members = (workspace-packages)
+    let publishing = ($context.mode == 'publish')
+    let initial = if $publishing { 'registry check not run' } else { 'archive verification not completed' }
+    mut outcomes = (release-outcomes (release-versions $members) $initial)
     let result = (try {
         let creating_candidate = ($context.mode in ['dry-run' prepare])
-        if $creating_candidate {
+        let packages = if $creating_candidate {
             print $"Generating protobuf Rust files from ($context.source)."
             prepare-workspace
+            workspace-packages
         } else {
-            print $"Verifying prepared revision ($context.revision)"
+            $members
         }
-        let packages = (workspace-packages)
         let versions = (release-plan $packages)
         let revision = if $creating_candidate {
             print 'Preparing crate manifests and bundled licences.'
@@ -67,13 +71,16 @@ def release [context: record, destination: any] {
         } else {
             $context.revision
         }
-        let archives = (package-libraries $versions)
-        verify-archives $archives ($context.temp | path join verification)
-        $outcomes = (release-outcomes $versions 'archives verified')
-
-        if $destination != null {
-            print $"Exporting verified archives to ($destination)."
-            export-archives $archives $destination
+        # Preparation verified this commit. Publication still checks the live registry.
+        if not $publishing {
+            print $"Verifying release revision ($revision)"
+            let archives = (package-libraries $versions)
+            verify-archives $archives ($context.temp | path join verification)
+            $outcomes = (release-outcomes $versions 'archives verified')
+            if $destination != null {
+                print $"Exporting verified archives to ($destination)."
+                export-archives $archives $destination
+            }
         }
         let version = $versions.flotsync_replication
         match $context.mode {
@@ -82,6 +89,7 @@ def release [context: record, destination: any] {
                 print $"Prepared ($revision)"
             }
             publish => {
+                print $"Publishing prepared revision ($revision)"
                 check-release-tag $context $version
                 let result = (publish-packages $versions (crates-io-operations))
                 $outcomes = $result.outcomes
@@ -212,7 +220,7 @@ def package-libraries [versions: record] {
 
 # Verify archives in a standalone workspace seeded with the prepared lockfile.
 # Missing generated files, forbidden dependencies and unsuccessful builds or
-# tests must stop the release before archives can be exported or uploaded.
+# tests must stop the release before archives are exported or the candidate is promoted.
 def verify-archives [archives: record, verification_workspace_path: path] {
     let generated = (generated-filenames flotsync_messages/generated)
     print 'Extracting archives for standalone verification.'

@@ -10,7 +10,6 @@ use crate::{
         InterfaceFlags,
         InterfaceMacAddress,
         InterfaceSnapshotEntry,
-        InterfaceSnapshotProvider,
         SystemInterfaceSnapshotProvider,
     },
     kompact::{config::Config, prelude::*},
@@ -39,6 +38,7 @@ use itertools::Itertools;
 use snafu::Snafu;
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -393,21 +393,24 @@ impl PeerAnnouncementComponent {
         peer_announcement_bind_options_from_config(self.ctx.config())
     }
 
-    /// Snapshot interfaces that can receive an IPv4 broadcast announcement.
-    fn get_active_broadcast_interfaces() -> Vec<InterfaceSnapshotEntry> {
-        SystemInterfaceSnapshotProvider
-            .snapshot()
-            .interfaces
-            .into_iter()
-            .filter(|interface| {
-                interface.mac_address.is_some()
-                    && interface.flags.contains(InterfaceFlags::UP)
-                    && !interface.addresses.is_empty()
-                    && interface
-                        .flags
-                        .intersects(InterfaceFlags::LOOPBACK | InterfaceFlags::BROADCAST)
-            })
-            .collect()
+    /// Returns why an interface is ineligible for broadcast, or `None` if it is eligible.
+    fn broadcast_interface_exclusion(
+        interface: &InterfaceSnapshotEntry,
+    ) -> Option<BroadcastInterfaceExclusion> {
+        if interface.mac_address.is_none() {
+            Some(BroadcastInterfaceExclusion::MissingMacAddress)
+        } else if !interface.flags.contains(InterfaceFlags::UP) {
+            Some(BroadcastInterfaceExclusion::InterfaceDown)
+        } else if interface.addresses.is_empty() {
+            Some(BroadcastInterfaceExclusion::NoAssignedAddresses)
+        } else if !interface
+            .flags
+            .intersects(InterfaceFlags::LOOPBACK | InterfaceFlags::BROADCAST)
+        {
+            Some(BroadcastInterfaceExclusion::NoBroadcastOrLoopback)
+        } else {
+            None
+        }
     }
 
     /// Derive the first IPv4 broadcast target reported for one interface.
@@ -436,7 +439,15 @@ impl PeerAnnouncementComponent {
             })
     }
 
-    fn refresh_broadcast_addresses(&mut self, active_interfaces: Vec<InterfaceSnapshotEntry>) {
+    fn refresh_broadcast_addresses(&mut self, mut active_interfaces: Vec<InterfaceSnapshotEntry>) {
+        active_interfaces.retain(|interface| {
+            let exclusion = Self::broadcast_interface_exclusion(interface);
+            if let Some(reason) = &exclusion {
+                debug!(self.log(), "Excluded interface from peer announcement broadcast";
+                    "interface" => &interface.name, "addresses" => ?interface.addresses, "reason" => %reason);
+            }
+            exclusion.is_none()
+        });
         trace!(
             self.log(),
             "There are {} active interfaces: {}",
@@ -459,7 +470,7 @@ impl PeerAnnouncementComponent {
             .collect_vec();
         for mac in deactivated_interfaces {
             self.broadcast_addresses.remove(&mac);
-            debug!(
+            info!(
                 self.log(),
                 "Removed no-longer available interface with MAC={mac}"
             );
@@ -477,20 +488,22 @@ impl PeerAnnouncementComponent {
                 if let Some(address) = self.broadcast_addresses.get_mut(&mac) {
                     if address != &broadcast_address {
                         *address = broadcast_address;
-                        debug!(
+                        info!(
                             self.log(),
-                            "Updated interface with MAC={mac} to broadcast_address={broadcast_address}"
+                            "Updated peer announcement broadcast destination";
+                            "interface" => &interface.name, "destination" => %broadcast_address
                         );
                     }
                 } else {
-                    debug!(
+                    info!(
                         self.log(),
-                        "Added interface with MAC={mac} and broadcast_address={broadcast_address}"
+                        "Selected interface for peer announcement broadcast";
+                        "interface" => &interface.name, "destination" => %broadcast_address
                     );
                     self.broadcast_addresses.insert(mac, broadcast_address);
                 }
             } else {
-                trace!(
+                debug!(
                     self.log(),
                     "Could not find a broadcast address for interface: {}", interface.name
                 );
@@ -516,7 +529,7 @@ impl PeerAnnouncementComponent {
         };
 
         if self.advertised_routes.is_empty() {
-            trace!(
+            debug!(
                 self.log(),
                 "No advertised peer routes available for peer announcement"
             );
@@ -525,7 +538,7 @@ impl PeerAnnouncementComponent {
 
         let targets: HashSet<SocketAddr> = self.broadcast_addresses.values().copied().collect();
         if targets.is_empty() {
-            trace!(
+            debug!(
                 self.log(),
                 "No broadcast targets available for peer announcement"
             );
@@ -546,6 +559,9 @@ impl PeerAnnouncementComponent {
                 target: Some(target),
                 reply_to: reply_to.clone(),
             });
+            debug!(self.log(), "Submitted peer announcement UDP send";
+                "discovery_instance" => %self.options.instance_id, "socket" => %socket_id,
+                "destination" => %target, "transmission" => %transmission_id);
         }
         Handled::OK
     }
@@ -558,6 +574,7 @@ impl PeerAnnouncementComponent {
         handled
     }
 
+    /// Refreshes the interface selection before submitting any scheduled announcements.
     fn run_announcement_cycle(&mut self) -> HandlerResult {
         if self.interface_refresh_in_progress {
             return Handled::OK;
@@ -567,18 +584,22 @@ impl PeerAnnouncementComponent {
         self.spawn_local(|mut async_self| async move {
             // macOS interface discovery can block in CoreWLAN for several seconds. Isolate that
             // synchronous OS call so lifecycle and socket events keep progressing meanwhile.
-            let active_interfaces = blocking::unblock(Self::get_active_broadcast_interfaces).await;
+            let snapshot = blocking::unblock(SystemInterfaceSnapshotProvider::read_snapshot).await;
             async_self.interface_refresh_in_progress = false;
             if !matches!(async_self.state, SocketState::Running { .. }) {
                 return Handled::OK;
             }
-            async_self.refresh_broadcast_addresses(active_interfaces);
+            async_self.refresh_broadcast_addresses(snapshot.interfaces);
             async_self.announce_to_known_targets_and_set_timer()
         });
         Handled::OK
     }
 
     fn replace_advertised_routes(&mut self, routes: Vec<PeerAnnouncementRoute>) -> HandlerResult {
+        if self.advertised_routes != routes {
+            info!(self.log(), "Peer announcement advertised routes changed";
+                "discovery_instance" => %self.options.instance_id, "routes" => ?routes);
+        }
         self.advertised_routes = routes;
         if self.advertised_routes.is_empty() {
             trace!(
@@ -662,7 +683,8 @@ impl PeerAnnouncementComponent {
         socket_id: SocketId,
         local_addr: SocketAddr,
     ) -> HandlerResult {
-        info!(self.log(), "Sending peer announcements from {local_addr}");
+        info!(self.log(), "Peer announcement socket bound at {local_addr}";
+            "socket" => %socket_id, "discovery_instance" => %self.options.instance_id);
         self.state = SocketState::EnablingBroadcast { socket_id };
         self.udp_port.trigger(UdpRequest::Configure {
             socket_id,
@@ -807,20 +829,17 @@ impl PeerAnnouncementComponent {
                 socket_id: result_socket_id,
                 transmission_id,
             } if *result_socket_id == socket_id => {
-                trace!(
-                    self.log(),
-                    "Peer announcement send acknowledged as tx#{:x}", transmission_id.0
-                );
+                debug!(self.log(), "Peer announcement UDP send acknowledged";
+                    "discovery_instance" => %self.options.instance_id, "socket" => %socket_id, "transmission" => %transmission_id);
             }
             UdpSendResult::Nack {
                 socket_id: result_socket_id,
                 transmission_id,
                 reason,
             } if *result_socket_id == socket_id => {
-                debug!(
-                    self.log(),
-                    "Peer announcement send rejected as tx#{:x}: {reason:?}", transmission_id.0
-                );
+                debug!(self.log(), "Peer announcement UDP send failed";
+                    "discovery_instance" => %self.options.instance_id, "socket" => %socket_id,
+                    "transmission" => %transmission_id, "reason" => ?reason);
             }
             _ => {}
         }
@@ -870,6 +889,30 @@ impl Actor for PeerAnnouncementComponent {
         match msg {
             PeerAnnouncementMessage::SendResult(result) => self.handle_send_result(&result),
         }
+    }
+}
+
+/// Explains why an interface is ineligible for peer-announcement broadcasts.
+enum BroadcastInterfaceExclusion {
+    /// The interface does not expose a MAC address.
+    MissingMacAddress,
+    /// The interface is administratively down.
+    InterfaceDown,
+    /// The interface has no assigned addresses.
+    NoAssignedAddresses,
+    /// The interface is neither a loopback interface nor broadcast-capable.
+    NoBroadcastOrLoopback,
+}
+
+impl fmt::Display for BroadcastInterfaceExclusion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self {
+            Self::MissingMacAddress => "missing MAC address",
+            Self::InterfaceDown => "interface is down",
+            Self::NoAssignedAddresses => "no assigned addresses",
+            Self::NoBroadcastOrLoopback => "neither loopback nor broadcast",
+        };
+        formatter.write_str(reason)
     }
 }
 

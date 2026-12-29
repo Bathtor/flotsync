@@ -8,6 +8,7 @@ use super::{
     StoreError,
     StoreSecretKeyId,
 };
+use crate::RuntimeLoggingError;
 use flotsync_core::{ApplicationId, GroupId, MemberIdentity, membership::GroupMembersError};
 use flotsync_security::LocalStoreSecretError;
 pub use flotsync_utils::BoxError;
@@ -487,6 +488,16 @@ impl ErrorClassificationSource for LoadSecurityError {
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)), module(load_error))]
 pub enum LoadError {
+    /// Runtime log output could not be configured or opened.
+    #[snafu(display(
+        "Failed to open runtime logging for application '{application_id}': {source}"
+    ))]
+    Logging {
+        /// Identifies the application that requested log output.
+        application_id: ApplicationId,
+        /// Describes the invalid log setting or filesystem failure.
+        source: RuntimeLoggingError,
+    },
     /// Required application inputs were omitted from the runtime builder.
     #[snafu(display(
         "Cannot load replication for application '{application_id}'; missing required builder inputs: {}.",
@@ -531,7 +542,8 @@ impl ErrorClassificationSource for LoadError {
         match self {
             Self::StoreAccess { source, .. } => source.error_classification(),
             Self::Security { source, .. } => source.error_classification(),
-            Self::MissingBuilderInputs { .. }
+            Self::Logging { .. }
+            | Self::MissingBuilderInputs { .. }
             | Self::Runtime { .. }
             | Self::Unavailable { .. }
             | Self::SynchronisationIncomplete { .. } => None,

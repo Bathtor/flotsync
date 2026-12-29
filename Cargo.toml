@@ -49,7 +49,7 @@ rustversion = "1"
 sealed = "0.7"
 self_cell = "1.3"
 uuid = "1"
-kompact = "0.12"
+kompact = { version = "0.12", default-features = false, features = ["use_local_executor"] }
 log = "0.4"
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-smol"] }
 trybuild = "1"
