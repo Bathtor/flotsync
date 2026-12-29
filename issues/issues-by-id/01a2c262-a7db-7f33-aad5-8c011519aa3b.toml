@@ -2,12 +2,23 @@ id = "01a2c262-a7db-7f33-aad5-8c011519aa3b"
 ref = "flotsync-m41.1"
 title = "Design summary refresh triggers across reconnects"
 body = """
-M41-2. Decide when a reconnect requires a fresh observation of peer progress. A delayed response may describe the peer before an offline write. Matching the earlier correlation can consume the only outstanding operation after the reconnect trigger was suppressed. The intermittent timeout during flotsync-iyp is a lead, not a confirmed ordering. See the parent comment and flotsync-jpb for route lease renewal behaviour.
+M41-2. A delayed response may describe peer progress before an offline write. The intermittent flotsync-iyp timeout is a lead, not a confirmed ordering. See the parent comment.
 
-Trace disconnect before or after peer snapshot creation, reconnect before or after timeout, missing and delayed responses, repeated route changes and stable connectivity after reconnect. Distinguish retrying an operation from starting a fresh one. Design triggers that recover offline updates without unbounded parallel work or repeated refreshes for unchanged routes. Verify with deterministic event ordering and an end-to-end catch-up test. No trigger policy has been chosen."""
-status = "open"
+Agreed option B. On direct peer unavailability followed by availability, require a fresh summary for each eligible shared group. Start with a new UUID if idle or the previous response timed out (including Retryable and Acknowledged). If still submitting or waiting for the response, coalesce reconnects into one refresh demand. On completion or timeout, start one fresh operation if still reachable and eligible. If offline wait for reconnection. Handle admission feedback races, late responses and old timers safely. Preserve processing of useful older responses. Timeout alone without reconnect must not trigger new work. Ignore non-empty route replacements and relay changes. Preserve group opening and application semantics.
+
+Verify deterministic orderings including delayed and missing responses, repeated disconnects, reconnect before and after timeout, and end-to-end catch-up of an offline write on stable connectivity. Keep one current operation per target. Superseded reliable deliveries may continue. No delivery cancellation, periodic refresh, wire changes, lease policy (flotsync-jpb) or invitation policy (flotsync-m41.2)."""
+status = "closed"
+status_reason = "Completed reconnect-triggered summary refreshes and verified offline catch-up after a delayed reply."
 type = "task"
 priority = 1
+assignee = "Codex"
 parent = "01a2c1c1-80d9-7b20-b38c-6a851b063d11"
 created_at = "2026-12-29T15:19:35.131535Z"
-updated_at = "2026-12-29T15:19:35.131535Z"
+updated_at = "2026-12-29T17:00:54.530394Z"
+closed_at = "2026-12-29T17:00:54.530394Z"
+
+[[comments]]
+id = "01a2c2bf-6b82-7c12-853a-7fdd6bc3e2dd"
+author = "lkroll"
+body = "Completed reconnect-triggered summary refreshes and verified offline catch-up after a delayed reply."
+created_at = "2026-12-29T17:00:54.530394Z"
