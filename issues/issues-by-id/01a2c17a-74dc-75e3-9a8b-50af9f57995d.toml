@@ -1,0 +1,13 @@
+id = "01a2c17a-74dc-75e3-9a8b-50af9f57995d"
+ref = "flotsync-vzz"
+title = "Keep the runtime logger alive until asynchronous host shutdown finishes"
+body = "DeliveryRuntimeHost::drop and the stop_all failure path in runtime/host/mod.rs call Kompact shutdown_async. The task can still log after the host releases the last RuntimeLog guard, which stops the worker. A late write to the fused drain can panic. Check the shutdown timeout path too. Keep the guard alive until the last shutdown log and cover the ordering with a regression test. This predates the load future fix."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-29T11:05:57.724121Z"
+updated_at = "2026-12-29T11:06:07.139484Z"
+
+[[links]]
+target = "01a2c177-c80e-7ad0-8f4e-a92cc7653877"
+label = "discovered from"

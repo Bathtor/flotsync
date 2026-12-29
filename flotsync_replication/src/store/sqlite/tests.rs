@@ -628,7 +628,8 @@ fn reliable_delivery_stage_retries_are_idempotent_and_preserve_the_original_work
         let mut changed_recipient = first.clone();
         changed_recipient.metadata.recipient = third_member();
         let mut changed_timestamp = first.clone();
-        changed_timestamp.metadata.first_submitted_at += Duration::from_nanos(1);
+        // Windows SystemTime has 100 ns precision.
+        changed_timestamp.metadata.first_submitted_at += Duration::from_nanos(100);
         for changed in [changed_envelope, changed_recipient, changed_timestamp] {
             let error = store
                 .stage_reliable_delivery_work(batch, changed)

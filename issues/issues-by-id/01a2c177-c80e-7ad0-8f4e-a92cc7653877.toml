@@ -1,0 +1,18 @@
+id = "01a2c177-c80e-7ad0-8f4e-a92cc7653877"
+ref = "flotsync-g1a"
+title = "Fix runtime load Send regression and Windows retry timestamp test"
+body = "Match the owned load result, convert successful loads and log and close on error before returning the original error. Change the SQLite retry test timestamp increment to 100 ns for Windows. Verify the Send compile test and conflicting retries. UDP flakiness is out of scope."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+created_at = "2026-12-29T11:03:02.414988Z"
+updated_at = "2026-12-29T11:09:42.483963Z"
+closed_at = "2026-12-29T11:09:42.483963Z"
+
+[[comments]]
+id = "01a2c17d-e2d3-7ef1-8dc2-e0ee52f40210"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-29T11:09:42.483963Z"
