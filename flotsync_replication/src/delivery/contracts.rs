@@ -17,7 +17,7 @@ use flotsync_utils::BoxFuture;
 use futures_util::FutureExt as _;
 use kompact::prelude::{Port, Recipient};
 use snafu::Snafu;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use uuid::Uuid;
 
 pub use flotsync_routes::DiscoveryRouteUpdate;
@@ -55,8 +55,19 @@ impl Port for ReliableDeliveryPort {
 /// Requests sent into the reliable-delivery component.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReliableDeliveryPortRequest {
-    /// Submits one message for ordinary delivery. The message ID must be fresh.
-    Submit(ReliableDeliverySubmit),
+    /// Submits a complete envelope for ordinary delivery.
+    ///
+    /// Duplicate checks use only the message ID. The caller must use the same ID only for the
+    /// same logical message. A duplicate submission may be admitted as new work after the ID
+    /// reservation expires or after a restart.
+    Submit {
+        /// Contains the complete envelope to deliver if admitted.
+        submit: ReliableDeliverySubmit,
+        /// Receives one immediate private admission result when present. The caller must connect
+        /// to exactly one provider. No later delivery outcomes are sent to this recipient.
+        /// When absent, the provider logs a warning on duplicate admission.
+        reply_to: Option<Recipient<ReliableDeliverySubmitResult>>,
+    },
     /// Stages the first message of a new batch and sends a private reply.
     ///
     /// Success confirms that the first message was sealed and stored. It is
@@ -71,6 +82,54 @@ pub enum ReliableDeliveryPortRequest {
         /// Receives the batch handle or the staging failure.
         reply_to: Recipient<ReliableDeliveryStageResult>,
     },
+}
+
+/// Reports an ordinary submission's immediate admission outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReliableDeliverySubmitResult {
+    /// Identifies the submitted message.
+    pub message_id: MessageId,
+    /// Reports whether the submission was admitted or duplicates a reserved ID.
+    pub outcome: ReliableDeliverySubmitOutcome,
+}
+
+/// Describes how reliable delivery handled one ordinary submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReliableDeliverySubmitOutcome {
+    /// Accepted the work for preparation and delivery.
+    Admitted,
+    /// Rejected a duplicate and reports the observed status of the original work.
+    Duplicate(ReliableDeliveryDuplicateStatus),
+}
+
+/// Reports the original work's status when reliable delivery rejects a duplicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReliableDeliveryDuplicateStatus {
+    /// The original work is still being prepared or delivered, including retries.
+    Pending,
+    /// The recipient acknowledged the original message.
+    Acknowledged {
+        /// Reserves the ID until this deadline or later if cleanup is still pending.
+        reserved_until: Instant,
+    },
+    /// Delivery stopped with a permanent failure. The original message must not be retried automatically.
+    PermanentlyFailed {
+        /// Identifies the class of permanent failure.
+        reason: ReliableDeliveryPermanentFailure,
+        /// Reserves the ID until this deadline or later if cleanup is still pending.
+        reserved_until: Instant,
+    },
+}
+
+/// Categorises a permanent failure of one outbound message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReliableDeliveryPermanentFailure {
+    /// Security preparation permanently rejected the submission before persistence.
+    PreparationRejected,
+    /// The stored envelope was invalid or its row was missing during loading.
+    InvalidStoredEnvelope,
+    /// Route transport rejected the stored envelope as an invalid payload.
+    InvalidTransportPayload,
 }
 
 /// Reports the outcome of staging the first message of a batch.

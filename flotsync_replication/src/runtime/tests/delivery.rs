@@ -19,7 +19,7 @@ fn pending_apply_need_retries_after_route_appears() {
     let _runtime_endpoint_leases =
         reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
     let dataset_id = docs_dataset_id();
-    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust();
+    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust(None);
     let alice_member = alice_fixture.local_member.clone();
     let bob_member = bob_fixture.local_member.clone();
     let alice_runtime = &alice_fixture.runtime;
@@ -112,8 +112,7 @@ fn pending_apply_need_retries_after_route_appears() {
 fn route_reestablishment_repairs_update_missed_while_disconnected() {
     let _runtime_endpoint_leases =
         reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
-    let dataset_id = docs_dataset_id();
-    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust();
+    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust(None);
     let alice_member = alice_fixture.local_member.clone();
     let bob_member = bob_fixture.local_member.clone();
     let alice_runtime = &alice_fixture.runtime;
@@ -127,37 +126,195 @@ fn route_reestablishment_repairs_update_missed_while_disconnected() {
     alice_runtime
         .install_group_for_test(group_id, members.clone())
         .expect("alice group should install");
+    let initial_title = "repaired on initial connection";
+    let initial_row_id = seed_first_title_update(
+        alice_runtime,
+        &alice_member,
+        group_id,
+        50_253,
+        initial_title,
+    );
+    bob_runtime
+        .install_group_for_test(group_id, members)
+        .expect("bob group should install");
+    bob_fixture.listener.wait_for_data_change_count(1);
+    let initial_change = CapturedDataChange {
+        rows: vec![CapturedRowChange::Upsert {
+            row_id: initial_row_id,
+            title: initial_title.to_owned(),
+        }],
+    };
+    assert_eq!(
+        bob_fixture.listener.captured_data_changes(),
+        std::slice::from_ref(&initial_change)
+    );
+
+    alice_runtime.withdraw_direct_peer_routes_for_test(bob_member.clone());
+    bob_runtime.withdraw_direct_peer_routes_for_test(alice_member.clone());
+    let offline_change =
+        publish_title_for_catch_up(alice_runtime, group_id, 50_252, "repaired after reconnect");
+    assert_eq!(
+        bob_fixture.listener.captured_data_changes(),
+        std::slice::from_ref(&initial_change)
+    );
+
+    publish_direct_peer_routes(alice_runtime, &alice_member, bob_runtime, &bob_member);
+    bob_fixture.listener.wait_for_data_change_count(2);
+    assert_eq!(
+        bob_fixture.listener.captured_data_changes(),
+        [initial_change, offline_change]
+    );
+}
+
+#[test]
+fn route_renewal_repairs_update_missed_while_reachable() {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    // Bob starts renewal after one second while the existing route is still valid.
+    let (alice, bob) = load_title_runtime_pair_with_trust(Some(
+        r"
+        [flotsync.discovery.route-establishment]
+        reachable-lease = '45s'
+        renewal-window = '44s'
+        ",
+    ));
+    let group_id = GroupId(Uuid::from_u128(50_271));
+    let members =
+        GroupMembers::from_ordered_members([alice.local_member.clone(), bob.local_member.clone()])
+            .expect("group members should build");
+    alice
+        .runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("Alice's group should install");
+    bob.runtime
+        .install_group_for_test(group_id, members)
+        .expect("Bob's group should install");
+
+    let (row_id, first, second) =
+        consecutive_title_update_messages(group_id, docs_dataset_id(), 50_272);
+    let first_versions = first.read_versions.with_update_applied(first.update_id);
+    let second_versions = second.read_versions.with_update_applied(second.update_id);
+    seed_title_update(&alice.runtime, &alice.local_member, first);
+
+    alice.runtime.publish_direct_peer_route_for_test(
+        bob.local_member.clone(),
+        bob.runtime.advertised_loopback_udp_addr_for_test(),
+    );
+    bob.runtime
+        .replace_route_establishment_watches_for_test(vec![
+            flotsync_routes::route_establishment::WatchedRoute {
+                route: flotsync_discovery::protocol::DiscoveryRoute::Udp(
+                    alice.runtime.advertised_loopback_udp_addr_for_test(),
+                ),
+                expected_member: Some(alice.local_member.clone()),
+            },
+        ]);
+    bob.listener.wait_for_data_change_count(1);
+    assert_eq!(
+        group_read_token(&bob.runtime, group_id).version(),
+        &first_versions
+    );
+    assert!(
+        bob.runtime
+            .knows_direct_peer_route_for_test(&alice.local_member)
+    );
+
+    seed_title_update(&alice.runtime, &alice.local_member, second);
+
+    assert_consecutive_title_changes(&bob.listener, &row_id);
+    assert_eq!(
+        group_read_token(&bob.runtime, group_id).version(),
+        &second_versions
+    );
+}
+
+#[test]
+fn delayed_pre_disconnect_summary_is_followed_by_catch_up_after_reconnect() {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    // The pre-disconnect response must end the wait, so give the bounded setup ample time.
+    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust(Some(
+        r"
+        [flotsync.replication.runtime]
+        summary-request-timeout = '120s'
+        ",
+    ));
+    let alice_member = alice_fixture.local_member.clone();
+    let bob_member = bob_fixture.local_member.clone();
+    let alice_runtime = &alice_fixture.runtime;
+    let bob_runtime = &bob_fixture.runtime;
+    let group_id = GroupId(Uuid::from_u128(50_261));
+    let members =
+        GroupMembers::from_ordered_members(vec![alice_member.clone(), bob_member.clone()])
+            .expect("group members should build");
+    alice_runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("alice group should install");
     bob_runtime
         .install_group_for_test(group_id, members)
         .expect("bob group should install");
 
-    alice_runtime.withdraw_direct_peer_routes_for_test(bob_member.clone());
+    // Bob can ask Alice for a summary. Alice has no direct route for delivering her reply.
+    let alice_addr = alice_runtime.advertised_loopback_udp_addr_for_test();
+    bob_runtime.publish_direct_peer_route_for_test(alice_member.clone(), alice_addr);
+    eventually(
+        TEST_WAIT_TIMEOUT,
+        || {
+            wait_for_test_reply(alice_fixture.store.load_reliable_delivery_work_metadata())
+                .expect("Alice's outbound work should load")
+                .iter()
+                .any(|work| work.recipient == bob_member)
+        },
+        "Alice should queue the reply to Bob's initial summary request",
+    );
     bob_runtime.withdraw_direct_peer_routes_for_test(alice_member.clone());
-    let row_id = test_row_id(group_id, dataset_id.clone(), 50_252);
-    let read_token = group_read_token(alice_runtime.as_ref(), group_id);
+
+    let offline_change = publish_title_for_catch_up(
+        alice_runtime,
+        group_id,
+        50_262,
+        "written after the initial summary",
+    );
+    assert_eq!(bob_fixture.listener.captured_data_changes(), []);
+
+    // Reconnect Bob while he is still waiting. Then open the reverse route for the old reply.
+    bob_runtime.publish_direct_peer_route_for_test(alice_member, alice_addr);
+    alice_runtime.publish_direct_peer_route_for_test(
+        bob_member,
+        bob_runtime.advertised_loopback_udp_addr_for_test(),
+    );
+    bob_fixture.listener.wait_for_data_change_count(1);
+    assert_eq!(
+        bob_fixture.listener.captured_data_changes(),
+        [offline_change]
+    );
+}
+
+/// Publishes one title change and returns the event expected at the peer after catch-up.
+fn publish_title_for_catch_up(
+    runtime: &ReplicationRuntime,
+    group_id: GroupId,
+    raw_row_id: u128,
+    title: &str,
+) -> CapturedDataChange {
+    let row_id = test_row_id(group_id, docs_dataset_id(), raw_row_id);
+    let read_token = group_read_token(runtime, group_id);
     publish_changes(
-        alice_runtime.as_ref(),
+        runtime,
         read_token,
         vec![RowMutation::Upsert {
             row_id: row_id.clone(),
             row: crate::row_values! {
-                "title" => "repaired after reconnect",
+                "title" => title,
             },
         }],
     );
-    assert!(bob_fixture.listener.captured_data_changes().is_empty());
-
-    publish_direct_peer_routes(alice_runtime, &alice_member, bob_runtime, &bob_member);
-    bob_fixture.listener.wait_for_data_change_count(1);
-    assert_eq!(
-        bob_fixture.listener.captured_data_changes(),
-        vec![CapturedDataChange {
-            rows: vec![CapturedRowChange::Upsert {
-                row_id,
-                title: "repaired after reconnect".to_owned(),
-            }],
-        }]
-    );
+    CapturedDataChange {
+        rows: vec![CapturedRowChange::Upsert {
+            row_id,
+            title: title.to_owned(),
+        }],
+    }
 }
 
 #[test]
@@ -506,6 +663,115 @@ fn group_invitation_reaches_trusted_member_without_shared_group() {
 }
 
 #[test]
+fn accepting_invitation_catches_up_with_already_reachable_inviter() {
+    assert_invitation_catch_up(true);
+}
+
+#[test]
+fn accepting_invitation_catches_up_when_inviter_becomes_reachable() {
+    assert_invitation_catch_up(false);
+}
+
+/// Checks automatic catch-up with the inviter's route published before or after acceptance.
+fn assert_invitation_catch_up(inviter_reachable_before_acceptance: bool) {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    let (alice, bob) = load_title_runtime_pair_with_trust(None);
+    let members = vec![alice.local_member.clone(), bob.local_member.clone()];
+    alice.runtime.publish_direct_peer_route_for_test(
+        bob.local_member.clone(),
+        bob.runtime.advertised_loopback_udp_addr_for_test(),
+    );
+    let group_id = wait_for_test_reply(alice.runtime.create_group(CreateGroupRequest {
+        members: members.clone(),
+        group_schema: docs_group_schema(),
+        ..Default::default()
+    }))
+    .expect("inviter should create and distribute the group");
+    let initial_versions = VersionVector::initial(NonZeroUsize::new(2).unwrap());
+    let title = "published before acceptance";
+    let row_id =
+        seed_first_title_update(&alice.runtime, &alice.local_member, group_id, 50_401, title);
+
+    let publish_inviter_route = || {
+        bob.runtime.publish_direct_peer_route_for_test(
+            alice.local_member.clone(),
+            alice.runtime.advertised_loopback_udp_addr_for_test(),
+        );
+    };
+    if inviter_reachable_before_acceptance {
+        publish_inviter_route();
+    }
+    assert_eq!(
+        bob.runtime
+            .knows_direct_peer_route_for_test(&alice.local_member),
+        inviter_reachable_before_acceptance
+    );
+    accept_one_creation_invitation(&bob.listener, group_id, &members);
+    if !inviter_reachable_before_acceptance {
+        assert_eq!(
+            group_read_token(&bob.runtime, group_id).version(),
+            &initial_versions
+        );
+        publish_inviter_route();
+    }
+
+    bob.listener.wait_for_data_change_count(2);
+    assert_eq!(
+        bob.listener.captured_data_changes(),
+        [
+            CapturedDataChange { rows: Vec::new() },
+            CapturedDataChange {
+                rows: vec![CapturedRowChange::Upsert {
+                    row_id,
+                    title: title.to_owned(),
+                }],
+            },
+        ]
+    );
+    assert_eq!(
+        group_read_token(&bob.runtime, group_id).version(),
+        &initial_versions.with_version_at(0, 1)
+    );
+}
+
+/// Seeds the first member's first update in a two-member title group without a live broadcast.
+fn seed_first_title_update(
+    runtime: &ReplicationRuntime,
+    first_member: &MemberIdentity,
+    group_id: GroupId,
+    row_raw: u128,
+    title: &str,
+) -> RowId {
+    let (row_id, update) = title_update_message(
+        group_id,
+        docs_dataset_id(),
+        row_raw,
+        title,
+        UpdateId {
+            node_index: 0,
+            version: 1,
+        },
+        VersionVector::initial(NonZeroUsize::new(2).unwrap()),
+    );
+    seed_title_update(runtime, first_member, update);
+    row_id
+}
+
+/// Stores a title update for catch-up without broadcasting it to peers.
+fn seed_title_update(runtime: &ReplicationRuntime, member: &MemberIdentity, update: UpdateMessage) {
+    runtime
+        .apply_update_batch_for_test(
+            member.clone(),
+            UpdateBatchMessage {
+                group_id: update.group_id,
+                updates: vec![update],
+            },
+        )
+        .expect("title update should persist without a live broadcast");
+}
+
+#[test]
 fn inbound_updates_buffer_until_causal_dependencies_are_met_and_ignore_duplicates() {
     // Causal buffering path:
     // 1. install a two-member group only on Bob,
@@ -728,7 +994,7 @@ fn distributing_group_ignores_updates_and_catches_up_when_it_opens() {
     let dataset_id = docs_dataset_id();
     let members = GroupMembers::from_ordered_members([alice.clone(), bob.clone()])
         .expect("group should build");
-    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust();
+    let (alice_fixture, bob_fixture) = load_title_runtime_pair_with_trust(None);
     let alice_runtime = &alice_fixture.runtime;
     alice_runtime
         .install_group_for_test(group_id, members.clone())

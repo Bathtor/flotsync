@@ -475,12 +475,26 @@ pub(super) fn load_runtime_fixture(
     local_member: MemberIdentity,
     application_schemas: &'static ApplicationSchemas,
 ) -> RuntimeFixture<SqliteReplicationStore> {
+    load_runtime_fixture_with_config(application_id, local_member, application_schemas, None)
+}
+
+/// Loads a runtime fixture with an optional TOML override.
+fn load_runtime_fixture_with_config(
+    application_id: ApplicationId,
+    local_member: MemberIdentity,
+    application_schemas: &'static ApplicationSchemas,
+    runtime_config_toml: Option<&str>,
+) -> RuntimeFixture<SqliteReplicationStore> {
     let listener = Arc::new(ListenerStub::default());
     let store = sqlite_store(local_member);
     let local_member = wait_for_test_reply(store.local_member_identity())
         .expect("local member identity should load");
     let builder = runtime_builder(application_id, store.clone(), listener.clone())
         .application_schemas(application_schemas);
+    let builder = match runtime_config_toml {
+        Some(config) => builder.runtime_config_toml(config),
+        None => builder,
+    };
     let runtime = load_runtime(builder);
     RuntimeFixture {
         local_member,
@@ -1162,7 +1176,10 @@ fn assert_uncertain_key_commit(error: &impl ErrorClassificationSource, store: Er
     );
 }
 
-pub(super) fn load_title_runtime_pair_with_trust() -> (
+/// Loads a mutually trusted pair of title runtimes with an optional TOML override for Bob.
+pub(super) fn load_title_runtime_pair_with_trust(
+    bob_runtime_config_toml: Option<&str>,
+) -> (
     RuntimeFixture<SqliteReplicationStore>,
     RuntimeFixture<SqliteReplicationStore>,
 ) {
@@ -1173,8 +1190,12 @@ pub(super) fn load_title_runtime_pair_with_trust() -> (
         alice_member.clone(),
         &TITLE_APPLICATION_SCHEMAS,
     );
-    let bob_fixture =
-        load_runtime_fixture(app_bob_id(), bob_member.clone(), &TITLE_APPLICATION_SCHEMAS);
+    let bob_fixture = load_runtime_fixture_with_config(
+        app_bob_id(),
+        bob_member.clone(),
+        &TITLE_APPLICATION_SCHEMAS,
+        bob_runtime_config_toml,
+    );
     provision_test_security(
         alice_fixture.store.as_ref(),
         &alice_member,

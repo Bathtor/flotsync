@@ -1,0 +1,13 @@
+id = "01a2c2d7-4a98-7fc2-b441-964280f8f6fc"
+ref = "flotsync-vtw"
+title = "Evaluate bounding queued automatic summaries across restarts"
+body = "Follow-up to flotsync-m41.2. Reliable delivery restores queued requests after restart but a replacement summary manager lacks their group, peer and operation ID association. Repeated restarts with a non-responding peer could accumulate work. If this becomes significant, evaluate non-persistent reliable delivery for automatic summaries or persisting and restoring summary request state. Compare restart catch-up, stale observations, storage consistency and resource use. Exercise repeated restarts with one silent peer and eventual recovery. No change to application summaries or invitation delivery is implied."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-29T17:26:58.968971Z"
+updated_at = "2026-12-29T17:27:11.15518Z"
+
+[[links]]
+target = "01a2c262-a7ff-7411-8b41-32f2ffde62f2"
+label = "discovered from"

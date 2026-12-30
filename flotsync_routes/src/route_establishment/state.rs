@@ -6,7 +6,7 @@ use flotsync_messages::discovery as discovery_proto;
 use flotsync_security::{FrameSignature, KeyFingerprint};
 use kompact::prelude::ScheduledTimer;
 use snafu::Snafu;
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Instant};
 use uuid::Uuid;
 
 /// Manual route-establishment watch supplied by a local caller.
@@ -26,6 +26,15 @@ pub struct WatchedRouteState {
     pub verification: RouteVerificationState,
     /// Members authenticated by the latest response containing a valid signed claim.
     pub identified_members: TrieSet,
+    /// Records that an announcement-based probe should start on the next local endpoint binding.
+    ///
+    /// An announcement received while unbound or the loss of an endpoint with current
+    /// verification sets this flag. Starting a probe clears it.
+    pub probe_on_binding: bool,
+    /// Owns the next scheduled manual probe, or is absent when no manual probe is scheduled.
+    pub manual_probe_timer: Option<ScheduledTimer>,
+    /// Counts attempts shared with the manual watch for the current lease.
+    pub manual_renewal_attempts: ManualRenewalAttempts,
 }
 
 impl WatchedRouteState {
@@ -35,6 +44,9 @@ impl WatchedRouteState {
             interest: RouteInterest::NONE,
             verification: RouteVerificationState::Known,
             identified_members: TrieSet::new(),
+            probe_on_binding: false,
+            manual_probe_timer: None,
+            manual_renewal_attempts: ManualRenewalAttempts::Unstarted,
         }
     }
 
@@ -43,19 +55,16 @@ impl WatchedRouteState {
         self.interest.should_watch()
     }
 
-    /// Return whether this route already has a scheduled probe or reachability timeout.
-    pub fn has_active_timeout(&self) -> bool {
-        self.verification.has_active_timeout()
-    }
-
     /// Return the active probe state, if this route is being probed.
     pub fn pending_probe(&self) -> Option<&PendingProbe> {
         self.verification.pending_probe()
     }
 
-    /// Return members currently published through this route without cloning the set.
+    /// Return the published member set, or `None` if this route has no verified lease.
     pub fn reachable_members(&self) -> Option<&TrieSet> {
-        self.verification.reachable_members()
+        self.verification
+            .verified_route()
+            .map(|verified| &verified.published_members)
     }
 
     /// Replace identities with those authenticated by the latest qualifying response.
@@ -63,33 +72,35 @@ impl WatchedRouteState {
         self.identified_members = members;
     }
 
-    /// Reconcile currently published members after route interest changes.
+    /// Replace the verification state and return the superseded timers for cancellation.
     ///
-    /// This only narrows or withdraws verification state. It must not change the route's interest
-    /// sources; callers still decide whether a route with no remaining interest should be staled.
-    pub(super) fn reconcile_reachable_members_with_interest(
-        &mut self,
-    ) -> RouteInterestReconciliation {
-        let Some(current_members) = self.reachable_members() else {
-            return RouteInterestReconciliation::UNCHANGED;
+    /// A new lease or invalidation also resets the manual attempt count and the manual timer.
+    pub fn replace_verification(&mut self, verification: RouteVerificationState) -> RouteTimers {
+        let previous = std::mem::replace(&mut self.verification, verification);
+        let mut timers = previous.into_timers();
+        self.manual_renewal_attempts = ManualRenewalAttempts::Unstarted;
+        timers.manual_probe = self.manual_probe_timer.take();
+        timers
+    }
+
+    /// Restrict published members after route interest changes.
+    ///
+    /// The caller must invalidate verification if the new interest permits no members.
+    pub fn reconcile_reachable_members_with_interest(&mut self) -> RouteInterestReconciliation {
+        let (RouteVerificationState::Reachable(verified)
+        | RouteVerificationState::Renewing { verified, .. }) = &mut self.verification
+        else {
+            return RouteInterestReconciliation::Unchanged;
         };
-        let permitted_members = permitted_reachable_members(&self.interest, current_members);
-        let Cow::Owned(permitted_members) = permitted_members else {
-            // If the permitted set is just a reference to `current_members`,
-            // then nothing has changed.
-            return RouteInterestReconciliation::UNCHANGED;
-        };
-        if permitted_members.is_empty() {
-            return RouteInterestReconciliation {
-                requires_snapshot_changes: true,
-                timer_to_cancel: self.verification.mark_stale(),
-            };
-        }
-        self.verification
-            .replace_reachable_members(permitted_members);
-        RouteInterestReconciliation {
-            requires_snapshot_changes: true,
-            timer_to_cancel: None,
+        match permitted_reachable_members(&self.interest, &verified.published_members) {
+            Cow::Borrowed(_) => RouteInterestReconciliation::Unchanged,
+            Cow::Owned(permitted_members) if permitted_members.is_empty() => {
+                RouteInterestReconciliation::Withdraw
+            }
+            Cow::Owned(permitted_members) => {
+                verified.published_members = permitted_members;
+                RouteInterestReconciliation::Narrowed
+            }
         }
     }
 }
@@ -223,19 +234,34 @@ impl ManualMemberFilter {
     }
 }
 
-/// Side effects required after reconciling route interest against reachable members.
-pub(super) struct RouteInterestReconciliation {
-    /// Whether the published member snapshot needs to be rebuilt.
-    pub(super) requires_snapshot_changes: bool,
-    /// Probe or reachable-lease timer replaced by reconciliation and still requiring cancellation.
-    pub(super) timer_to_cancel: Option<ScheduledTimer>,
+/// Result of applying current route interest to published members.
+pub enum RouteInterestReconciliation {
+    /// No members were removed from the verified route.
+    Unchanged,
+    /// Some members were removed and the remaining verified members may stay published.
+    Narrowed,
+    /// All members must be removed and the existing lease and probe must be discarded.
+    Withdraw,
 }
 
-impl RouteInterestReconciliation {
-    const UNCHANGED: Self = Self {
-        requires_snapshot_changes: false,
-        timer_to_cancel: None,
-    };
+/// Tracks how many renewal attempts the manual watch has used for the current lease.
+pub enum ManualRenewalAttempts {
+    /// No renewal attempt has started since this lease or manual watch began.
+    Unstarted,
+    /// The first attempt has started, allowing one scheduled retry if it fails.
+    One,
+    /// At least two attempts have started, so the watch must wait for expiry.
+    TwoOrMore,
+}
+
+impl ManualRenewalAttempts {
+    /// Count a renewal attempt initiated while the route is manually watched.
+    pub fn count_attempt(&mut self) {
+        *self = match self {
+            Self::Unstarted => Self::One,
+            Self::One | Self::TwoOrMore => Self::TwoOrMore,
+        };
+    }
 }
 
 /// Return current members when all are permitted, otherwise allocate only the permitted subset.
@@ -250,8 +276,8 @@ fn permitted_reachable_members<'a>(
         return Cow::Borrowed(members);
     }
 
-    // `owned_keys` yields owned identifiers. Moving each key through `MemberIdentity` and back
-    // lets the typed predicate inspect it while retaining accepted keys without cloning them.
+    // `owned_keys` yields owned identifiers. Moving each key into `MemberIdentity` and back
+    // lets the typed predicate inspect it and reuse accepted keys without cloning them.
     let permitted = members
         .owned_keys()
         .filter_map(|member| {
@@ -268,154 +294,209 @@ fn permitted_reachable_members<'a>(
 
 /// Mutable verification state for one route.
 pub enum RouteVerificationState {
-    /// Route is watched but not verified by a signed introduction.
+    /// The route is watched and has not been probed.
     Known,
-    /// Route has an active introduction probe.
-    Probing { pending_probe: PendingProbe },
-    /// Route has a verified claim and is published until its lease expires.
-    Reachable {
-        reachable_lease: ScheduledTimer,
-        published_members: TrieSet,
+    /// An initial introduction probe is active and the route has no verified lease.
+    Probing(PendingProbe),
+    /// The route is published and has no active introduction probe.
+    Reachable(VerifiedRoute),
+    /// The route remains published under its existing lease while a renewal probe is active.
+    Renewing {
+        /// Owns the verified lease independently of the probe result.
+        verified: VerifiedRoute,
+        /// Owns the only active introduction probe for this route.
+        pending_probe: PendingProbe,
     },
-    /// Route previously failed or expired and is not currently published.
+    /// A probe failed or verification ended, and the route is no longer published.
     Stale,
 }
 
 impl RouteVerificationState {
-    /// Returns whether this route already has a scheduled probe or reachability timeout.
-    pub fn has_active_timeout(&self) -> bool {
-        matches!(self, Self::Probing { .. } | Self::Reachable { .. })
+    /// Return whether there is no verified lease or active probe.
+    pub fn is_inactive(&self) -> bool {
+        matches!(self, Self::Known | Self::Stale)
     }
 
-    /// Return the active probe state, if this route is being probed.
+    /// Return the active probe, or `None` if no probe is being submitted or awaiting a response.
     pub fn pending_probe(&self) -> Option<&PendingProbe> {
         match self {
-            Self::Probing { pending_probe } => Some(pending_probe),
-            Self::Known | Self::Reachable { .. } | Self::Stale => None,
+            Self::Probing(pending_probe) | Self::Renewing { pending_probe, .. } => {
+                Some(pending_probe)
+            }
+            Self::Known | Self::Reachable(_) | Self::Stale => None,
         }
     }
 
-    /// Return members currently published through this route without cloning the set.
-    pub fn reachable_members(&self) -> Option<&TrieSet> {
+    /// Return the verified lease in either published phase, or `None` if unpublished.
+    pub fn verified_route(&self) -> Option<&VerifiedRoute> {
         match self {
-            Self::Reachable {
-                published_members, ..
-            } => Some(published_members),
-            Self::Known | Self::Probing { .. } | Self::Stale => None,
+            Self::Reachable(verified) | Self::Renewing { verified, .. } => Some(verified),
+            Self::Known | Self::Probing(_) | Self::Stale => None,
         }
     }
 
-    /// Move this route into probing state.
-    ///
-    /// Returns the previous probe or reachable-lease timer, if this transition replaced an
-    /// already timed state. The caller must cancel that timer after ownership leaves the state.
-    pub fn mark_probing(&mut self, pending_probe: PendingProbe) -> Option<ScheduledTimer> {
-        match std::mem::replace(self, Self::Probing { pending_probe }) {
-            Self::Known | Self::Stale => None,
-            Self::Probing { pending_probe } => Some(pending_probe.timer),
-            Self::Reachable {
-                reachable_lease, ..
-            } => Some(reachable_lease),
+    /// Return whether a new discovery or renewal probe can start at this time.
+    pub fn can_start_probe(&self, now: Instant) -> bool {
+        match self {
+            Self::Known | Self::Stale => true,
+            Self::Reachable(verified) => now >= verified.renewal_at && now < verified.expiry.at,
+            Self::Probing(_) | Self::Renewing { .. } => false,
         }
     }
 
-    /// Mark a matching probe as timed out.
+    /// Record a probe before submitting its transport request, preserving any verified lease.
     ///
-    /// Returns `true` when this state contained an active probe matching both `nonce` and
-    /// `expected_timer`, and the route was moved to [`Self::Stale`]. Returns `false` without
-    /// changing state when the route is not probing or when either value does not match.
-    pub fn expire_probe_if_matches(&mut self, nonce: Uuid, actual_timer: &ScheduledTimer) -> bool {
-        let Self::Probing { pending_probe } = self else {
-            return false;
+    /// The caller must check that the route can start a probe before recording it.
+    pub fn start_probe(&mut self, nonce: Uuid) {
+        let pending_probe = PendingProbe {
+            nonce,
+            state: ProbeState::Submitting,
         };
-        if pending_probe.nonce != nonce || &pending_probe.timer != actual_timer {
-            return false;
-        }
-        *self = Self::Stale;
-        true
-    }
-
-    /// Move this route into reachable state.
-    ///
-    /// Returns the previous probe or reachable-lease timer, if this transition replaced an
-    /// already timed state. The caller must cancel that timer after ownership leaves the state.
-    pub fn mark_reachable(
-        &mut self,
-        reachable_lease: ScheduledTimer,
-        published_members: TrieSet,
-    ) -> Option<ScheduledTimer> {
-        match std::mem::replace(
-            self,
-            Self::Reachable {
-                reachable_lease,
-                published_members,
+        *self = match std::mem::replace(self, Self::Stale) {
+            Self::Known | Self::Stale => Self::Probing(pending_probe),
+            Self::Reachable(verified) => Self::Renewing {
+                verified,
+                pending_probe,
             },
-        ) {
-            Self::Known | Self::Stale => None,
-            Self::Probing { pending_probe } => Some(pending_probe.timer),
-            Self::Reachable {
-                reachable_lease, ..
-            } => Some(reachable_lease),
-        }
-    }
-
-    /// Replace the published member set while keeping the current reachable lease.
-    pub fn replace_reachable_members(&mut self, published_members: TrieSet) {
-        if let Self::Reachable {
-            published_members: current,
-            ..
-        } = self
-        {
-            *current = published_members;
-        }
-    }
-
-    /// Expire a matching reachable lease.
-    ///
-    /// Returns `true` when this state contained a reachable route matching `expected_timer`, and
-    /// the route was moved to [`Self::Stale`]. Returns `false` without changing state when the
-    /// route is not reachable or when the timer does not match.
-    pub fn expire_reachable_lease_if_matches(&mut self, actual_timer: &ScheduledTimer) -> bool {
-        let Self::Reachable {
-            reachable_lease, ..
-        } = self
-        else {
-            return false;
+            Self::Probing(_) | Self::Renewing { .. } => {
+                unreachable!("cannot start a second probe for the same route")
+            }
         };
-        if reachable_lease != actual_timer {
-            return false;
-        }
-        *self = Self::Stale;
-        true
     }
 
-    /// Move this route into stale state.
+    /// Record the response timeout for the current probe after its transport submit succeeds.
     ///
-    /// Returns the previous probe or reachable-lease timer, if this transition withdrew a timed
-    /// state. The caller must cancel that timer after ownership leaves the state.
-    pub fn mark_stale(&mut self) -> Option<ScheduledTimer> {
+    /// The caller must confirm that the matching probe is still being submitted.
+    pub fn record_probe_sent(&mut self, timeout: RouteTimer) {
+        match self {
+            Self::Probing(pending_probe) | Self::Renewing { pending_probe, .. } => {
+                pending_probe.state = ProbeState::AwaitingResponse { timeout };
+            }
+            Self::Known | Self::Reachable(_) | Self::Stale => {
+                unreachable!("cannot record a successful submit without an active probe");
+            }
+        }
+    }
+
+    /// Record a failed send or unsuccessful probe, preserving any verified lease.
+    ///
+    /// Returns the former response timer for cancellation, or `None` if no timer was scheduled.
+    pub fn fail_probe(&mut self) -> Option<ScheduledTimer> {
         match std::mem::replace(self, Self::Stale) {
             Self::Known | Self::Stale => None,
-            Self::Probing { pending_probe } => Some(pending_probe.timer),
-            Self::Reachable {
-                reachable_lease, ..
-            } => Some(reachable_lease),
+            Self::Probing(pending_probe) => pending_probe.into_timeout_handle(),
+            Self::Reachable(verified) => {
+                *self = Self::Reachable(verified);
+                None
+            }
+            Self::Renewing {
+                verified,
+                pending_probe,
+            } => {
+                *self = Self::Reachable(verified);
+                pending_probe.into_timeout_handle()
+            }
+        }
+    }
+
+    /// Take the timers owned by this verification state for cancellation.
+    fn into_timers(self) -> RouteTimers {
+        match self {
+            Self::Known | Self::Stale => RouteTimers::default(),
+            Self::Probing(pending_probe) => RouteTimers {
+                probe_timeout: pending_probe.into_timeout_handle(),
+                ..RouteTimers::default()
+            },
+            Self::Reachable(verified) => RouteTimers {
+                lease_expiry: Some(verified.expiry.handle),
+                ..RouteTimers::default()
+            },
+            Self::Renewing {
+                verified,
+                pending_probe,
+            } => RouteTimers {
+                probe_timeout: pending_probe.into_timeout_handle(),
+                lease_expiry: Some(verified.expiry.handle),
+                ..RouteTimers::default()
+            },
         }
     }
 }
 
-/// Active introduction probe state.
+/// Tracks the members published under one verified lease.
+pub struct VerifiedRoute {
+    /// Owns the hard lease expiry callback in both published phases.
+    pub expiry: RouteTimer,
+    /// Records the earliest time a renewal probe can start.
+    pub renewal_at: Instant,
+    /// Records the members for whom this route is published under the lease.
+    pub published_members: TrieSet,
+}
+
+/// Tracks an active introduction probe from dispatch until response, failure or invalidation.
 pub struct PendingProbe {
-    /// Receiver-generated challenge expected in the introduction response.
+    /// Identifies the challenge the introduction response must answer.
     pub nonce: Uuid,
-    /// Timer that owns this probe attempt.
-    pub timer: ScheduledTimer,
+    /// Records whether transport has confirmed the send and a response timer has been scheduled.
+    pub state: ProbeState,
+}
+
+impl PendingProbe {
+    /// Return the response timer, or `None` while transport submit is in progress.
+    pub fn timeout(&self) -> Option<&RouteTimer> {
+        match &self.state {
+            ProbeState::Submitting => None,
+            ProbeState::AwaitingResponse { timeout } => Some(timeout),
+        }
+    }
+
+    /// Return the timer handle for cancellation, or `None` if no response timer was scheduled.
+    fn into_timeout_handle(self) -> Option<ScheduledTimer> {
+        match self.state {
+            ProbeState::Submitting => None,
+            ProbeState::AwaitingResponse { timeout } => Some(timeout.handle),
+        }
+    }
+}
+
+/// Records whether an active probe has a response deadline.
+pub enum ProbeState {
+    /// The request is awaiting a transport result and already accepts matching responses.
+    ///
+    /// The response timeout starts only after transport confirms the send for an active probe.
+    Submitting,
+    /// Transport confirmed the send, and the probe is still waiting for a response.
+    AwaitingResponse {
+        /// Owns the callback and deadline for accepting a response.
+        timeout: RouteTimer,
+    },
+}
+
+/// Pairs a timer with its deadline so late replies can be rejected before the callback runs.
+pub struct RouteTimer {
+    /// Identifies the scheduled callback.
+    pub handle: ScheduledTimer,
+    /// Records the intended firing time according to the Kompact clock.
+    pub at: Instant,
+}
+
+/// Holds the callbacks detached from a route so the component can cancel them.
+#[derive(Default)]
+pub struct RouteTimers {
+    /// Holds the response timeout callback if one had been scheduled for the probe.
+    pub probe_timeout: Option<ScheduledTimer>,
+    /// Holds the expiry callback if the route had a verified lease.
+    pub lease_expiry: Option<ScheduledTimer>,
+    /// Holds the manual probe callback if a manual attempt had been scheduled.
+    pub manual_probe: Option<ScheduledTimer>,
 }
 
 /// Introduction response after local probe matching but before trusted-key verification.
 pub struct PartiallyVerifiedIntroduction {
-    /// Watched route matched by the top-level introduction and each retained claim payload.
+    /// Identifies the watched route matched by the introduction and each prepared claim.
     pub route: DiscoveryRoute,
+    /// Identifies the probe that must still be active when signature verification completes.
+    pub nonce: Uuid,
     /// Claims whose structure and probe fields matched, but whose signatures are not yet trusted.
     pub claims: Vec<PendingClaimVerification>,
 }

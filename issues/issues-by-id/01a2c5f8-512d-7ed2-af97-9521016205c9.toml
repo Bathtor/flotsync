@@ -1,0 +1,13 @@
+id = "01a2c5f8-512d-7ed2-af97-9521016205c9"
+ref = "flotsync-v9p"
+title = "Consider a minimum interval for reconciliation on route renewal"
+body = "Evaluate POR-4a after flotsync-por. Consider a configurable per-peer and group minimum time since the last successful summary exchange, initially around two minutes. Account for multiple routes, group count, jitter, traffic and recovery latency. Do not delay group opening or real reconnects. Cover successful exchanges, silent peers, failures and independent renewals."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-30T08:01:54.989982Z"
+updated_at = "2026-12-30T08:02:04.638355Z"
+
+[[links]]
+target = "01a2c2fd-9989-7d92-87b7-511824504568"
+label = "discovered from"

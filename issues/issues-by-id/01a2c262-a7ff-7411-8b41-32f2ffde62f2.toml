@@ -1,0 +1,28 @@
+id = "01a2c262-a7ff-7411-8b41-32f2ffde62f2"
+ref = "flotsync-m41.2"
+title = "Evaluate delivery guarantees for summary traffic and unknown groups"
+body = """
+M41-3. Bound queued automatic summary requests to an unresponsive peer for each (group, peer) during one summary manager lifetime. A peer can be silent before an invitation, while considering it, or after declining. See the parent diagnostics for group 741c8341. The goal is to avoid accumulating requests, not to decide why the peer is silent.
+
+Agreed F1. Keep reliable delivery in both directions. Preserve flotsync-m41.1 coalescing for reconnects during admission and response waits. If a response wait has timed out, enquire by resubmitting the existing ID on reconnect. Keep refresh demand while delivery is pending and periodically enquire with that same ID while reachable and eligible, including on a stable route. No overlapping admission enquiries, no timer-driven submissions without demand. Admitted waits for a response. Duplicate Pending waits for the next enquiry. Acknowledged permits a fresh UUID for outstanding refresh demand. Permanent failure ends the operation. A matching response fulfils the old operation and permits one deferred refresh even if delivery acknowledgement lags. Recheck availability and membership, ignore stale timers and feedback, avoid duplicate warnings for private enquiries.
+
+Preserve group opening and catch-up on acceptance (flotsync-iyp), public application timeout behaviour, silent filtering and bootstrap semantics. No response or acknowledgement for unprocessed work, no inference of participation from an invitation acknowledgement. No new transport, cancellation, membership protocol or persistence changes. Test repeated silent reconnects, progress after acknowledgement or delayed response, timeout, failure, stale callbacks, route loss and acceptance. Record the restart limitation in a code TODO linked to P3 flotsync-vtw."""
+status = "closed"
+status_reason = "Bound automatic summary submissions for silent peers using same-ID delivery enquiries. Restart follow-up tracked in flotsync-vtw."
+type = "task"
+priority = 1
+assignee = "Codex"
+parent = "01a2c1c1-80d9-7b20-b38c-6a851b063d11"
+created_at = "2026-12-29T15:19:35.167995Z"
+updated_at = "2026-12-29T17:41:46.249261Z"
+closed_at = "2026-12-29T17:41:46.249261Z"
+
+[[links]]
+target = "01a2c2d7-4a98-7fc2-b441-964280f8f6fc"
+label = "restart follow-up"
+
+[[comments]]
+id = "01a2c2e4-d489-7b63-885e-21517509c810"
+author = "lkroll"
+body = "Bound automatic summary submissions for silent peers using same-ID delivery enquiries. Restart follow-up tracked in flotsync-vtw."
+created_at = "2026-12-29T17:41:46.249261Z"

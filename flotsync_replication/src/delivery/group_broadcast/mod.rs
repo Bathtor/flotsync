@@ -385,6 +385,9 @@ impl GroupBroadcastComponent {
                     "Group broadcast ignored relay route update in the direct-only slice"
                 );
             }
+            TransportDiscoveryRouteUpdate::PeerRouteRenewed { .. } => {
+                // Broadcast routing only uses route set replacements.
+            }
         }
         Handled::OK
     }

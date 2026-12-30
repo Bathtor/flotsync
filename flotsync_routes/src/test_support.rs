@@ -166,6 +166,11 @@ pub struct RouteTransportRecorderComponent {
     ctx: ComponentContext<Self>,
     /// Channel receiving every route-transport submit issued by the component under test.
     submits: mpsc::Sender<RouteTransportSend<TransportRouteKey>>,
+    /// Passes control of the next submission result to the test when a gate is set.
+    ///
+    /// This is absent when the recorder should immediately confirm the next submission.
+    #[cfg(test)]
+    next_submit_gate: Option<KPromise<GatedRouteTransportSubmit>>,
 }
 
 impl RouteTransportRecorderComponent {
@@ -175,7 +180,21 @@ impl RouteTransportRecorderComponent {
         Self {
             ctx: ComponentContext::uninitialised(),
             submits,
+            #[cfg(test)]
+            next_submit_gate: None,
         }
+    }
+
+    /// Lets the test complete the next submit while the recorder continues handling requests.
+    #[cfg(test)]
+    pub(crate) fn gate_next_submit(&mut self) -> KFuture<GatedRouteTransportSubmit> {
+        let (started, observed) = promise();
+        let previous = self.next_submit_gate.replace(started);
+        assert!(
+            previous.is_none(),
+            "a transport submission gate is already pending"
+        );
+        observed
     }
 }
 
@@ -192,6 +211,15 @@ impl Actor for RouteTransportRecorderComponent {
                 self.submits
                     .send(send)
                     .expect("route transport recorder receiver should stay live");
+                #[cfg(test)]
+                if let Some(gate) = self.next_submit_gate.take() {
+                    gate.fulfil(GatedRouteTransportSubmit {
+                        coverage_key,
+                        result: promise,
+                    })
+                    .expect("transport submission gate observer should stay live");
+                    return Handled::OK;
+                }
                 let _ = promise.fulfil(RouteTransportSubmitResult::Sent { coverage_key });
                 Handled::OK
             }
@@ -201,6 +229,34 @@ impl Actor for RouteTransportRecorderComponent {
                 Handled::OK
             }
         }
+    }
+}
+
+/// Gives the test control of a recorded submit's transport result.
+#[cfg(test)]
+pub(crate) struct GatedRouteTransportSubmit {
+    /// Identifies the concrete route for the transport result.
+    coverage_key: TransportRouteKey,
+    /// Completes the caller's transport observer when the test supplies an outcome.
+    result: KPromise<RouteTransportSubmitResult<TransportRouteKey>>,
+}
+
+#[cfg(test)]
+impl GatedRouteTransportSubmit {
+    /// Releases the caller's transport result with the supplied send outcome.
+    pub(crate) fn complete(self, outcome: Result<(), crate::RouteTransportNackReason>) {
+        let result = match outcome {
+            Ok(()) => RouteTransportSubmitResult::Sent {
+                coverage_key: self.coverage_key,
+            },
+            Err(reason) => RouteTransportSubmitResult::SendFailed {
+                coverage_key: self.coverage_key,
+                reason,
+            },
+        };
+        self.result
+            .fulfil(result)
+            .expect("probe submission observer should still be waiting");
     }
 }
 

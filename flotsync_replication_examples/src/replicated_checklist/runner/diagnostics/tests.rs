@@ -33,7 +33,7 @@ fn peer_diagnostics_display_empty_state() {
             local endpoint: unavailable
             advertised endpoints: none
             routes: none
-            summary: known=0, probing=0, reachable=0, stale=0"}
+            summary: known=0, probing=0, reachable=0, renewing=0, stale=0"}
     );
 }
 
@@ -51,6 +51,14 @@ fn peer_diagnostics_display_sorts_at_presentation_and_appends_shared_groups() {
             SocketAddr::from(([192, 0, 2, 10], 45_100)),
         ],
         routes: vec![
+            RouteDiagnostic {
+                route: DiscoveryRoute::Udp(SocketAddr::from(([192, 0, 2, 24], 45_105))),
+                peer_announced: true,
+                configured_members: None,
+                phase: RouteDiagnosticPhase::Renewing,
+                identified_members: vec![bob.clone()],
+                reachable_members: vec![bob.clone()],
+            },
             RouteDiagnostic {
                 route: DiscoveryRoute::Udp(SocketAddr::from(([192, 0, 2, 23], 45_104))),
                 peer_announced: true,
@@ -99,7 +107,8 @@ fn peer_diagnostics_display_sorts_at_presentation_and_appends_shared_groups() {
               udp://192.0.2.21:45102: probing; sources=announced; expected=none; identified=none; reachable=none
               udp://192.0.2.22:45103: reachable; sources=announced,configured; expected=any; identified=bob,carol; reachable=bob,carol
               udp://192.0.2.23:45104: stale; sources=announced; expected=none; identified=carol; reachable=none
-            summary: known=1, probing=1, reachable=1, stale=1
+              udp://192.0.2.24:45105: renewing; sources=announced; expected=none; identified=bob; reachable=bob
+            summary: known=1, probing=1, reachable=1, renewing=1, stale=1
             identified member groups:
               bob: shared groups=1
               carol: shared groups=0"}
