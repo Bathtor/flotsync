@@ -1220,7 +1220,7 @@ impl ReplicationRuntimeComponent {
             });
     }
 
-    /// Publish committed group state and tell the summary manager which groups just opened.
+    /// Publishes committed group state and notifies the summary manager of newly open groups.
     fn publish_group_state(&self, mut next_group_state: RuntimeGroupStateSnapshot) {
         for (group_id, attempt) in &self.group_distribution_attempts {
             if matches!(
@@ -1231,22 +1231,38 @@ impl ReplicationRuntimeComponent {
             }
         }
         let previous = self.group_memberships.application_snapshot();
-        let opened_groups = previous
-            .groups()
-            .filter(|group| matches!(group.lifecycle(), ReplicationGroupLifecycle::Distributing))
-            .map(ReplicationGroupView::group_id)
-            .filter(|group_id| {
-                next_group_state.group(group_id).is_some_and(|group| {
-                    matches!(group.lifecycle(), ReplicationGroupLifecycle::Open)
-                })
-            })
-            .collect_vec();
+        let opened_groups = Self::newly_opened_groups(previous.as_ref(), &next_group_state);
         // The summary manager reads the published lifecycle before submitting requests.
         self.group_memberships.replace(next_group_state);
-        for group_id in opened_groups {
+        for (group_id, reason) in opened_groups {
+            info!(self.log(), "Published newly open group";
+                "group" => %group_id, "reason" => reason);
             self.summary_request_manager
                 .tell(SummaryRequestManagerMessage::GroupOpened { group_id });
         }
+    }
+
+    /// Returns each group newly installed as open or opened after distribution, with its opening reason.
+    fn newly_opened_groups(
+        previous: &dyn ReplicationGroupSnapshot,
+        next: &dyn ReplicationGroupSnapshot,
+    ) -> Vec<(GroupId, &'static str)> {
+        next.groups()
+            .filter(|group| matches!(group.lifecycle(), ReplicationGroupLifecycle::Open))
+            .filter_map(|group| {
+                let group_id = group.group_id();
+                let previous_lifecycle = previous
+                    .group(&group_id)
+                    .map(ReplicationGroupView::lifecycle);
+                match previous_lifecycle {
+                    None => Some((group_id, "newly installed")),
+                    Some(ReplicationGroupLifecycle::Distributing) => {
+                        Some((group_id, "distribution completed"))
+                    }
+                    Some(_) => None,
+                }
+            })
+            .collect_vec()
     }
 
     async fn load_summary_versions_from_store(
@@ -1762,7 +1778,10 @@ impl ReplicationRuntimeComponent {
         let submission =
             group_submission(&self.local_member, recipient, message.group_id(), payload);
         self.reliable_delivery
-            .trigger(ReliableDeliveryPortRequest::Submit(submission));
+            .trigger(ReliableDeliveryPortRequest::Submit {
+                submit: submission,
+                reply_to: None,
+            });
     }
 
     /// Register a staging attempt and request its first delivery write.
@@ -3142,7 +3161,7 @@ impl ReplicationRuntimeComponent {
                 return Ok(PendingGroupDeliveryOutcome::DeferredWhileDistributing);
             }
             Some((migration_id, MigrationProposalArrival::RejectedConflict)) => {
-                warn!(
+                trace!(
                     self.log(),
                     "rejecting migration proposal from old group {} to target {} because another direction was already accepted",
                     migration_id.old_group_id,
@@ -5275,7 +5294,7 @@ impl Actor for ReplicationRuntimeComponent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ListenerError;
+    use crate::api::{ApplicationSchemas, ListenerError};
     use flotsync_core::versions::PureVersionVector;
     use std::assert_matches;
 
@@ -5287,6 +5306,38 @@ mod tests {
                 .map(|name| MemberIdentity::from_array(["policy", *name])),
         )
         .expect("policy test members should be valid")
+    }
+
+    #[test]
+    fn republishing_open_group_metadata_does_not_notify_summary_manager() {
+        let local_member = MemberIdentity::from_array(["alice"]);
+        let record = ReplicationGroupRecord {
+            group_id: GroupId(Uuid::from_u128(1)),
+            member_keys: test_group_member_keys([local_member.clone()]),
+            local_member_index: MemberIndex::new(0),
+            lifecycle: ReplicationGroupLifecycle::Open,
+            ..Default::default()
+        };
+        let previous = RuntimeGroupStateSnapshot::from_records(
+            &local_member,
+            ApplicationSchemas::EMPTY,
+            [record.clone()],
+        )
+        .expect("original group state should build");
+        let next = RuntimeGroupStateSnapshot::from_records(
+            &local_member,
+            ApplicationSchemas::EMPTY,
+            [ReplicationGroupRecord {
+                group_name: Some("updated name".to_owned()),
+                ..record
+            }],
+        )
+        .expect("updated group state should build");
+
+        assert_eq!(
+            ReplicationRuntimeComponent::newly_opened_groups(&previous, &next),
+            []
+        );
     }
 
     #[test]

@@ -173,7 +173,7 @@ impl DeliveryIngressComponent {
                     target,
                     verified_sender: None,
                 };
-                debug!(
+                trace!(
                     self.log(),
                     "Delivery ingress admitted one group-broadcast frame via {:?}", route
                 );
@@ -187,7 +187,7 @@ impl DeliveryIngressComponent {
                     target,
                     verified_sender: None,
                 };
-                debug!(
+                trace!(
                     self.log(),
                     "Delivery ingress admitted one reliable-delivery frame via {:?}", route
                 );
@@ -195,7 +195,7 @@ impl DeliveryIngressComponent {
                     .trigger(ReliableDeliveryInboundDeliver { meta, frame });
             }
             None => {
-                debug!(
+                trace!(
                     self.log(),
                     "Delivery ingress dropped one inbound payload via {:?} because it is not locally relevant",
                     route

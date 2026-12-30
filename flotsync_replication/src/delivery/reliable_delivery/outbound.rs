@@ -23,11 +23,7 @@ use super::{
     StoredReliableDeliveryWorkMetadata,
     TransportRouteKey,
     WorkScopeKey,
-    batch::{
-        BatchStagingRegistry,
-        ReliableDeliveryBatchError,
-        reliable_delivery_batch_error::DuplicateSnafu,
-    },
+    batch::{BatchStagingRegistry, ReliableDeliveryBatchError},
 };
 use crate::{api::StoreError, delivery::contracts::ReliableDeliveryBatchId};
 use bytes::Bytes;
@@ -70,18 +66,6 @@ pub(super) struct OutboundState {
 }
 
 impl OutboundState {
-    /// Rejects a staged submission that collides with existing ordinary work.
-    pub(super) fn admit_staged(
-        &self,
-        message_id: MessageId,
-    ) -> Result<(), ReliableDeliveryBatchError> {
-        snafu::ensure!(
-            !self.message_id_is_in_use(message_id),
-            DuplicateSnafu { message_id }
-        );
-        Ok(())
-    }
-
     /// Seals and stores a submission that passed staged admission.
     pub(super) async fn stage_admitted(
         &mut self,
@@ -398,13 +382,19 @@ impl OutboundState {
     }
 
     /// Record successful stored-row cleanup and discard converged work.
-    pub(super) fn finish_stored_removal(&mut self, message_id: MessageId) {
+    ///
+    /// Returns the reason when both storage and transport cleanup are complete, or `None`
+    /// when transport is still outstanding or there is no corresponding cleanup work.
+    pub(super) fn finish_stored_removal(
+        &mut self,
+        message_id: MessageId,
+    ) -> Option<PendingRemovalReason> {
         if let Some(work_item) = self.work_items.get_mut(&message_id)
             && let Some(removal) = work_item.pending_removal.as_mut()
         {
             removal.stored_row_pending = false;
         }
-        self.remove_if_cleanup_complete(message_id);
+        self.remove_if_cleanup_complete(message_id)
     }
 
     /// Apply one completed transport result and release its reserved capacity slot.
@@ -457,8 +447,8 @@ impl OutboundState {
                 .as_mut()
                 .expect("cleanup-pending work must retain its cleanup state")
                 .outstanding_send_id = None;
-            self.remove_if_cleanup_complete(message_id);
-            return AttemptCompletion::CleanupOnly;
+            let completed = self.remove_if_cleanup_complete(message_id);
+            return AttemptCompletion::CleanupOnly(completed);
         }
 
         match result {
@@ -533,7 +523,7 @@ impl OutboundState {
         };
         match self.store.remove_reliable_delivery_work(message_id).await {
             Ok(removed) => {
-                self.finish_stored_removal(message_id);
+                let completed = self.finish_stored_removal(message_id);
                 if !removed {
                     error!(
                         logger,
@@ -542,7 +532,7 @@ impl OutboundState {
                         reason.description()
                     );
                 }
-                Ok(StoredRemovalAttempt::Completed)
+                Ok(StoredRemovalAttempt::Completed(completed))
             }
             Err(error) => {
                 if super::store_failure_can_retry_later(error.classification()) {
@@ -660,20 +650,26 @@ impl OutboundState {
         }
     }
 
-    /// Discard cleanup work once storage and transport have both converged.
-    fn remove_if_cleanup_complete(&mut self, message_id: MessageId) {
-        let cleanup_complete = self
+    /// Discard cleanup work and return its reason once storage and transport have both converged.
+    /// Returns `None` if cleanup is incomplete or there is no corresponding work.
+    fn remove_if_cleanup_complete(
+        &mut self,
+        message_id: MessageId,
+    ) -> Option<PendingRemovalReason> {
+        let completed = self
             .work_items
             .get(&message_id)
             .and_then(|work_item| work_item.pending_removal)
-            .is_some_and(|removal| {
+            .filter(|removal| {
                 !removal.stored_row_pending
                     && removal.outstanding_send_id.is_none()
                     && !self.attempts_in_flight.contains(&message_id)
-            });
-        if cleanup_complete {
+            })
+            .map(|removal| removal.reason);
+        if completed.is_some() {
             self.work_items.remove(&message_id);
         }
+        completed
     }
 
     /// Enter cleanup with the exact transport result that must still converge.
@@ -711,8 +707,9 @@ pub(super) enum AttemptCompletion {
     RetryScheduled,
     /// Transport permanently rejected the envelope; attempt stored-row cleanup.
     PermanentFailure,
-    /// Cleanup already owns the message; only capacity accounting changed.
-    CleanupOnly,
+    /// Cleanup already owns the message. The reason is present if this completion finished cleanup,
+    /// or absent if stored-row removal is still pending.
+    CleanupOnly(Option<PendingRemovalReason>),
     /// An invariant mismatch caused the message to be purged.
     Purged,
 }
@@ -732,8 +729,9 @@ pub(super) enum OutboundAttemptResult {
 /// Result of attempting one cleanup-pending stored-row removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StoredRemovalAttempt {
-    /// Storage cleanup converged, whether or not the row was already absent.
-    Completed,
+    /// Storage cleanup finished, including when the row was already absent. The reason is present
+    /// if this completion finished cleanup, or absent if an outstanding send must still finish.
+    Completed(Option<PendingRemovalReason>),
     /// Storage returned an error currently treated as retryable.
     Retry,
     /// No cleanup-pending work exists for this message id.

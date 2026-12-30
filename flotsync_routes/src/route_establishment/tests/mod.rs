@@ -38,12 +38,13 @@ use flotsync_core::{
 use flotsync_discovery::{
     endpoint_selection::EndpointSelection,
     protocol::DiscoveryRoute,
-    services::PeerAnnouncementObserved,
+    services::{PeerAnnouncementObservationPort, PeerAnnouncementObserved},
 };
 use flotsync_io::{
     prelude::{IoPayload, MAX_UDP_PAYLOAD_BYTES, SocketId},
     test_support::{
-        build_test_kompact_system,
+        assert_never,
+        build_test_kompact_system_with_manual_timer,
         eventually_component_state,
         kill_component,
         start_component,
@@ -66,7 +67,7 @@ use flotsync_utils::{
     kompact_testing::{PortTesterComponent, PortTestingExt, PortTestingRefExt},
 };
 use futures_util::FutureExt as _;
-use kompact::prelude::*;
+use kompact::{prelude::*, timer::ManualTimer};
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -81,4 +82,5 @@ mod claims;
 mod diagnostics;
 mod fixtures;
 mod lifecycle;
+mod renewal;
 mod watches;

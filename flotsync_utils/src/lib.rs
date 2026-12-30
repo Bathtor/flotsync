@@ -8,7 +8,15 @@
 use kompact::prelude::{HandlerError, HandlerResultExt as _};
 #[cfg(feature = "kompact-runtime")]
 use snafu::{FromString, OptionExt as SnafuOptionExt, ResultExt as SnafuResultExt};
-use std::{convert::Infallible, error::Error, fmt, future::Future, marker::PhantomData, pin::Pin};
+use std::{
+    convert::Infallible,
+    error::Error,
+    fmt,
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    time::Duration,
+};
 
 #[cfg(feature = "kompact-runtime")]
 pub mod claimable_promise;
@@ -59,6 +67,29 @@ pub type BoxError = Box<dyn Error + Send + Sync + 'static>;
 /// parameter visible to the type system without modeling the enclosing type as
 /// logically owning a `T`.
 pub type NonOwningPhantomData<T> = PhantomData<fn() -> T>;
+
+/// Extends [`Duration`] with rounding to millisecond precision.
+pub trait DurationExt {
+    /// Round up to the nearest whole millisecond.
+    ///
+    /// Zero and whole milliseconds stay unchanged. Returns [`Duration::MAX`] if rounding up
+    /// would exceed the representable range.
+    #[must_use]
+    fn ceil_to_millis(self) -> Duration;
+}
+
+impl DurationExt for Duration {
+    fn ceil_to_millis(self) -> Duration {
+        const NANOS_PER_MILLI: u32 = 1_000_000;
+        let remainder = self.subsec_nanos() % NANOS_PER_MILLI;
+        if remainder == 0 {
+            self
+        } else {
+            let missing_nanos = u64::from(NANOS_PER_MILLI - remainder);
+            self.saturating_add(Duration::from_nanos(missing_nanos))
+        }
+    }
+}
 
 /// Convert an impossible error into any requested error type.
 ///
@@ -401,6 +432,38 @@ mod tests {
         let result: Result<u8, String> = Ok::<u8, Infallible>(7).map_err(coerce_infallible);
 
         assert_eq!(result, Ok(7));
+    }
+
+    #[test]
+    fn ceil_to_millis_preserves_whole_milliseconds() {
+        let whole_millis = Duration::from_millis(1_234);
+
+        assert_eq!(Duration::ZERO.ceil_to_millis(), Duration::ZERO);
+        assert_eq!(whole_millis.ceil_to_millis(), whole_millis);
+    }
+
+    #[test]
+    fn ceil_to_millis_rounds_up_fractional_milliseconds() {
+        assert_eq!(
+            Duration::from_nanos(1).ceil_to_millis(),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            Duration::from_micros(999_001).ceil_to_millis(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            Duration::new(u64::MAX, 1_000_001).ceil_to_millis(),
+            Duration::new(u64::MAX, 2_000_000)
+        );
+    }
+
+    #[test]
+    fn ceil_to_millis_saturates_when_rounding_overflows() {
+        let just_below_max = Duration::new(u64::MAX, 999_999_998);
+
+        assert_eq!(just_below_max.ceil_to_millis(), Duration::MAX);
+        assert_eq!(Duration::MAX.ceil_to_millis(), Duration::MAX);
     }
 
     proptest! {

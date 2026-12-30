@@ -102,18 +102,22 @@ struct ReliableDeliveryClientProbe {
     indications: mpsc::Sender<ReliableDeliveryPortIndication>,
     /// Sends private first-stage replies to the test.
     stage_results: mpsc::Sender<ReliableDeliveryStageResult>,
+    /// Sends private ordinary submission replies to the test.
+    submit_results: mpsc::Sender<ReliableDeliverySubmitResult>,
 }
 
 impl ReliableDeliveryClientProbe {
     fn new(
         indications: mpsc::Sender<ReliableDeliveryPortIndication>,
         stage_results: mpsc::Sender<ReliableDeliveryStageResult>,
+        submit_results: mpsc::Sender<ReliableDeliverySubmitResult>,
     ) -> Self {
         Self {
             ctx: ComponentContext::uninitialised(),
             delivery: RequiredPort::uninitialised(),
             indications,
             stage_results,
+            submit_results,
         }
     }
 }
@@ -129,13 +133,29 @@ impl Require<ReliableDeliveryPort> for ReliableDeliveryClientProbe {
     }
 }
 
-impl Actor for ReliableDeliveryClientProbe {
-    type Message = ReliableDeliveryStageResult;
+/// Private replies addressed to the test client.
+#[derive(Debug)]
+enum ReliableDeliveryClientReply {
+    /// Reports admission of an ordinary submission.
+    Submit(ReliableDeliverySubmitResult),
+    /// Reports the outcome of staging the first message of a batch.
+    Stage(ReliableDeliveryStageResult),
+}
 
-    fn receive_local(&mut self, result: Self::Message) -> HandlerResult {
-        self.stage_results
-            .send(result)
-            .expect("stage result receiver must stay live");
+impl Actor for ReliableDeliveryClientProbe {
+    type Message = ReliableDeliveryClientReply;
+
+    fn receive_local(&mut self, reply: Self::Message) -> HandlerResult {
+        match reply {
+            ReliableDeliveryClientReply::Submit(result) => self
+                .submit_results
+                .send(result)
+                .expect("submit result receiver must stay live"),
+            ReliableDeliveryClientReply::Stage(result) => self
+                .stage_results
+                .send(result)
+                .expect("stage result receiver must stay live"),
+        }
         Handled::OK
     }
 }
@@ -203,6 +223,8 @@ struct FullStackHarness {
     client_rx: mpsc::Receiver<ReliableDeliveryPortIndication>,
     /// Receives private first-stage replies addressed to this harness's client.
     stage_results: mpsc::Receiver<ReliableDeliveryStageResult>,
+    /// Receives private submission replies addressed to this harness's client.
+    submit_results: mpsc::Receiver<ReliableDeliverySubmitResult>,
     local_addr: SocketAddr,
 }
 
@@ -283,9 +305,10 @@ impl FullStackHarness {
             .create(TransportRouteDiscoveryPort::tester_component_sidecar);
         let (client_tx, client_rx) = mpsc::channel();
         let (stage_results_tx, stage_results) = mpsc::channel();
-        let client = core
-            .system()
-            .create(move || ReliableDeliveryClientProbe::new(client_tx, stage_results_tx));
+        let (submit_results_tx, submit_results) = mpsc::channel();
+        let client = core.system().create(move || {
+            ReliableDeliveryClientProbe::new(client_tx, stage_results_tx, submit_results_tx)
+        });
 
         biconnect_components::<RouteTransportPort<TransportRouteKey>, _, _>(
             core.manager(),
@@ -334,6 +357,7 @@ impl FullStackHarness {
             ingress_cursor: Cell::new(0),
             client_rx,
             stage_results,
+            submit_results,
             local_addr,
         }
     }
@@ -341,6 +365,15 @@ impl FullStackHarness {
     /// Shut down this runtime while leaving its store open for a replacement runtime.
     fn shutdown_for_restart(mut self) {
         self.close_store_on_drop = false;
+    }
+
+    /// Stops reliable delivery and waits for the component to finish stopping.
+    fn stop_reliable_delivery(&self) {
+        self.core
+            .system()
+            .stop_notify(&self.reliable)
+            .wait_timeout(WAIT_TIMEOUT)
+            .expect("reliable delivery should stop");
     }
 
     fn publish_direct_route(&self, peer: MemberIdentity, remote_addr: SocketAddr) {
@@ -376,7 +409,29 @@ impl FullStackHarness {
     }
 
     fn submit(&self, submit: ReliableDeliverySubmit) {
-        self.request(ReliableDeliveryPortRequest::Submit(submit));
+        self.request(ReliableDeliveryPortRequest::Submit {
+            submit,
+            reply_to: None,
+        });
+    }
+
+    /// Submits an ordinary message and collects its private reply.
+    fn submit_with_reply(&self, submit: ReliableDeliverySubmit) -> ReliableDeliverySubmitOutcome {
+        let message_id = submit.envelope.header.message_id;
+        self.request(ReliableDeliveryPortRequest::Submit {
+            submit,
+            reply_to: Some(
+                self.client
+                    .actor_ref()
+                    .recipient_with(ReliableDeliveryClientReply::Submit),
+            ),
+        });
+        let reply = self
+            .submit_results
+            .recv_timeout(WAIT_TIMEOUT)
+            .expect("receive submission result");
+        assert_eq!(reply.message_id, message_id);
+        reply.outcome
     }
 
     fn stage_first(&self, submit: ReliableDeliverySubmit) -> ReliableDeliveryBatchHandle {
@@ -396,7 +451,10 @@ impl FullStackHarness {
         self.request(ReliableDeliveryPortRequest::SubmitStaged {
             submit,
             correlation_id,
-            reply_to: replies.client.actor_ref().recipient(),
+            reply_to: replies
+                .client
+                .actor_ref()
+                .recipient_with(ReliableDeliveryClientReply::Stage),
         });
     }
 
@@ -1390,6 +1448,13 @@ fn unpersisted_security_failures_keep_only_retryable_submissions() {
                 .retry_queue
                 .contains(RetryKey::Unpersisted(permanent_message_id))
         );
+        assert!(matches!(
+            component.duplicate_status(permanent_message_id),
+            Some(ReliableDeliveryDuplicateStatus::PermanentlyFailed {
+                reason: ReliableDeliveryPermanentFailure::PreparationRejected,
+                ..
+            })
+        ));
 
         let retryable_non_store_error = DeliverySecurityError::GenerateGroupKey {
             source: std::io::Error::other("injected random source failure").into(),
@@ -1605,6 +1670,15 @@ fn missing_stored_envelope_purges_only_the_affected_outbound_state() {
         "timed out waiting for missing stored work to be purged from memory",
     );
     assert_eq!(fault_store.full_load_calls(), 1);
+    sender.reliable.on_definition(|component| {
+        assert!(matches!(
+            component.duplicate_status(message_id),
+            Some(ReliableDeliveryDuplicateStatus::PermanentlyFailed {
+                reason: ReliableDeliveryPermanentFailure::InvalidStoredEnvelope,
+                ..
+            })
+        ));
+    });
 }
 
 #[test]
@@ -1790,10 +1864,24 @@ fn stored_row_removal_error_keeps_cleanup_pending_without_resending() {
         },
         "timed out waiting for failed stored-row removal to remain cleanup-pending",
     );
+    sender.stop_reliable_delivery();
+    start_component(sender.core.system(), &sender.reliable);
     sender.reliable.on_definition(|component| {
+        let earliest_expiry = component.now() + component.config.message_id_reservation;
+        let Some(ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until }) =
+            component.duplicate_status(message_id)
+        else {
+            panic!("cleanup must report the verified acknowledgement");
+        };
+        assert!(reserved_until >= earliest_expiry);
         let _handled = block_on(component.attempt_stored_sender_removal(message_id))
             .expect("manual stored-row removal retry should remain benign");
         assert!(component.sender_work_item(message_id).is_none());
+        assert!(matches!(
+            component.duplicate_status(message_id),
+            Some(ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until: until })
+                if until >= reserved_until
+        ));
         assert!(
             !component
                 .shared
@@ -1894,40 +1982,57 @@ fn cleanup_retains_work_until_outstanding_transport_result_converges() {
     let alice = member_identity(&["alice"]);
     let bob = member_identity(&["bob"]);
     let sender = FullStackHarness::new(alice);
-    let message_id = MessageId(Uuid::from_u128(432));
-    let send_id = RouteSendId::new_random();
     let coverage_key = test_send_route(sender.local_addr, localhost(9)).coverage_key;
 
     sender.reliable.on_definition(|component| {
-        let metadata = StoredReliableDeliveryWorkMetadata {
-            message_id,
-            recipient: bob,
-            first_submitted_at: SystemTime::now(),
-        };
-        let mut work_item =
-            OutboundState::new_work_item(metadata, PendingRouteReason::ReachabilityUnknown);
-        work_item.recipient_route.state = RouteActiveState::AttemptingDirect { send_id };
-        component.outbound.work_items.insert(message_id, work_item);
-        component.outbound.attempts_in_flight.insert(message_id);
+        for (number, finish_storage_first) in [(432, true), (433, false)] {
+            let message_id = MessageId(Uuid::from_u128(number));
+            let send_id = RouteSendId::new_random();
+            let metadata = StoredReliableDeliveryWorkMetadata {
+                message_id,
+                recipient: bob.clone(),
+                first_submitted_at: SystemTime::now(),
+            };
+            let mut work_item =
+                OutboundState::new_work_item(metadata, PendingRouteReason::ReachabilityUnknown);
+            work_item.recipient_route.state = RouteActiveState::AttemptingDirect { send_id };
+            component.outbound.work_items.insert(message_id, work_item);
+            component.outbound.attempts_in_flight.insert(message_id);
 
-        assert!(
-            component
-                .outbound
-                .begin_removal(message_id, PendingRemovalReason::RecipientAcknowledged)
-        );
-        component.outbound.finish_stored_removal(message_id);
-        assert!(component.outbound.contains_message(message_id));
+            assert!(
+                component
+                    .outbound
+                    .begin_removal(message_id, PendingRemovalReason::RecipientAcknowledged)
+            );
+            let lower_bound = component.now() + component.config.message_id_reservation;
+            if finish_storage_first {
+                let _handled = block_on(component.attempt_stored_sender_removal(message_id))
+                    .expect("an already absent stored row should finish storage cleanup");
+                assert!(component.outbound.contains_message(message_id));
+            }
 
-        let logger = component.log().clone();
-        let completion = component.outbound.finish_outbound_attempt(
-            message_id,
-            send_id,
-            OutboundAttemptResult::Transport(RouteTransportSubmitResult::Sent { coverage_key }),
-            &logger,
-        );
-        assert_eq!(completion, AttemptCompletion::CleanupOnly);
-        assert!(!component.outbound.contains_message(message_id));
-        assert!(!component.outbound.attempts_in_flight.contains(&message_id));
+            let logger = component.log().clone();
+            let completion = component.outbound.finish_outbound_attempt(
+                message_id,
+                send_id,
+                OutboundAttemptResult::Transport(RouteTransportSubmitResult::Sent { coverage_key }),
+                &logger,
+            );
+            assert!(matches!(completion, AttemptCompletion::CleanupOnly(_)));
+            component.apply_attempt_completion(message_id, completion);
+            if !finish_storage_first {
+                assert!(component.outbound.contains_message(message_id));
+                let _handled = block_on(component.attempt_stored_sender_removal(message_id))
+                    .expect("an already absent stored row should finish storage cleanup");
+            }
+            assert!(!component.outbound.contains_message(message_id));
+            assert!(!component.outbound.attempts_in_flight.contains(&message_id));
+            assert!(matches!(
+                component.duplicate_status(message_id),
+                Some(ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until })
+                    if reserved_until >= lower_bound
+            ));
+        }
     });
 }
 
@@ -2025,6 +2130,15 @@ fn invalid_payload_failure_removes_the_permanently_unusable_stored_envelope() {
     });
 
     sender.wait_for_sender_work_clear(message_id);
+    sender.reliable.on_definition(|component| {
+        assert!(matches!(
+            component.duplicate_status(message_id),
+            Some(ReliableDeliveryDuplicateStatus::PermanentlyFailed {
+                reason: ReliableDeliveryPermanentFailure::InvalidTransportPayload,
+                ..
+            })
+        ));
+    });
 }
 
 #[test]
@@ -2563,13 +2677,23 @@ fn same_instance_restart_invalidates_old_batches_and_purges_abandoned_rows() {
     let id = MessageId(Uuid::from_u128(551));
     let submit = || reliable_submit(alice.clone(), bob.clone(), id, b"restart stage");
     let before = sender.stage_first(submit());
-    sender
-        .core
-        .system()
-        .stop_notify(&sender.reliable)
-        .wait_timeout(WAIT_TIMEOUT)
-        .unwrap();
+    let completed = MessageId(Uuid::from_u128(552));
+    sender.reliable.on_definition(|component| {
+        component.reserve_message_id(completed, TerminalOutcome::Acknowledged);
+        assert!(component.shared.retry_timer.is_some());
+    });
+    sender.stop_reliable_delivery();
+    sender.reliable.on_definition(|component| {
+        assert!(component.shared.retry_timer.is_none());
+    });
     start_component(sender.core.system(), &sender.reliable);
+    sender.reliable.on_definition(|component| {
+        assert!(component.shared.retry_timer.is_some());
+        assert!(matches!(
+            component.duplicate_status(completed),
+            Some(ReliableDeliveryDuplicateStatus::Acknowledged { .. })
+        ));
+    });
     assert_eq!(
         wait_for_test_reply(
             sender
@@ -2619,6 +2743,10 @@ fn restart_restores_metadata_and_reuses_the_stored_envelope_after_route_discover
     ));
     wait_for_test_reply(published.publish()).unwrap();
     let original_envelope = first_sender.wait_for_stored_envelope(message_id);
+    let completed = MessageId(Uuid::from_u128(499));
+    first_sender.reliable.on_definition(|component| {
+        component.reserve_message_id(completed, TerminalOutcome::Acknowledged);
+    });
     first_sender.shutdown_for_restart();
 
     let waiting_message_id = MessageId(Uuid::from_u128(500));
@@ -2643,6 +2771,9 @@ fn restart_restores_metadata_and_reuses_the_stored_envelope_after_route_discover
         reliable_store,
         None,
     );
+    restarted_sender.reliable.on_definition(|component| {
+        assert_eq!(component.duplicate_status(completed), None);
+    });
     for recovered_id in [message_id, waiting_message_id] {
         restarted_sender.wait_for_sender_route_state(
             recovered_id,
@@ -2879,15 +3010,95 @@ fn retry_queue_keeps_overdue_entries_ready_after_timer_reset() {
     let mut queue = RetryQueue::new();
     let first = RetryKey::Sender(MessageId(Uuid::from_u128(1)));
     let second = RetryKey::InboundAck(MessageId(Uuid::from_u128(2)));
+    let completed = MessageId(Uuid::from_u128(3));
     let base = Instant::now();
+    let expiry = base + Duration::from_secs(10);
 
     queue.schedule(first, base);
+    queue.reserve(completed, TerminalOutcome::Acknowledged, expiry);
     queue.schedule(second, base + Duration::from_secs(30));
-    queue.remove_stale_entries();
+    assert_eq!(queue.next_due_at(), Some(base));
 
     let ready = queue.take_ready(base + Duration::from_millis(1));
     assert_eq!(ready, vec![first]);
+    assert_eq!(queue.next_due_at(), Some(expiry));
+    assert_eq!(
+        queue.reservation_status(completed, base),
+        Some(ReliableDeliveryDuplicateStatus::Acknowledged {
+            reserved_until: expiry
+        }),
+    );
+    assert_eq!(queue.reservation_status(completed, expiry), None);
+    let reservation_key = RetryKey::ReservationExpiry(completed);
+    assert_eq!(queue.take_ready(expiry), vec![reservation_key]);
+    assert!(!queue.contains(reservation_key));
+    assert_eq!(queue.take_ready(expiry), []);
     assert_eq!(queue.next_due_at(), Some(base + Duration::from_secs(30)));
+}
+
+#[test]
+fn submission_feedback_reports_live_and_completed_work_until_reservation_expires() {
+    let scenario = RecipientAckScenario::new();
+    let sender = &scenario.sender;
+    sender.reliable.on_definition(|component| {
+        assert_eq!(
+            component.config.message_id_reservation,
+            Duration::from_secs(300)
+        );
+    });
+    let id = MessageId(Uuid::from_u128(8));
+    let submit = || {
+        reliable_submit(
+            scenario.alice.clone(),
+            scenario.bob.clone(),
+            id,
+            b"private feedback",
+        )
+    };
+    assert_eq!(
+        sender.submit_with_reply(submit()),
+        ReliableDeliverySubmitOutcome::Admitted,
+    );
+    assert_eq!(
+        sender.submit_with_reply(submit()),
+        ReliableDeliverySubmitOutcome::Duplicate(ReliableDeliveryDuplicateStatus::Pending),
+    );
+    sender.inject_recipient_ack(&scenario.bob_ack(id));
+    sender.wait_for_sender_work_clear(id);
+    let acknowledgement = sender.submit_with_reply(submit());
+    assert!(matches!(
+        acknowledgement,
+        ReliableDeliverySubmitOutcome::Duplicate(
+            ReliableDeliveryDuplicateStatus::Acknowledged { .. }
+        )
+    ));
+    assert_eq!(sender.submit_with_reply(submit()), acknowledgement);
+    let correlation_id = Uuid::new_v4();
+    sender.request_stage_first(submit(), correlation_id, sender);
+    assert!(matches!(
+        sender.wait_for_stage_result(correlation_id),
+        Err(ReliableDeliveryBatchError::Duplicate { message_id, .. }) if message_id == id
+    ));
+
+    sender.reliable.on_definition(|component| {
+        // Make the reservation expire without firing the timer or draining the queue.
+        let now = component.now();
+        component
+            .shared
+            .retry_queue
+            .reserve(id, TerminalOutcome::Acknowledged, now);
+        assert!(
+            component
+                .shared
+                .retry_queue
+                .contains(RetryKey::ReservationExpiry(id))
+        );
+        assert!(component.admit_staged(id).is_ok());
+    });
+    assert_eq!(
+        sender.submit_with_reply(submit()),
+        ReliableDeliverySubmitOutcome::Admitted,
+    );
 }
 
 #[test]

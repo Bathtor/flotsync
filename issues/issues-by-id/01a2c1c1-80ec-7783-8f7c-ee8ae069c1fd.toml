@@ -1,0 +1,64 @@
+id = "01a2c1c1-80ec-7783-8f7c-ee8ae069c1fd"
+ref = "flotsync-jpb"
+title = "Investigate repeated reachability changes and summary exchanges on UDP route lease renewal"
+body = """
+Agreed JPB-1–8. Implement as one task. Lease 45s, configurable renewal-window 12s (two 5s advertisement intervals plus 2s probe timeout), renewal from 33s. Validate timing including nonzero window shorter than lease. Submit whole-millisecond delays and honour current timer callbacks without sub-millisecond corrections. Start already due manual work immediately. Round positive delays up with a shared flotsync_utils DurationExt::ceil_to_millis (zero unchanged, saturate on overflow). Keep one current probe per route. Register Submitting with its nonce before dispatching outgoing introduction requests from announcements, endpoint binding, watch replacement or manual timers. Await transport via spawn_local. Only a matching success starts AwaitingResponse and its timeout. Accept a valid early response. Ignore obsolete completions. Watch replacement acknowledges installation and dispatch without waiting for transport. Keep incoming replies and credential verification as a separate P3 follow-up flotsync-g1y. Use consistent pub visibility within the private state module, and named RouteTimers fields for cancellation. Preserve hard lease expiry independent of refresh, including delayed callbacks and async verification. Passive announcements never extend verification.
+
+Advertisement-only routes renew on an advertisement in the window, without a speculative expiry probe. Probe timeout or local send failure keeps the old verified route only until original expiry and permits a later advertisement. Manual watch schedules a probe at window start, a second attempt 5s after the first unsuccessful probe completes if still within the lease, and rediscovery at the lease interval when stale. Both sources share verification and probe, manual filters take precedence. Reconcile adding/removing/changing watches, rebind, endpoint loss, invalidation and stale callbacks. No unbounded retries or timer accumulation. Use explicit Renewing phase with published members and shared lease, including diagnostics. Verify signed claims with existing rules. Ignore malformed/unauthenticated responses without prematurely invalidating a valid lease. Apply verified membership changes immediately. Publish only actual route set changes, never an intermediate withdrawal for a healthy renewal.
+
+Test delayed submissions, independent expiry, duplicate triggers, early replies, rejected and obsolete submissions, immediate renewal on watch installation, and duration rounding. Cover early/in-window/duplicate advertisements, passive expiry, failed renewal and retry, manual renewal and stale rediscovery, combined interests, filters, endpoint changes, obsolete timers/nonces, changed member sets, real loss and recovery, valid/invalid config. Update docs/route_establishment.md. Periodic replication reconciliation is deferred to P2 flotsync-por. No wire or summary manager changes.
+
+Original report
+
+During a MaintainRS Preview session the same LAN peer repeatedly became unreachable and reachable again around every 30 seconds. The export contains 34 route lease expirations. In the examples below the gap is about 4–5 ms. Each recovery starts summary requests for shared groups. After the second group was joined, both groups were queried on each transition.
+
+Check whether these transitions are expected during routine lease renewal and how much redundant replication traffic they generate. Compare a continuously responsive peer with a lost peer and a genuine reconnection. Avoid spurious availability changes and redundant summary exchanges while preserving detection of real outages and any required periodic reconciliation.
+
+The transition at 12:14:34 also triggered the first outgoing summary for a newly joined group. Verify initial sync independently before changing renewal behaviour. See maintain-rs-m5t.28.
+
+MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026 UTC. Selected lines with original line numbers, shortened IDs and peripheral fields omitted.
+
+```text
+35004  2026-12-29T12:14:04.077077Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+35005  2026-12-29T12:14:04.077108Z TRCE Peer reachability changed, endpoints: None, reachable: false
+35041  2026-12-29T12:14:04.081244Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+35042  2026-12-29T12:14:04.081256Z TRCE Starting peer synchronisation with a summary request, operation: 1c6993cc, group: 8658ce72
+36145  2026-12-29T12:14:34.081113Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+36146  2026-12-29T12:14:34.081143Z TRCE Peer reachability changed, endpoints: None, reachable: false
+36182  2026-12-29T12:14:34.085736Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+36183  2026-12-29T12:14:34.085748Z TRCE Starting peer synchronisation with a summary request, operation: 5744a60e, group: 8658ce72
+36184  2026-12-29T12:14:34.085753Z TRCE Starting peer synchronisation with a summary request, operation: 5751e435, group: 741c8341
+37179  2026-12-29T12:15:04.085154Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+37180  2026-12-29T12:15:04.085202Z TRCE Peer reachability changed, endpoints: None, reachable: false
+37215  2026-12-29T12:15:04.089782Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+37216  2026-12-29T12:15:04.08979Z TRCE Starting peer synchronisation with a summary request, operation: 798e9f06, group: 8658ce72
+37217  2026-12-29T12:15:04.089796Z TRCE Starting peer synchronisation with a summary request, operation: 47c6a913, group: 741c8341
+```"""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 1
+assignee = "Codex"
+created_at = "2026-12-29T12:23:33.868368Z"
+updated_at = "2026-12-30T07:53:38.660057Z"
+closed_at = "2026-12-30T07:53:38.660057Z"
+
+[[links]]
+target = "01a2c322-0cde-7042-9cb8-f7e7422d6154"
+label = "follow-up"
+
+[[links]]
+target = "01a2c2fd-9989-7d92-87b7-511824504568"
+label = "reconciliation follow-up"
+
+[[comments]]
+id = "01a2c2e6-282a-7cc3-9042-cfd0f384a0d0"
+author = "Codex"
+body = "Investigation at b47f611. The default 30 s reachable lease expires before the next introduction is sent. handle_reachable_lease_expired withdraws the route and rebuilds snapshots first. On the last route this necessarily publishes an empty set. A successful response then publishes a non-empty set and triggers a summary per eligible shared group. The 4–5 ms gaps in the issue are consistent with this ordering. The existing snapshot diff already suppresses unchanged route sets. Baseline passed 37 route establishment tests and four replication regressions for acceptance and reconnect catch-up. Proposed for discussion: start verified renewal before expiry, preserve the original deadline, and withdraw only on real expiry or invalidation. Live updates are best effort and there is no independent periodic summary trigger in the manager. Decide separately whether to schedule reconciliation for missed changes during otherwise continuous reachability."
+created_at = "2026-12-29T17:43:13.194265Z"
+
+[[comments]]
+id = "01a2c5f0-be64-7bf2-b0f7-708d538189c2"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-30T07:53:38.660057Z"

@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_discovery"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "Peer announcements and discovery services for FlotSync"
 
@@ -37,26 +37,26 @@ hostname = "0.4"
 
 [dependencies.flotsync_core]
 path = "../flotsync_core"
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
 default-features = false
 optional = true
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.flotsync_messages]
 path = "../flotsync_messages"
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.flotsync_security]
 path = "../flotsync_security"
 default-features = false
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.derive_more]
 version = "2"
@@ -106,7 +106,7 @@ workspace = true
 [dev-dependencies.flotsync_io]
 path = "../flotsync_io"
 features = ["test-support"]
-version = "0.0.3"
+version = "0.0.4"
 
 [dev-dependencies.futures-util]
 workspace = true

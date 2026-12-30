@@ -1,10 +1,17 @@
 //! Route-establishment configuration and advertised-route validation.
 
+use crate::config_keys::{
+    ROUTE_ESTABLISHMENT_PROBE_TIMEOUT,
+    ROUTE_ESTABLISHMENT_REACHABLE_LEASE,
+    ROUTE_ESTABLISHMENT_RENEWAL_WINDOW,
+};
 use flotsync_discovery::DEFAULT_DISCOVERY_PORT;
-use snafu::Snafu;
+use kompact::config::{Config, ConfigEntry, ConfigError, DurationValue};
+use snafu::{Location, ResultExt, Snafu, ensure};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -133,6 +140,107 @@ impl ConcreteRoutes {
     pub fn routes(&self) -> &BTreeSet<SocketAddr> {
         &self.routes
     }
+}
+
+/// Stores the durations used to verify and renew routes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RouteEstablishmentTiming {
+    /// Bounds the wait for a verified introduction response.
+    pub(super) probe_timeout: Duration,
+    /// Bounds how long a route may be published without a new verified response.
+    pub(super) reachable_lease: Duration,
+    /// Defines the final interval of the reachable lease in which a renewal probe can start.
+    pub(super) renewal_window: Duration,
+}
+
+impl RouteEstablishmentTiming {
+    /// Load and validate the durations configured for route establishment.
+    ///
+    /// Returns an error when a value cannot be read, a duration is zero, or the renewal window
+    /// is at least as long as the reachable lease.
+    pub(super) fn load(config: &Config) -> Result<Self, RouteEstablishmentStartupError> {
+        let probe_timeout = read_duration(config, &ROUTE_ESTABLISHMENT_PROBE_TIMEOUT)?;
+        let reachable_lease = read_duration(config, &ROUTE_ESTABLISHMENT_REACHABLE_LEASE)?;
+        let renewal_window = read_duration(config, &ROUTE_ESTABLISHMENT_RENEWAL_WINDOW)?;
+        ensure!(
+            renewal_window < reachable_lease,
+            RenewalWindowExceedsLeaseSnafu {
+                renewal_window,
+                reachable_lease,
+            }
+        );
+        Ok(Self {
+            probe_timeout,
+            reachable_lease,
+            renewal_window,
+        })
+    }
+}
+
+impl Default for RouteEstablishmentTiming {
+    fn default() -> Self {
+        Self {
+            probe_timeout: ROUTE_ESTABLISHMENT_PROBE_TIMEOUT
+                .default()
+                .expect("route establishment probe timeout has a default"),
+            reachable_lease: ROUTE_ESTABLISHMENT_REACHABLE_LEASE
+                .default()
+                .expect("route establishment reachable lease has a default"),
+            renewal_window: ROUTE_ESTABLISHMENT_RENEWAL_WINDOW
+                .default()
+                .expect("route establishment renewal window has a default"),
+        }
+    }
+}
+
+/// Describes why route establishment could not start.
+#[derive(Debug, Snafu)]
+pub(super) enum RouteEstablishmentStartupError {
+    /// A Kompact config value could not be read.
+    #[snafu(display("could not load route-establishment config {key}: {source}"))]
+    ConfigurationFailed {
+        /// Identifies the config value that failed to load.
+        key: &'static str,
+        /// Describes the config lookup failure.
+        source: ConfigError,
+        /// Identifies the Rust call site that read the config value.
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// A configured duration was zero.
+    #[snafu(display("route-establishment duration {key} must be positive"))]
+    ZeroDuration {
+        /// Identifies the duration that was zero.
+        key: &'static str,
+        /// Identifies the Rust call site that detected the invalid duration.
+        #[snafu(implicit)]
+        location: Location,
+    },
+    /// A configured renewal window was at least as long as its lease.
+    #[snafu(display(
+        "route-establishment renewal window {renewal_window:?} must be shorter than the reachable lease {reachable_lease:?}"
+    ))]
+    RenewalWindowExceedsLease {
+        /// Records the configured window.
+        renewal_window: Duration,
+        /// Records the configured lease duration.
+        reachable_lease: Duration,
+        /// Identifies the Rust call site that compared the durations.
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+/// Read a positive duration from configuration or return the applicable error.
+fn read_duration(
+    config: &Config,
+    entry: &ConfigEntry<DurationValue>,
+) -> Result<Duration, RouteEstablishmentStartupError> {
+    let duration = config
+        .read_or_default(entry)
+        .context(ConfigurationFailedSnafu { key: entry.key })?;
+    ensure!(!duration.is_zero(), ZeroDurationSnafu { key: entry.key });
+    Ok(duration)
 }
 
 /// Returns whether `route` can be advertised as a remotely reachable endpoint.

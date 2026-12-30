@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_udpour"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "Multipart UDP datagrams for FlotSync"
 
@@ -24,12 +24,12 @@ workspace = true
 
 [dependencies.flotsync_io]
 path = "../flotsync_io"
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
 features = ["kompact-runtime"]
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.kompact]
 workspace = true

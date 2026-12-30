@@ -398,14 +398,19 @@ impl ReplicationRuntimeBuilder {
             Ok(inputs) => load_replication_runtime_typed(inputs, logging.clone()).await,
             Err(error) => Err(error),
         };
-        if let (Err(error), Some(logging)) = (&result, logging) {
-            error!(
-                logging.logger(),
-                "Replication runtime failed to load: {error}"
-            );
-            logging.close().await;
+        match result {
+            Ok(load) => Ok(load.into_public()),
+            Err(error) => {
+                if let Some(logging) = logging {
+                    error!(
+                        logging.logger(),
+                        "Replication runtime failed to load: {error}"
+                    );
+                    logging.close().await;
+                }
+                Err(error)
+            }
         }
-        result.map(TypedReplicationRuntimeLoad::into_public)
     }
 
     /// Validate this builder and pair its runtime inputs with already loaded test security.

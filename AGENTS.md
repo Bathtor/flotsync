@@ -165,7 +165,10 @@ match lifecycle {
 
 The following limits take precedence over the general guidance.
 
-- Events whose occurrence can be externally controlled must not be logged above Trace while we lack rate limiting.
+- Events that an external party can trigger without limit under default behaviour must not be
+  logged above Trace while we lack rate limiting. Requiring explicit application acceptance for
+  each occurrence bounds repeated triggering under the default invitation policy. An event that
+  always terminates the affected component bounds repeated triggering until the component restarts.
 - Events that recur regularly at intervals shorter than one minute must not be logged above Debug.
 - Never promote severity to circumvent compile-time or runtime logging filters.
 

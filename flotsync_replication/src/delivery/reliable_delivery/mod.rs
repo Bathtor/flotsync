@@ -2,11 +2,15 @@
 
 use super::{
     contracts::{
+        ReliableDeliveryDuplicateStatus,
+        ReliableDeliveryPermanentFailure,
         ReliableDeliveryPort,
         ReliableDeliveryPortIndication,
         ReliableDeliveryPortRequest,
         ReliableDeliveryStageResult,
         ReliableDeliveryStore,
+        ReliableDeliverySubmitOutcome,
+        ReliableDeliverySubmitResult,
         StoredReliableDeliveryWork,
         StoredReliableDeliveryWorkMetadata,
     },
@@ -36,7 +40,7 @@ use crate::api::{
     PageCursor,
     VecPageBatch,
 };
-use batch::reliable_delivery_batch_error::ExhaustedSnafu;
+use batch::reliable_delivery_batch_error::{DuplicateSnafu, ExhaustedSnafu};
 use bytes::Bytes;
 use flotsync_core::{MemberIdentity, member::TrieMap};
 use flotsync_messages::{
@@ -201,15 +205,11 @@ impl ReliableDeliveryComponent {
         }
     }
 
-    /// Returns the admitted message ID, or `None` if outbound work already uses it.
-    fn admit_submit(&mut self, submit: ReliableDeliverySubmit) -> Option<MessageId> {
+    /// Admits an ordinary submission or reports the original work's status for a duplicate.
+    fn admit_submit(&mut self, submit: ReliableDeliverySubmit) -> ReliableDeliverySubmitOutcome {
         let message_id = submit.envelope.header.message_id;
-        if self.outbound.message_id_is_in_use(message_id) {
-            warn!(
-                self.log(),
-                "Reliable delivery rejected duplicate submit for existing {message_id}"
-            );
-            return None;
+        if let Some(status) = self.duplicate_status(message_id) {
+            return ReliableDeliverySubmitOutcome::Duplicate(status);
         }
         self.outbound.unpersisted_submissions.insert(
             message_id,
@@ -218,8 +218,40 @@ impl ReliableDeliveryComponent {
                 first_submitted_at: SystemTime::now(),
             },
         );
+        ReliableDeliverySubmitOutcome::Admitted
+    }
 
-        Some(message_id)
+    /// Returns the existing work's status, or `None` if the message ID can be admitted.
+    fn duplicate_status(&self, message_id: MessageId) -> Option<ReliableDeliveryDuplicateStatus> {
+        let now = self.now();
+        if self.outbound.message_id_is_in_use(message_id) {
+            let status = match self.outbound.pending_removal_reason(message_id) {
+                Some(reason) => {
+                    TerminalOutcome::from(reason).status(now + self.config.message_id_reservation)
+                }
+                None => ReliableDeliveryDuplicateStatus::Pending,
+            };
+            Some(status)
+        } else {
+            self.shared.retry_queue.reservation_status(message_id, now)
+        }
+    }
+
+    /// Rejects a staged submission that collides with existing ordinary work or a reserved ID.
+    fn admit_staged(&self, message_id: MessageId) -> Result<(), ReliableDeliveryBatchError> {
+        snafu::ensure!(
+            self.duplicate_status(message_id).is_none(),
+            DuplicateSnafu { message_id }
+        );
+        Ok(())
+    }
+
+    /// Reserves an ID after finishing its delivery and any required cleanup.
+    fn reserve_message_id(&mut self, message_id: MessageId, outcome: TerminalOutcome) {
+        let now = self.now();
+        let until = now + self.config.message_id_reservation;
+        self.shared.retry_queue.reserve(message_id, outcome, until);
+        self.set_retry_timer(now);
     }
 
     /// Seal plaintext once, then retry only storage for an encoded admission item.
@@ -322,6 +354,10 @@ impl ReliableDeliveryComponent {
         } else {
             self.cancel_retry(RetryKey::Unpersisted(message_id));
             self.outbound.unpersisted_submissions.remove(&message_id);
+            self.reserve_message_id(
+                message_id,
+                TerminalOutcome::Failed(ReliableDeliveryPermanentFailure::PreparationRejected),
+            );
             error!(
                 self.log(),
                 "Reliable delivery permanently rejected outbound message_id={} recipient={} before persistence: {}",
@@ -403,6 +439,12 @@ impl ReliableDeliveryComponent {
                         );
                         self.outbound.purge_message(attempt.message_id);
                         self.cancel_outbound_retries(attempt.message_id);
+                        self.reserve_message_id(
+                            attempt.message_id,
+                            TerminalOutcome::Failed(
+                                ReliableDeliveryPermanentFailure::InvalidStoredEnvelope,
+                            ),
+                        );
                     }
                     Err(error) => {
                         match selected_load_failure_policy(error.classification()) {
@@ -514,7 +556,10 @@ impl ReliableDeliveryComponent {
             AttemptCompletion::PermanentFailure => {
                 self.cancel_retry(RetryKey::Sender(message_id));
             }
-            AttemptCompletion::CleanupOnly => {
+            AttemptCompletion::CleanupOnly(completed) => {
+                if let Some(reason) = completed {
+                    self.reserve_message_id(message_id, reason.into());
+                }
                 debug!(
                     self.log(),
                     "Reliable delivery ignored completed outbound attempt for cleanup-pending message_id={message_id}"
@@ -535,8 +580,11 @@ impl ReliableDeliveryComponent {
                 "Reliable delivery failed to remove stored outbound message_id={message_id}"
             ))?;
         match attempt {
-            StoredRemovalAttempt::Completed => {
+            StoredRemovalAttempt::Completed(completed) => {
                 self.cancel_retry(RetryKey::SenderRemoval(message_id));
+                if let Some(reason) = completed {
+                    self.reserve_message_id(message_id, reason.into());
+                }
             }
             StoredRemovalAttempt::Retry => {
                 self.schedule_retry(RetryKey::SenderRemoval(message_id), self.config.retry_delay);
@@ -714,6 +762,10 @@ impl ReliableDeliveryComponent {
                 // TODO(flotsync-fx5): Consume relay-route discovery updates once
                 // the reliable-delivery relay path is implemented.
             }
+            TransportDiscoveryRouteUpdate::PeerRouteRenewed { .. } => {
+                // A lease extension leaves delivery and retry scheduling as they were.
+                return Handled::OK;
+            }
         }
         let attempts = self.select_ready_outbound_attempts();
         if attempts.is_empty() {
@@ -746,7 +798,7 @@ impl ReliableDeliveryComponent {
                 self.handle_inbound_recipient_ack(*ack)
             }
             other => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery ignored unsupported inbound frame variant={other:?}"
                 );
@@ -801,11 +853,11 @@ impl ReliableDeliveryComponent {
                         processed,
                     },
                 ));
-            debug!(
+            trace!(
                 async_self.log(),
                 "Reliable delivery waiting for processed completion for {message_id}"
             );
-            debug!(
+            trace!(
                 async_self.log(),
                 "Reliable delivery spawned processed wait task for {message_id}"
             );
@@ -833,20 +885,20 @@ impl ReliableDeliveryComponent {
 
         match state {
             PendingInboundDeliveryState::AwaitingProcessed => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery dropped duplicate inbound envelope message_id={message_id} while awaiting processed completion"
                 );
             }
             PendingInboundDeliveryState::AckPending => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery observed duplicate inbound envelope message_id={message_id} while recipient ack is pending; retrying ack dispatch"
                 );
                 self.try_dispatch_inbound_ack(message_id);
             }
             PendingInboundDeliveryState::AckInFlight => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery dropped duplicate inbound envelope message_id={message_id} while recipient ack is already in flight"
                 );
@@ -875,14 +927,14 @@ impl ReliableDeliveryComponent {
                 )
             })
         else {
-            debug!(
+            trace!(
                 self.log(),
                 "Reliable delivery ignored recipient ack for unknown message_id={}", message_id
             );
             return Handled::OK;
         };
         if ack.header.original_sender != expected_original_sender {
-            warn!(
+            trace!(
                 self.log(),
                 "Reliable delivery dropped recipient ack for message_id={} with wrong original_sender={} expected={}",
                 message_id,
@@ -892,7 +944,7 @@ impl ReliableDeliveryComponent {
             return Handled::OK;
         }
         if ack.header.recipient != expected_recipient {
-            warn!(
+            trace!(
                 self.log(),
                 "Reliable delivery dropped recipient ack for message_id={} with wrong recipient={} expected={}",
                 message_id,
@@ -942,7 +994,7 @@ impl ReliableDeliveryComponent {
     ) {
         match processed_future.await {
             Ok(()) => {
-                debug!(
+                trace!(
                     self.log(),
                     "Reliable delivery observed processed completion for {message_id}"
                 );
@@ -958,7 +1010,7 @@ impl ReliableDeliveryComponent {
                 // A later redelivery can therefore re-surface the item to the
                 // application instead of falsely acknowledging unprocessed
                 // work.
-                warn!(
+                trace!(
                     self.log(),
                     "Reliable delivery dropped processed wait for message_id={message_id} because the completion handle was dropped"
                 );
@@ -1022,7 +1074,7 @@ impl ReliableDeliveryComponent {
         {
             self.dispatch_recipient_ack(message_id, ack, route).await;
         } else {
-            debug!(
+            trace!(
                 self.log(),
                 "Reliable delivery processed message_id={message_id} before observing a direct route back to original sender={original_sender}; recipient ack will retry"
             );
@@ -1151,7 +1203,6 @@ impl ReliableDeliveryComponent {
     }
 
     fn set_retry_timer(&mut self, now: Instant) {
-        self.shared.retry_queue.remove_stale_entries();
         if let Some(timer) = self.shared.retry_timer.take() {
             self.cancel_timer(timer);
         }
@@ -1183,6 +1234,9 @@ impl ReliableDeliveryComponent {
                 RetryKey::Sender(message_id) => self.handle_sender_retry_timeout(message_id),
                 RetryKey::SenderRemoval(message_id) => removal_message_ids.push(message_id),
                 RetryKey::InboundAck(message_id) => self.try_dispatch_inbound_ack(message_id),
+                RetryKey::ReservationExpiry(_) => {
+                    // Removing the deadline also frees the message ID.
+                }
             }
         }
         self.set_retry_timer(now);
@@ -1268,8 +1322,18 @@ impl ComponentLifecycle for ReliableDeliveryComponent {
                 "Reliable delivery failed to release outbound sender work read session",
             )?;
             for metadata in batch.into_values() {
-                async_self.register_outbound(metadata, PendingRouteReason::RecoveredAfterRestart);
+                // Preserve pending cleanup when restarting the same instance.
+                if async_self
+                    .outbound
+                    .pending_removal_reason(metadata.message_id)
+                    .is_none()
+                {
+                    async_self
+                        .register_outbound(metadata, PendingRouteReason::RecoveredAfterRestart);
+                }
             }
+            let now = async_self.now();
+            async_self.set_retry_timer(now);
             async_self.submit_ready_outbound_attempts().await
         })
     }
@@ -1289,8 +1353,21 @@ impl ComponentLifecycle for ReliableDeliveryComponent {
 impl Provide<ReliableDeliveryPort> for ReliableDeliveryComponent {
     fn handle(&mut self, request: ReliableDeliveryPortRequest) -> HandlerResult {
         match request {
-            ReliableDeliveryPortRequest::Submit(submit) => {
-                if let Some(message_id) = self.admit_submit(submit) {
+            ReliableDeliveryPortRequest::Submit { submit, reply_to } => {
+                let message_id = submit.envelope.header.message_id;
+                let outcome = self.admit_submit(submit);
+                if let Some(reply_to) = reply_to {
+                    reply_to.tell(ReliableDeliverySubmitResult {
+                        message_id,
+                        outcome,
+                    });
+                } else if matches!(outcome, ReliableDeliverySubmitOutcome::Duplicate(_)) {
+                    warn!(
+                        self.log(),
+                        "Reliable delivery rejected duplicate submit for existing {message_id}"
+                    );
+                }
+                if outcome == ReliableDeliverySubmitOutcome::Admitted {
                     Handled::block_on(self, async move |mut component| {
                         let _handled = component
                             .persist_one_unpersisted_submission(message_id)
@@ -1308,7 +1385,7 @@ impl Provide<ReliableDeliveryPort> for ReliableDeliveryComponent {
                 reply_to,
             } => {
                 let message_id = submit.envelope.header.message_id;
-                if let Err(error) = self.outbound.admit_staged(message_id) {
+                if let Err(error) = self.admit_staged(message_id) {
                     self.log_batch_failure(
                         format_args!("Reliable delivery submit staged message={message_id}"),
                         &error,
@@ -1385,7 +1462,7 @@ impl Actor for ReliableDeliveryComponent {
         match operation {
             batch::Operation::Stage { submit } => {
                 let message_id = submit.envelope.header.message_id;
-                let admission = self.outbound.admit_staged(message_id);
+                let admission = self.admit_staged(message_id);
                 Handled::block_on(self, async move |mut component| {
                     let component = &mut *component;
                     let outbound = &mut component.outbound;
@@ -1523,12 +1600,50 @@ enum SelectedLoadFailurePolicy {
     FailComponent,
 }
 
+/// Describes why outbound work stopped.
+#[derive(Clone, Copy, Debug)]
+enum TerminalOutcome {
+    /// The recipient returned a verified semantic acknowledgement.
+    Acknowledged,
+    /// Delivery permanently failed in the given category.
+    Failed(ReliableDeliveryPermanentFailure),
+}
+
+impl TerminalOutcome {
+    /// Reports this outcome with the deadline to use for duplicate feedback.
+    fn status(self, reserved_until: Instant) -> ReliableDeliveryDuplicateStatus {
+        match self {
+            Self::Acknowledged => ReliableDeliveryDuplicateStatus::Acknowledged { reserved_until },
+            Self::Failed(reason) => ReliableDeliveryDuplicateStatus::PermanentlyFailed {
+                reason,
+                reserved_until,
+            },
+        }
+    }
+}
+
+impl From<PendingRemovalReason> for TerminalOutcome {
+    fn from(reason: PendingRemovalReason) -> Self {
+        match reason {
+            PendingRemovalReason::RecipientAcknowledged => Self::Acknowledged,
+            PendingRemovalReason::InvalidStoredRecord => {
+                Self::Failed(ReliableDeliveryPermanentFailure::InvalidStoredEnvelope)
+            }
+            PendingRemovalReason::PermanentTransportFailure => {
+                Self::Failed(ReliableDeliveryPermanentFailure::InvalidTransportPayload)
+            }
+        }
+    }
+}
+
 /// Runtime values loaded from the Kompact configuration when the component starts.
 struct Config {
     /// Delay before retrying admission, failed sends, cleanup, or recipient acknowledgements.
     retry_delay: Duration,
     /// Wait after local transport success before an envelope is sent again.
     recipient_ack_timeout: Duration,
+    /// Time to reserve a message ID after delivery and any required cleanup end.
+    message_id_reservation: Duration,
     /// Upper bound for simultaneous outbound route attempts.
     max_concurrent_outbound_attempts: usize,
 }
@@ -1538,6 +1653,7 @@ impl Default for Config {
         Self {
             retry_delay: DEFAULT_RETRY_DELAY,
             recipient_ack_timeout: DEFAULT_RECIPIENT_ACK_TIMEOUT,
+            message_id_reservation: DEFAULT_MESSAGE_ID_RESERVATION,
             max_concurrent_outbound_attempts: DEFAULT_MAX_CONCURRENT_OUTBOUND_ATTEMPTS,
         }
     }
@@ -1550,6 +1666,8 @@ impl Config {
             retry_delay: config.read_or_default_warn(logger, &config_keys::RETRY_DELAY),
             recipient_ack_timeout: config
                 .read_or_default_warn(logger, &config_keys::RECIPIENT_ACK_TIMEOUT),
+            message_id_reservation: config
+                .read_or_default_warn(logger, &config_keys::MESSAGE_ID_RESERVATION),
             max_concurrent_outbound_attempts: config
                 .read_or_default_warn(logger, &config_keys::MAX_CONCURRENT_OUTBOUND_ATTEMPTS),
         }
@@ -1596,6 +1714,7 @@ impl SharedState {
 mod config_keys {
     use super::{
         DEFAULT_MAX_CONCURRENT_OUTBOUND_ATTEMPTS,
+        DEFAULT_MESSAGE_ID_RESERVATION,
         DEFAULT_RECIPIENT_ACK_TIMEOUT,
         Duration,
         kompact_config,
@@ -1621,6 +1740,15 @@ mod config_keys {
     }
 
     kompact_config! {
+        MESSAGE_ID_RESERVATION,
+        key = "flotsync.reliable-delivery.message-id-reservation",
+        type = DurationValue,
+        default = DEFAULT_MESSAGE_ID_RESERVATION,
+        doc = "How long to reserve an outbound message ID after completion and cleanup.",
+        version = "0.0.4"
+    }
+
+    kompact_config! {
         MAX_CONCURRENT_OUTBOUND_ATTEMPTS,
         key = "flotsync.reliable-delivery.max-concurrent-outbound-attempts",
         type = UsizeValue,
@@ -1633,6 +1761,7 @@ mod config_keys {
 
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_CONCURRENT_OUTBOUND_ATTEMPTS: usize = 10;
+const DEFAULT_MESSAGE_ID_RESERVATION: Duration = Duration::from_mins(5);
 /// Interactive recovery interval for ambiguous loss after successful local transport submission.
 ///
 /// Normal reliable messages are small, and listener-mediated group work is acknowledged after

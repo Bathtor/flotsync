@@ -553,7 +553,7 @@ impl UDPourComponent {
                 // Logical send completion is reported when all initial datagrams were transport
                 // acknowledged. A later receiver `Ack` only informs sender-side retention state,
                 // so the runtime has no additional control-plane work to perform here.
-                debug!(
+                trace!(
                     self.log(),
                     "Observed receiver Ack for UDPour message_id={:?}; eager_ack_cleanup={} so runtime submit state stays unchanged",
                     message_id,
@@ -590,7 +590,7 @@ impl UDPourComponent {
                 self.dispatch_control_frame(source, UDPourFrame::NeedParts(frame));
             }
             ReceiverAction::Purged { key, reason } => {
-                debug!(
+                trace!(
                     self.log(),
                     "Purged inbound UDPour state for source={} message_id={:?}: {:?}",
                     key.source,

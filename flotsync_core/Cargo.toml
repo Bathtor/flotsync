@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_core"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "Identifiers, version vectors and ordering primitives for FlotSync"
 
@@ -24,7 +24,7 @@ niceware = "1"
 [dependencies.flotsync_utils]
 path = "../flotsync_utils"
 default-features = false
-version = "0.0.3"
+version = "0.0.4"
 
 [dependencies.itertools]
 workspace = true

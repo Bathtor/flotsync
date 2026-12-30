@@ -1,0 +1,47 @@
+id = "01a2c1c1-80c5-7432-9716-e5804c61f2aa"
+ref = "flotsync-iyp"
+title = "Start initial synchronisation when joining a group with an already reachable peer"
+body = """
+MaintainRS Preview cross-device test, maintain-rs-m5t.28. Accept an invitation to a group that already contains shared data while the inviter is reachable. The joining device installed the group around 12:14:13 UTC and could answer incoming summaries by 12:14:14.682. Its first outgoing summary request for that group started 21.09 seconds after installation, immediately after a route lease expired and the peer became reachable again. The exchange and catch-up took only 15 ms.
+
+Investigate the activation path in flotsync_replication/src/runtime/component/mod.rs. In 0.0.3 activate_pending_group_record installs an Open group directly, while publish_group_state emits GroupOpened for Distributing to Open transitions. This may leave the summary manager waiting for a route transition.
+
+Verify with an already reachable peer and no intervening route changes. Joining should promptly discover and fetch missing data, even if the route stays continuously available. Check the case where the peer becomes reachable later as well.
+
+MaintainRS Preview, Flotsync 0.0.3, maintainrs-diagnostics.txt, 29 December 2026 UTC. Selected lines with original line numbers, shortened IDs and peripheral fields omitted.
+
+```text
+35394  [2026-12-29 12:14:12.999427 +00:00] DEBUG [sqlx_core::logger] … summary="INSERT INTO replication_groups ( …"
+35539  2026-12-29T12:14:14.681622Z TRCE Submitted replication summary response, operation: b0c4dd2f, group: 741c8341
+36145  2026-12-29T12:14:34.081113Z TRCE Peer route lease expired and will be probed again, route: Udp(…)
+36182  2026-12-29T12:14:34.085736Z TRCE Peer reachability changed, endpoints: Some({…}), reachable: true
+36184  2026-12-29T12:14:34.085753Z TRCE Starting peer synchronisation with a summary request, operation: 5751e435, group: 741c8341
+36325  2026-12-29T12:14:34.095802Z TRCE Received matching peer summary, operation: 5751e435, group: 741c8341
+36342  2026-12-29T12:14:34.095995Z TRCE Requesting outstanding catch-up updates, missing_ranges: 1, group: 741c8341
+36385  2026-12-29T12:14:34.100384Z TRCE Received peer catch-up batch, updates: 1, group: 741c8341
+36438  2026-12-29T12:14:34.101025Z TRCE All requested catch-up updates are available locally, group: 741c8341
+```
+
+## Agreed plan
+
+After applying distribution deferrals, compare the next open groups with the previous snapshot. Notify the summary manager after publication for absent or distributing groups becoming open. Skip unchanged open groups, closed groups and groups still distributing. Update GroupOpened documentation and log the opening reason at Info. Bind the previous lifecycle before matching. Clarify the logging rule in AGENTS.md and audit existing logging sites. The Trace ceiling applies when an external party can trigger an event without limit under default behaviour. Default application approval and termination of the affected component bound repetition. Reuse existing direct peer selection and outstanding request handling.
+
+Verify automatic catch-up of existing data on invitation acceptance with a continuously reachable peer and with connectivity arriving later. Check that replay or republication does not trigger another request and preserve distribution and concurrent route notification coverage. Retry policy and route lease behaviour remain separate in flotsync-m41 and flotsync-jpb."""
+status = "closed"
+status_reason = "completed"
+type = "bug"
+priority = 1
+assignee = "Codex"
+created_at = "2026-12-29T12:23:33.829691Z"
+updated_at = "2026-12-29T13:34:22.080843Z"
+closed_at = "2026-12-29T13:34:22.080843Z"
+
+[[links]]
+target = "01a2c1c1-80d9-7b20-b38c-6a851b063d11"
+label = "outstanding summaries during reconnect"
+
+[[comments]]
+id = "01a2c202-5380-76c3-a147-4cae47d72bb5"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-29T13:34:22.080843Z"

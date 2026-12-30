@@ -21,7 +21,7 @@ use flotsync_io::prelude::SocketId;
 use flotsync_messages::serialisation::FlotsyncSerializable;
 use kompact::{
     KompactLogger,
-    prelude::{ActorRefStrong, Ask, trace},
+    prelude::{ActorRefStrong, Ask, KFuture, trace},
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -84,28 +84,35 @@ pub(crate) fn route_transport_inbound_source(
     }
 }
 
-/// Submit one endpoint-discovery frame through route transport.
+/// Dispatch one endpoint-discovery frame to route transport and return its send observer.
 ///
-/// Returns `true` only when route transport accepts the submit and reports it as sent. Returns
-/// `false` when route transport reports a send failure or drops the submit promise.
-pub(crate) async fn submit_endpoint_discovery_frame(
+/// Dispatch happens during this call, so dropping the observer leaves the send in progress.
+pub(crate) fn submit_endpoint_discovery_frame(
     route_transport: &ActorRefStrong<RouteTransportActorMessage<TransportRouteKey>>,
-    log: &KompactLogger,
-    owner: &'static str,
     endpoint: LocalUdpEndpointBinding,
     target: SocketAddr,
     payload: Arc<dyn FlotsyncSerializable>,
-    label: &'static str,
-) -> bool {
+) -> KFuture<RouteTransportSubmitResult<TransportRouteKey>> {
     let route = udp_route_transport_candidate(endpoint, target);
     let send = RouteTransportSend {
         send_id: RouteSendId::new_random(),
         route,
         payload,
     };
-    let future = route_transport
-        .ask_with(|promise| RouteTransportActorMessage::Submit(Ask::new(promise, send)));
-    match future.await {
+    route_transport.ask_with(|promise| RouteTransportActorMessage::Submit(Ask::new(promise, send)))
+}
+
+/// Log the endpoint-discovery submit outcome and return whether transport confirmed the send.
+///
+/// Returns `false` when route transport reports a send failure or drops the submit promise.
+pub(crate) fn endpoint_discovery_submit_succeeded(
+    result: Result<RouteTransportSubmitResult<TransportRouteKey>, impl std::error::Error>,
+    log: &KompactLogger,
+    owner: &'static str,
+    target: SocketAddr,
+    label: &'static str,
+) -> bool {
+    match result {
         Ok(RouteTransportSubmitResult::Sent { coverage_key }) => {
             trace!(
                 log,
