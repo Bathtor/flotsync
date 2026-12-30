@@ -1745,7 +1745,7 @@ mod config_keys {
         type = DurationValue,
         default = DEFAULT_MESSAGE_ID_RESERVATION,
         doc = "How long to reserve an outbound message ID after completion and cleanup.",
-        version = "0.0.3"
+        version = "0.0.4"
     }
 
     kompact_config! {

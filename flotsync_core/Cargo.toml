@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_core"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version.workspace = true
 description = "Identifiers, version vectors and ordering primitives for FlotSync"

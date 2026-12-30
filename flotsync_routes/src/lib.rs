@@ -66,7 +66,7 @@ pub mod config_keys {
         type = DurationValue,
         default = Duration::from_secs(12),
         doc = "Final part of a reachable lease in which a renewal probe can start.",
-        version = "0.0.3"
+        version = "0.0.4"
     }
 
     kompact_config! {
