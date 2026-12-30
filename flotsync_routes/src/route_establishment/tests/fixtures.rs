@@ -1,8 +1,8 @@
 //! Shared harness and credential doubles for route-establishment component tests.
 
-use std::collections::HashMap;
-
 use super::*;
+use crate::{RouteTransportNackReason, test_support::GatedRouteTransportSubmit};
+use std::{collections::HashMap, sync::Mutex};
 
 /// Fixed membership snapshot used by route-establishment tests.
 #[derive(Default)]
@@ -53,7 +53,7 @@ impl GroupMemberships for TestGroupMemberships {
     }
 }
 
-/// Shared source retaining one fixed route-test snapshot.
+/// Returns the same membership snapshot for every lookup.
 pub(super) struct TestSharedGroupMemberships {
     /// Fixed snapshot returned by every load.
     snapshot: Arc<TestGroupMemberships>,
@@ -85,7 +85,6 @@ pub(super) fn member_set(members: impl IntoIterator<Item = MemberIdentity>) -> T
 }
 
 /// Configurable route-establishment credential double for claim-handling tests.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct RouteEstablishmentTestCredentials {
     /// Key-material state reported before claim verification is attempted.
     key_material_status: DiscoveryKeyMaterialStatus,
@@ -93,6 +92,8 @@ pub(super) struct RouteEstablishmentTestCredentials {
     claim_verification: TestCredentialDecision,
     /// Outcome of route-publication permission checks.
     route_publication: TestCredentialDecision,
+    /// Holds a gate until the next signature check starts, or is absent for ordinary checks.
+    next_verification: Mutex<Option<TestClaimVerificationGate>>,
 }
 
 impl RouteEstablishmentTestCredentials {
@@ -101,6 +102,7 @@ impl RouteEstablishmentTestCredentials {
             key_material_status: DiscoveryKeyMaterialStatus::Available,
             claim_verification: TestCredentialDecision::Allow,
             route_publication: TestCredentialDecision::Allow,
+            next_verification: Mutex::new(None),
         }
     }
 
@@ -123,6 +125,21 @@ impl RouteEstablishmentTestCredentials {
             route_publication: TestCredentialDecision::Reject("route publication rejected"),
             ..Self::allow_all()
         }
+    }
+
+    /// Returns an observer of the next signature verification and control of its result.
+    pub(super) fn gate_next_claim_verification(
+        &self,
+    ) -> (KFuture<()>, KPromise<Result<(), BoxError>>) {
+        let (started, observed) = promise();
+        let (release, result) = promise();
+        let previous = self
+            .next_verification
+            .lock()
+            .expect("test credential gate lock should stay usable")
+            .replace(TestClaimVerificationGate { started, result });
+        assert!(previous.is_none(), "a verification gate is already pending");
+        (observed, release)
     }
 }
 
@@ -154,7 +171,23 @@ impl DiscoveryCredentials for RouteEstablishmentTestCredentials {
         _payload: &'a [u8],
         _signature: &'a FrameSignature,
     ) -> DiscoveryCredentialFuture<'a> {
-        std::future::ready(self.claim_verification.into_result()).boxed()
+        let gate = self
+            .next_verification
+            .lock()
+            .expect("test credential gate lock should stay usable")
+            .take();
+        async move {
+            match gate {
+                Some(gate) => {
+                    gate.started
+                        .fulfil(())
+                        .expect("test should observe when verification starts");
+                    gate.result.await.expect("test should release verification")
+                }
+                None => self.claim_verification.into_result(),
+            }
+        }
+        .boxed()
     }
 
     fn permit_member_route_publication<'a>(
@@ -190,6 +223,14 @@ impl TestCredentialDecision {
             Self::Reject(reason) => Err(Box::new(io::Error::other(reason)) as BoxError),
         }
     }
+}
+
+/// Coordinates a test with one asynchronous signature verification.
+struct TestClaimVerificationGate {
+    /// Signals that the credential check has started.
+    started: KPromise<()>,
+    /// Supplies the credential check outcome when the test releases it.
+    result: KFuture<Result<(), BoxError>>,
 }
 
 pub(super) fn shared_memberships(
@@ -329,19 +370,46 @@ impl<'a> IntroductionSpec<'a> {
     }
 
     pub(super) fn encode(self, request_nonce: Uuid) -> IoPayload {
+        self.encode_with_claims(request_nonce, [])
+    }
+
+    /// Encodes the primary claim and any additional claims in the same response.
+    pub(super) fn encode_with_claims(
+        self,
+        request_nonce: Uuid,
+        additional_claims: impl IntoIterator<Item = Self>,
+    ) -> IoPayload {
+        let top_level_nonce = self.top_level_nonce.unwrap_or(request_nonce);
+        let instance_uuid = uuid_to_wire_bytes(self.top_level_instance_id);
+        let claims = std::iter::once(self)
+            .chain(additional_claims)
+            .map(|spec| spec.encode_claim(request_nonce))
+            .collect();
+        let introduction = discovery_proto::Introduction {
+            instance_uuid,
+            request_nonce: uuid_to_wire_bytes(top_level_nonce),
+            claims,
+            ..discovery_proto::Introduction::default()
+        };
+        let frame = DiscoveryEndpointFrameView::Introduction {
+            introduction: &introduction,
+        }
+        .encode_proto();
+        endpoint_payload(&frame)
+    }
+
+    /// Encodes a claim with a placeholder signature and the request nonce unless overridden.
+    fn encode_claim(self, request_nonce: Uuid) -> discovery_proto::SignedIntroductionClaim {
         let Self {
             member,
             key_fingerprint,
-            top_level_instance_id,
             claim_instance_id,
-            top_level_nonce,
             claim_nonce,
             claimed_route,
             group_ids,
+            ..
         } = self;
-        let top_level_nonce = top_level_nonce.unwrap_or(request_nonce);
         let claim_nonce = claim_nonce.unwrap_or(request_nonce);
-        let instance_uuid = uuid_to_wire_bytes(top_level_instance_id);
         let claim_instance_uuid = uuid_to_wire_bytes(claim_instance_id);
         let claim_payload = discovery_proto::IntroductionClaimPayload {
             instance_uuid: claim_instance_uuid,
@@ -354,21 +422,11 @@ impl<'a> IntroductionSpec<'a> {
         };
         let claim_payload = claim_payload.encode_to_vec();
         let signature = FrameSignature::from_bytes([0; SIGNATURE_LENGTH]);
-        let introduction = discovery_proto::Introduction {
-            instance_uuid,
-            request_nonce: uuid_to_wire_bytes(top_level_nonce),
-            claims: vec![discovery_proto::SignedIntroductionClaim {
-                claim_payload,
-                signature: MessageField::some(signature.encode_proto()),
-                ..discovery_proto::SignedIntroductionClaim::default()
-            }],
-            ..discovery_proto::Introduction::default()
-        };
-        let frame = DiscoveryEndpointFrameView::Introduction {
-            introduction: &introduction,
+        discovery_proto::SignedIntroductionClaim {
+            claim_payload,
+            signature: MessageField::some(signature.encode_proto()),
+            ..discovery_proto::SignedIntroductionClaim::default()
         }
-        .encode_proto();
-        endpoint_payload(&frame)
     }
 }
 
@@ -463,6 +521,7 @@ type TestKeyMaterialDiscoveryPort = KeyMaterialDiscoveryPort;
 /// Owns the route-establishment test topology.
 pub(super) struct RouteEstablishmentHarness {
     system: KompactSystem,
+    timer: ManualTimer,
     route_transport: Arc<Component<RouteTransportRecorderComponent>>,
     route_transport_rx: mpsc::Receiver<RouteTransportSend<TransportRouteKey>>,
     inbound_transport: Arc<Component<PortTesterComponent<TestRouteTransportPort>>>,
@@ -490,7 +549,19 @@ impl RouteEstablishmentHarness {
         group_memberships: Arc<dyn SharedGroupMemberships>,
         credentials: Arc<dyn DiscoveryCredentials>,
     ) -> Self {
-        let system = build_test_kompact_system();
+        Self::with_kompact_config(local_member, group_memberships, credentials, |_| {
+            // Use the default route-establishment timing.
+        })
+    }
+
+    /// Builds a system with the supplied Kompact configuration and a manual clock.
+    pub(super) fn with_kompact_config(
+        local_member: MemberIdentity,
+        group_memberships: Arc<dyn SharedGroupMemberships>,
+        credentials: Arc<dyn DiscoveryCredentials>,
+        configure: impl FnOnce(&mut KompactConfig),
+    ) -> Self {
+        let (system, timer) = build_test_kompact_system_with_manual_timer(configure);
         let (route_transport_tx, route_transport_rx) = mpsc::channel();
         let route_transport =
             system.create(move || RouteTransportRecorderComponent::new(route_transport_tx));
@@ -525,6 +596,7 @@ impl RouteEstablishmentHarness {
 
         Self {
             system,
+            timer,
             route_transport,
             route_transport_rx,
             inbound_transport,
@@ -541,7 +613,30 @@ impl RouteEstablishmentHarness {
             .on_definition(|component| observe_peer_route(component, instance_id, route));
     }
 
-    /// Replace retained identified members, then mark the route reachable for the same members.
+    /// Delivers an announcement via the component's live input port.
+    pub(super) fn announce_peer_route(&self, instance_id: Uuid, route: SocketAddr) {
+        let port: RequiredRef<PeerAnnouncementObservationPort> = self.component.required_ref();
+        self.system.trigger_i(
+            PeerAnnouncementObserved {
+                instance_id,
+                routes: vec![DiscoveryRoute::Udp(route)],
+            },
+            &port,
+        );
+    }
+
+    /// Advances logical time. Tests must wait separately for the resulting events or state.
+    pub(super) fn advance_time(&self, duration: Duration) {
+        self.timer.advance_by(duration);
+    }
+
+    /// Lets the test choose when the next outbound probe's transport result arrives.
+    pub(super) fn gate_next_transport_submit(&self) -> KFuture<GatedRouteTransportSubmit> {
+        self.route_transport
+            .on_definition(RouteTransportRecorderComponent::gate_next_submit)
+    }
+
+    /// Replace identified members, then mark the route reachable for the same members.
     pub(super) fn mark_route_reachable_with_identified_members(
         &self,
         route: SocketAddr,
@@ -579,7 +674,9 @@ impl RouteEstablishmentHarness {
             .component
             .actor_ref()
             .ask_with(|promise| RouteEstablishmentMessage::Diagnostics(Ask::new(promise, ())));
-        block_on(future).expect("route-establishment diagnostics ask should complete")
+        future
+            .wait_timeout(Duration::from_secs(1))
+            .expect("route-establishment diagnostics ask should complete")
     }
 
     pub(super) fn replace_manual_route_watches(
@@ -590,7 +687,9 @@ impl RouteEstablishmentHarness {
         let future = self.component.actor_ref().ask_with(|promise| {
             RouteEstablishmentMessage::ReplaceManualRouteWatches(Ask::new(promise, watches))
         });
-        block_on(future).expect("manual route watch ask should complete")
+        future
+            .wait_timeout(Duration::from_secs(1))
+            .expect("manual route watch ask should complete")
     }
 
     pub(super) fn clear_manual_route_watches(&self) {
@@ -675,6 +774,73 @@ impl RouteEstablishmentHarness {
         assert_probe_submit_and_get_nonce(&submit, local_bind, remote_route)
     }
 
+    /// Waits for the gated probe and returns its nonce and control of the transport result.
+    pub(super) fn expect_gated_transport_probe(
+        &self,
+        gate: KFuture<GatedRouteTransportSubmit>,
+        local_bind: SocketAddr,
+        remote_route: SocketAddr,
+    ) -> (Uuid, GatedRouteTransportSubmit) {
+        let nonce = self.expect_transport_probe_with_nonce(local_bind, remote_route);
+        let result = gate
+            .wait_timeout(Duration::from_secs(1))
+            .expect("route transport should hand the test control of the submit result");
+        (nonce, result)
+    }
+
+    /// Releases the transport result and waits until the component has processed it.
+    pub(super) fn complete_transport_submit(
+        &self,
+        send: GatedRouteTransportSubmit,
+        outcome: Result<(), RouteTransportNackReason>,
+    ) {
+        send.complete(outcome);
+
+        // Kompact enqueues local task wakeups and initial polls on the same FIFO control queue.
+        // By now the submission observer has either been woken or has its initial poll queued.
+        // This local task therefore runs after the observer handles the completed result.
+        let (barrier, observed) = promise();
+        self.component.on_definition(|component| {
+            component.spawn_local(move |_| async move {
+                barrier
+                    .fulfil(())
+                    .expect("submission barrier observer should stay live");
+                Handled::OK
+            });
+        });
+        observed
+            .wait_timeout(Duration::from_secs(1))
+            .expect("route establishment should process the completed transport result");
+    }
+
+    /// Checks that the matching probe is still waiting for its transport result.
+    pub(super) fn assert_probe_submitting(&self, remote_route: SocketAddr, nonce: Uuid) {
+        self.component.on_definition(|component| {
+            let probe = component
+                .pending_probe(DiscoveryRoute::Udp(remote_route))
+                .expect("route should have a pending probe");
+            assert_eq!(probe.nonce, nonce);
+            assert!(
+                probe.timeout().is_none(),
+                "transport should still be pending"
+            );
+        });
+    }
+
+    /// Waits until transport accepts the matching probe and its response timeout is scheduled.
+    pub(super) fn wait_for_probe_response_timer(&self, remote_route: SocketAddr, nonce: Uuid) {
+        eventually_component_state(
+            Duration::from_secs(1),
+            &self.component,
+            |component| {
+                component
+                    .pending_probe(DiscoveryRoute::Udp(remote_route))
+                    .is_some_and(|probe| probe.nonce == nonce && probe.timeout().is_some())
+            },
+            "transport should accept the current probe and start its response timer",
+        );
+    }
+
     pub(super) fn recv_transport_submit(&self) -> RouteTransportSend<TransportRouteKey> {
         self.route_transport_rx
             .recv_timeout(Duration::from_secs(1))
@@ -739,17 +905,16 @@ impl RouteEstablishmentHarness {
     }
 
     pub(super) fn expect_no_route_update(&self, reason: &'static str) {
-        self.update_probe
-            .actor_ref()
-            .fail_if_indication_observed_from(
-                self.update_cursor.get(),
-                Duration::from_millis(100),
-                |_| true,
-            )
-            .wait_timeout(Duration::from_secs(1))
-            .expect("route update absence check should complete")
-            .expect("route update probe should stay live")
-            .expect(reason);
+        // Check the event log while leaving route-establishment time frozen.
+        assert_never(
+            Duration::from_millis(100),
+            || {
+                self.update_probe
+                    .on_definition(|probe| probe.event_log_snapshot().len())
+                    > self.update_cursor.get()
+            },
+            reason,
+        );
     }
 
     pub(super) fn expect_fetch_key_material_request(
@@ -779,6 +944,7 @@ impl RouteEstablishmentHarness {
     pub(super) fn shutdown(self) {
         let Self {
             system,
+            timer: _,
             route_transport,
             route_transport_rx: _,
             inbound_transport,

@@ -331,10 +331,12 @@ Receivers must reject a claim when:
 
 ### 6.1 Peer Announcement Handling
 
-When route establishment receives a decoded peer-announcement observation, it
-records every advertised route as `Known` internal state.
+An announcement registers interest in each advertised endpoint. A new endpoint
+starts in `Known`. If a local endpoint is available, the tracker probes a new or
+stale route. A repeated announcement leaves existing verification intact and
+can trigger renewal during the window described in section 6.4.
 
-No replication route is published from a peer announcement alone.
+An announcement alone can neither publish a route nor extend its lease.
 
 ### 6.2 Introduction Probe
 
@@ -367,22 +369,36 @@ identity. It does not grant signature-verification capability, replication
 runtime traffic authority, bootstrap activation, group installation, member
 introduction, or trust promotion.
 
-### 6.4 Freshness Refresh
+### 6.4 Lease renewal
 
-The sender does not provide route TTLs.
+The receiver sets a local expiry deadline when it verifies a route. The sender
+cannot choose the lease duration. The following settings are under
+`flotsync.discovery.route-establishment`.
 
-The tracker owns:
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `reachable-lease` | 45 s | A verified route may remain published for this long. |
+| `renewal-window` | 12 s | A renewal probe may start in this final part of the lease. |
+| `probe-timeout` | 2 s | This bounds the wait for an introduction response. |
 
-- introduction refresh interval
-- probe timeout
-- reachable lease duration
-- stale grace period
-- retry/backoff after failed probes
+All three durations must be positive and the renewal window must be shorter
+than the lease. With the defaults it opens 33 seconds after verification.
+This leaves time for two ordinary five-second advertisement intervals and
+one probe timeout.
 
-When the reachable lease expires, the tracker performs the full
-`IntroductionRequest` / `Introduction` exchange again. It does not extend
-reachability from passive peer announcements alone because reachability and group
-memberships may have changed.
+For a route learned only from announcements, the first advertisement inside
+the window triggers a fresh `IntroductionRequest`. If the peer stops advertising,
+the tracker withdraws the route at expiry without sending a speculative probe.
+
+For a manually watched route, a timer triggers renewal when the window opens.
+If the first attempt fails, the tracker schedules one more attempt five seconds
+after the failure, provided it can start before expiry. A stale manual watch
+retries discovery at the lease interval so a peer can recover without advertising.
+
+When both sources name one endpoint, they share one lease and at most one
+outstanding probe. Manual member restrictions continue to apply. Removing the
+manual watch stops its scheduled probes. Any remaining announcement interest
+can still trigger verification.
 
 ## 7. Tracking State
 
@@ -394,22 +410,34 @@ There is no active record for an instance or endpoint.
 
 ### 7.2 `Known`
 
-A plaintext `Peer` announcement advertised an endpoint, but no signed introduction has
-verified the endpoint for a local group member.
+A peer announcement or a manual watch identified an endpoint that has yet to
+be verified.
 
 `Known` is internal tracker state only.
 
-### 7.3 `Reachable`
+### 7.3 `Probing`
 
-At least one signed introduction claim verified for the probed endpoint and
-matched the local shared group membership snapshot.
+The tracker has started an introduction probe without a current verified
+lease. It publishes no routes for this endpoint while awaiting transport
+confirmation or a verified response.
 
-Only `Reachable` state may publish usable peer routes to replication.
+### 7.4 `Reachable`
 
-### 7.4 `Stale`
+At least one signed introduction claim for the probed endpoint passed the
+membership and publication checks. The tracker publishes the verified members
+permitted by current route interest.
 
-A previously `Reachable` endpoint failed refresh, timed out, or exceeded its
-receiver-owned reachable lease.
+### 7.5 `Renewing`
+
+A fresh introduction probe is outstanding while the previous lease is valid.
+The verified members remain reachable. Successful verification replaces the
+member set and starts a new lease. Unchanged route sets produce no discovery
+update, so renewal by itself does not trigger replication synchronisation.
+
+### 7.6 `Stale`
+
+The initial probe failed, the lease expired, or the tracker invalidated the
+route. An outstanding renewal cannot extend the original deadline.
 
 `Stale` is internal tracker state. The tracker must withdraw any previously
 published replication route for members that no longer have a reachable claim.
@@ -451,9 +479,12 @@ Malformed introduction responses, unsupported signatures, failed signatures,
 nonce mismatches, route mismatches, and claims outside local shared group
 membership do not publish routes.
 
-If a previously reachable member's refresh fails, the tracker moves the
-endpoint/member route to `Stale` and withdraws the published route.
+Failure to send a renewal probe, a timeout or an unauthenticated response does
+not invalidate a still-valid lease. Another eligible advertisement may trigger
+a new attempt. A verified change to the set of publishable members takes
+effect immediately.
 
-Probe failures should be retried according to receiver-owned backoff policy so a
-temporarily unavailable peer can become reachable again after later peer announcements or
-scheduled retries.
+At expiry the tracker withdraws the route and discards any outstanding renewal.
+It ignores responses to obsolete probes and callbacks for superseded timers.
+A local endpoint change invalidates verification immediately. Removing all
+interest in a route also withdraws it and cancels its scheduled work.

@@ -1,0 +1,13 @@
+id = "01a2c322-0cde-7042-9cb8-f7e7422d6154"
+ref = "flotsync-g1y"
+title = "Make incoming introduction handling and credential verification non-blocking"
+body = "Follow-up to flotsync-jpb (JPB-R1d). Answering incoming introduction requests and authenticating responses still block route establishment while awaiting credentials or transport. Design bounded asynchronous processing, including concurrent or repeated responses, membership and endpoint changes, late results, and resource limits. Verify unrelated lease expiry and control requests continue while these operations are pending. Keep existing trust and publication rules."
+status = "open"
+type = "task"
+priority = 3
+created_at = "2026-12-29T18:48:38.366938Z"
+updated_at = "2026-12-29T18:48:47.439572Z"
+
+[[links]]
+target = "01a2c1c1-80ec-7783-8f7c-ee8ae069c1fd"
+label = "discovered from"

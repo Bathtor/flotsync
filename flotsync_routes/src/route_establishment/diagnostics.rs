@@ -31,7 +31,7 @@ impl fmt::Display for RouteEstablishmentDiagnostics {
             }
         }
 
-        let mut phase_counts = [0_usize; 4];
+        let mut phase_counts = [0_usize; 5];
         if self.routes.is_empty() {
             writeln!(formatter, "routes: none")?;
         } else {
@@ -43,8 +43,8 @@ impl fmt::Display for RouteEstablishmentDiagnostics {
         }
         write!(
             formatter,
-            "summary: known={}, probing={}, reachable={}, stale={}",
-            phase_counts[0], phase_counts[1], phase_counts[2], phase_counts[3]
+            "summary: known={}, probing={}, reachable={}, renewing={}, stale={}",
+            phase_counts[0], phase_counts[1], phase_counts[2], phase_counts[3], phase_counts[4]
         )
     }
 }
@@ -56,11 +56,12 @@ pub struct RouteDiagnostic {
     pub route: DiscoveryRoute,
     /// Whether a plaintext peer announcement named this route.
     pub peer_announced: bool,
-    /// Optional member constraint supplied by local route configuration.
+    /// Describes the manual watch, or is absent when no manual watch exists.
+    /// An unconstrained watch uses [`ConfiguredRouteMembers::Any`].
     pub configured_members: Option<ConfiguredRouteMembers>,
     /// Current route-verification lifecycle phase.
     pub phase: RouteDiagnosticPhase,
-    /// Members authenticated by the latest qualifying response, retained across later staleness.
+    /// Records the members authenticated by the latest qualifying response, even after expiry.
     pub identified_members: Vec<MemberIdentity>,
     /// Members for whom this route is currently published to delivery.
     pub reachable_members: Vec<MemberIdentity>,
@@ -111,10 +112,12 @@ impl fmt::Display for ConfiguredRouteMembers {
 pub enum RouteDiagnosticPhase {
     /// The route is known but no introduction probe is currently active.
     Known,
-    /// An introduction probe is waiting for a matching response.
+    /// The route has no verified lease while a probe is being submitted or awaiting a response.
     Probing,
     /// At least one authenticated member is currently published through the route.
     Reachable,
+    /// The route remains published under the current lease while a renewal probe is outstanding.
+    Renewing,
     /// The route was withdrawn, expired, or failed its latest establishment attempt.
     Stale,
 }
@@ -127,6 +130,7 @@ impl RouteDiagnosticPhase {
             Self::Known => "known",
             Self::Probing => "probing",
             Self::Reachable => "reachable",
+            Self::Renewing => "renewing",
             Self::Stale => "stale",
         }
     }
@@ -144,7 +148,8 @@ const fn route_diagnostic_phase_index(phase: RouteDiagnosticPhase) -> usize {
         RouteDiagnosticPhase::Known => 0,
         RouteDiagnosticPhase::Probing => 1,
         RouteDiagnosticPhase::Reachable => 2,
-        RouteDiagnosticPhase::Stale => 3,
+        RouteDiagnosticPhase::Renewing => 3,
+        RouteDiagnosticPhase::Stale => 4,
     }
 }
 
@@ -202,6 +207,7 @@ mod tests {
         assert_eq!(RouteDiagnosticPhase::Known.to_string(), "known");
         assert_eq!(RouteDiagnosticPhase::Probing.to_string(), "probing");
         assert_eq!(RouteDiagnosticPhase::Reachable.to_string(), "reachable");
+        assert_eq!(RouteDiagnosticPhase::Renewing.to_string(), "renewing");
         assert_eq!(RouteDiagnosticPhase::Stale.to_string(), "stale");
         assert_eq!(
             DiscoveryRoute::Udp(SocketAddr::from(([192, 0, 2, 20], 45_101))).to_string(),
@@ -248,7 +254,7 @@ mod tests {
                 local endpoint: unavailable
                 advertised endpoints: none
                 routes: none
-                summary: known=0, probing=0, reachable=0, stale=0"}
+                summary: known=0, probing=0, reachable=0, renewing=0, stale=0"}
         );
     }
 
@@ -261,7 +267,8 @@ mod tests {
                 route_with_phase(20, RouteDiagnosticPhase::Known),
                 route_with_phase(21, RouteDiagnosticPhase::Probing),
                 route_with_phase(22, RouteDiagnosticPhase::Reachable),
-                route_with_phase(23, RouteDiagnosticPhase::Stale),
+                route_with_phase(23, RouteDiagnosticPhase::Renewing),
+                route_with_phase(24, RouteDiagnosticPhase::Stale),
             ],
         };
 
@@ -276,8 +283,9 @@ mod tests {
                   udp://192.0.2.20:45101: known; sources=announced; expected=none; identified=none; reachable=none
                   udp://192.0.2.21:45101: probing; sources=announced; expected=none; identified=none; reachable=none
                   udp://192.0.2.22:45101: reachable; sources=announced; expected=none; identified=none; reachable=none
-                  udp://192.0.2.23:45101: stale; sources=announced; expected=none; identified=none; reachable=none
-                summary: known=1, probing=1, reachable=1, stale=1"}
+                  udp://192.0.2.23:45101: renewing; sources=announced; expected=none; identified=none; reachable=none
+                  udp://192.0.2.24:45101: stale; sources=announced; expected=none; identified=none; reachable=none
+                summary: known=1, probing=1, reachable=1, renewing=1, stale=1"}
         );
     }
 }

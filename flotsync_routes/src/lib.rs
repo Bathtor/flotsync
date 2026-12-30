@@ -41,7 +41,7 @@ pub mod config_keys {
         key = "flotsync.discovery.route-establishment.probe-timeout",
         type = DurationValue,
         default = Duration::from_secs(2),
-        doc = "Maximum wait for a route establishment introduction response before a probe is considered stale.",
+        doc = "Maximum wait for a route establishment introduction response.",
         version = "0.0.1"
     }
 
@@ -49,9 +49,18 @@ pub mod config_keys {
         ROUTE_ESTABLISHMENT_REACHABLE_LEASE,
         key = "flotsync.discovery.route-establishment.reachable-lease",
         type = DurationValue,
-        default = Duration::from_secs(30),
-        doc = "Time for which one verified route remains published before refresh is required.",
+        default = Duration::from_secs(45),
+        doc = "Maximum time a route remains published without renewed verification.",
         version = "0.0.1"
+    }
+
+    kompact_config! {
+        ROUTE_ESTABLISHMENT_RENEWAL_WINDOW,
+        key = "flotsync.discovery.route-establishment.renewal-window",
+        type = DurationValue,
+        default = Duration::from_secs(12),
+        doc = "Final part of a reachable lease in which a renewal probe can start.",
+        version = "0.0.3"
     }
 
     kompact_config! {

@@ -7,6 +7,23 @@ use super::{
     RouteDiagnostic,
     RouteDiagnosticPhase,
     RouteEstablishmentDiagnostics,
+    config::{ConcreteRoutes, RouteEstablishmentTiming},
+    state::{
+        ManualMemberFilter,
+        ManualRenewalAttempts,
+        ManualRouteWatchError,
+        PendingClaimVerification,
+        PendingProbe,
+        ProbeState,
+        RouteInterestReconciliation,
+        RouteTimer,
+        RouteTimers,
+        RouteVerificationState,
+        VerifiedRoute,
+        WatchedRoute,
+        WatchedRouteState,
+    },
+    wire::prepare_claim_for_verification,
 };
 use crate::{
     DatagramRouteScope,
@@ -20,13 +37,14 @@ use crate::{
     RouteTransportActorMessage,
     RouteTransportInboundDeliver,
     RouteTransportPort,
+    RouteTransportSubmitResult,
     SendRouteCandidate,
     TransportRouteKey,
     UdpRouteKey,
-    config_keys,
     endpoint_discovery::{
         LocalUdpEndpointBinding,
         LocalUdpEndpointState,
+        endpoint_discovery_submit_succeeded,
         route_transport_inbound_source,
         submit_endpoint_discovery_frame,
     },
@@ -58,29 +76,19 @@ use flotsync_messages::{
     serialisation::FlotsyncSerializable,
     wire::{group_id_to_wire_bytes, uuid_from_wire_bytes, uuid_to_wire_bytes},
 };
-use flotsync_utils::{BoxError, option_when};
+use flotsync_utils::{BoxError, DurationExt, option_when};
 use kompact::prelude::*;
 use snafu::{ResultExt, Snafu};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-use super::{
-    config::ConcreteRoutes,
-    state::{
-        ManualMemberFilter,
-        ManualRouteWatchError,
-        PendingClaimVerification,
-        PendingProbe,
-        WatchedRoute,
-        WatchedRouteState,
-    },
-    wire::prepare_claim_for_verification,
-};
+/// Wait this long after the first unsuccessful renewal before trying again for a manual watch.
+const MANUAL_RENEWAL_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Actor messages accepted by [`RouteEstablishmentComponent`].
 #[derive(Debug)]
@@ -88,25 +96,17 @@ pub enum RouteEstablishmentMessage {
     /// Return one read-only snapshot of current route-establishment state.
     Diagnostics(Ask<(), RouteEstablishmentDiagnostics>),
     /// Replace all manual route watches currently configured on this component.
+    ///
+    /// A successful reply confirms that the watches are installed and any immediately eligible
+    /// probes have been dispatched.
+    /// Mixing constrained and unconstrained watches for one route returns an error
+    /// and leaves all existing watches unchanged.
     ReplaceManualRouteWatches(Ask<Vec<WatchedRoute>, Result<(), ManualRouteWatchError>>),
     /// Test hook that withdraws one route without waiting for a wall-clock timer.
     #[cfg(test)]
     ExpireRouteForTest {
         /// Exact route endpoint to withdraw.
         route: DiscoveryRoute,
-    },
-}
-
-/// Startup failures for route establishment components.
-#[derive(Debug, Snafu)]
-enum RouteEstablishmentStartupError {
-    /// A Kompact config value could not be read.
-    #[snafu(display("could not load route-establishment config {key}: {reason}"))]
-    ConfigurationFailed {
-        /// Config key that failed to load.
-        key: &'static str,
-        /// Human-readable config lookup failure.
-        reason: String,
     },
 }
 
@@ -255,40 +255,6 @@ impl RouteEstablishmentComponent {
         self.route_endpoint_lifecycle_port.share()
     }
 
-    /// Load route-establishment timing from Kompact config.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RouteEstablishmentStartupError`] when one config value cannot be read.
-    fn load_timing_from_config(
-        &self,
-    ) -> Result<RouteEstablishmentTiming, RouteEstablishmentStartupError> {
-        let probe_timeout = self
-            .ctx
-            .config()
-            .read_or_default(&config_keys::ROUTE_ESTABLISHMENT_PROBE_TIMEOUT)
-            .map_err(
-                |error| RouteEstablishmentStartupError::ConfigurationFailed {
-                    key: config_keys::ROUTE_ESTABLISHMENT_PROBE_TIMEOUT.key,
-                    reason: error.to_string(),
-                },
-            )?;
-        let reachable_lease = self
-            .ctx
-            .config()
-            .read_or_default(&config_keys::ROUTE_ESTABLISHMENT_REACHABLE_LEASE)
-            .map_err(
-                |error| RouteEstablishmentStartupError::ConfigurationFailed {
-                    key: config_keys::ROUTE_ESTABLISHMENT_REACHABLE_LEASE.key,
-                    reason: error.to_string(),
-                },
-            )?;
-        Ok(RouteEstablishmentTiming {
-            probe_timeout,
-            reachable_lease,
-        })
-    }
-
     /// Record the route endpoint authorised for introduction traffic.
     fn handle_route_endpoint_available(&mut self, binding: RouteEndpointBinding) -> HandlerResult {
         let binding = LocalUdpEndpointBinding {
@@ -306,10 +272,8 @@ impl RouteEstablishmentComponent {
         );
         self.local_endpoint = LocalUdpEndpointState::Bound(binding);
         self.invalidate_route_verification_for_endpoint_change();
-        Handled::block_on(self, async move |mut async_self| {
-            async_self.probe_all_inactive_routes().await;
-            Handled::OK
-        })
+        self.probe_routes_on_endpoint_binding();
+        Handled::OK
     }
 
     /// Clear route endpoint state when the endpoint owner withdraws authorisation.
@@ -337,25 +301,7 @@ impl RouteEstablishmentComponent {
         Handled::OK
     }
 
-    /// Record advertised routes and probe any route without an active timeout.
-    async fn handle_peer_announcement_async(&mut self, peer: PeerAnnouncementObserved) {
-        let probes = self.record_peer_announcement(peer);
-        self.send_introduction_requests(probes).await;
-    }
-
-    /// Replace manual route watches and probe newly active routes when an endpoint is available.
-    async fn replace_manual_route_watches_async(
-        &mut self,
-        watches: Vec<WatchedRoute>,
-    ) -> Result<(), ManualRouteWatchError> {
-        let probes = self.replace_manual_route_watches(watches)?;
-        if self.local_endpoint.binding().is_some() {
-            self.send_introduction_requests(probes).await;
-        }
-        Ok(())
-    }
-
-    /// Record advertised routes and return routes that should be probed.
+    /// Record advertised routes and return the routes eligible for a probe when bound.
     pub(super) fn record_peer_announcement(
         &mut self,
         peer: PeerAnnouncementObserved,
@@ -369,11 +315,16 @@ impl RouteEstablishmentComponent {
         }
 
         let mut probes = Vec::with_capacity(peer.routes.len());
+        let endpoint_available = self.local_endpoint.binding().is_some();
         for route in peer.routes {
+            self.expire_due_route_work(route);
+            let now = self.ctx.system().now();
             let route_state = self.route_state.entry(route).or_default();
             let first_announcement = !route_state.interest.peer_announced;
             route_state.interest.peer_announced = true;
-            if !route_state.has_active_timeout() {
+            if !endpoint_available {
+                route_state.probe_on_binding = true;
+            } else if route_state.verification.can_start_probe(now) {
                 probes.push(route);
             }
             if first_announcement {
@@ -384,11 +335,13 @@ impl RouteEstablishmentComponent {
         probes
     }
 
-    /// Replace the manual route watches and return routes that should be probed.
+    /// Replace manual route watches and dispatch any immediately eligible probes when bound.
+    ///
+    /// Returns an error before changing watches if a route has conflicting member filters.
     fn replace_manual_route_watches(
         &mut self,
         watches: Vec<WatchedRoute>,
-    ) -> Result<Vec<DiscoveryRoute>, ManualRouteWatchError> {
+    ) -> Result<(), ManualRouteWatchError> {
         let mut manual_filters = manual_filters_from_watches(watches)?;
 
         let new_manual_route_watch_routes = manual_filters.keys().copied().collect::<HashSet<_>>();
@@ -403,57 +356,85 @@ impl RouteEstablishmentComponent {
         let mut timers_to_cancel = Vec::new();
         let mut should_rebuild_published_routes = false;
         let mut probes = Vec::new();
+        let mut schedule_manual_probes = Vec::new();
         for route in old_and_new_routes {
             // The default is `None`, so for old routes not present in the new watches,
             // this effectively removes the manual filter.
             let new_manual_filter = manual_filters.remove(&route).unwrap_or_default();
+            self.expire_due_route_work(route);
             let route_state = self.route_state.entry(route).or_default();
-            let manual_filter_changed = route_state.interest.manual != new_manual_filter;
+            if route_state.interest.manual == new_manual_filter {
+                continue;
+            }
+            let was_manually_watched = route_state.interest.manual.should_watch();
+            let manually_watched = new_manual_filter.should_watch();
             route_state.interest.manual = new_manual_filter;
 
-            if route_state.should_watch() {
-                if manual_filter_changed {
-                    let reconciliation = route_state.reconcile_reachable_members_with_interest();
-                    if let Some(timer) = reconciliation.timer_to_cancel {
-                        timers_to_cancel.push(timer);
-                    }
-                    if reconciliation.requires_snapshot_changes {
-                        should_rebuild_published_routes = true;
-                    }
-                    debug_assert!(
-                        route_state.should_watch(),
-                        "reconciling reachable members must not remove route interest"
-                    );
-                }
+            if !route_state.should_watch() {
+                route_state.probe_on_binding = false;
+                should_rebuild_published_routes |= route_state.reachable_members().is_some();
+                timers_to_cancel
+                    .push(route_state.replace_verification(RouteVerificationState::Stale));
+                continue;
+            }
 
-                if !route_state.has_active_timeout() {
-                    probes.push(route);
+            match route_state.reconcile_reachable_members_with_interest() {
+                RouteInterestReconciliation::Unchanged => {
+                    // The published member set remains eligible under the new filter.
                 }
-            } else {
-                // Nothing requires us to keep probing this route, so just remove the timers and
-                // move on with the next route.
-                if let Some(timer) = route_state.verification.mark_stale() {
-                    timers_to_cancel.push(timer);
+                RouteInterestReconciliation::Narrowed => {
+                    should_rebuild_published_routes = true;
+                }
+                RouteInterestReconciliation::Withdraw => {
+                    timers_to_cancel
+                        .push(route_state.replace_verification(RouteVerificationState::Stale));
                     should_rebuild_published_routes = true;
                 }
             }
+
+            if manually_watched {
+                if route_state.verification.is_inactive() {
+                    probes.push(route);
+                } else if !was_manually_watched {
+                    if matches!(
+                        route_state.verification,
+                        RouteVerificationState::Renewing { .. }
+                    ) {
+                        route_state.manual_renewal_attempts.count_attempt();
+                    }
+                    schedule_manual_probes.push(route);
+                }
+            } else {
+                timers_to_cancel.push(RouteTimers {
+                    manual_probe: route_state.manual_probe_timer.take(),
+                    ..RouteTimers::default()
+                });
+                route_state.manual_renewal_attempts = ManualRenewalAttempts::Unstarted;
+            }
         }
-        for timer in timers_to_cancel {
-            self.cancel_timer(timer);
+        for timers in timers_to_cancel {
+            self.cancel_route_timers(timers);
         }
         if should_rebuild_published_routes {
             self.rebuild_published_member_routes();
         }
-        Ok(probes)
+        for route in schedule_manual_probes {
+            self.schedule_manual_probe(route);
+        }
+        self.send_introduction_requests(probes);
+        Ok(())
     }
 
-    /// Probe all known routes that are not already probing or published.
-    async fn probe_all_inactive_routes(&mut self) {
+    /// Probe manual watches and announcements that still warrant a probe after binding.
+    fn probe_routes_on_endpoint_binding(&mut self) {
         let routes = self
             .route_state
             .iter()
             .filter_map(|(route, state)| {
-                option_when!(state.should_watch() && !state.has_active_timeout(), *route)
+                option_when!(
+                    state.interest.manual.should_watch() || state.probe_on_binding,
+                    *route
+                )
             })
             .collect::<Vec<_>>();
         debug!(
@@ -461,110 +442,203 @@ impl RouteEstablishmentComponent {
             "route establishment probing {} inactive watched route(s)",
             routes.len()
         );
-        self.send_introduction_requests(routes).await;
+        self.send_introduction_requests(routes);
     }
 
-    /// Send introduction probes for the provided routes in order.
-    async fn send_introduction_requests(
-        &mut self,
-        routes: impl IntoIterator<Item = DiscoveryRoute>,
-    ) {
+    /// Dispatch an introduction probe for each eligible route.
+    fn send_introduction_requests(&mut self, routes: impl IntoIterator<Item = DiscoveryRoute>) {
         for route in routes {
-            self.send_introduction_request(route).await;
+            self.send_introduction_request(route);
         }
     }
 
-    /// Send one introduction request and start the matching probe timeout.
-    async fn send_introduction_request(&mut self, route: DiscoveryRoute) {
-        if self
-            .route_state
-            .get(&route)
-            .is_none_or(|state| !state.should_watch() || state.has_active_timeout())
-        {
-            trace!(
-                self.log(),
-                "route establishment skipped inactive probe for {:?}", route
-            );
-            return;
-        }
+    /// Record and dispatch an introduction probe selected by current route interest.
+    ///
+    /// The caller must select routes eligible to establish or renew. This is a no-op when no
+    /// local endpoint is bound, the route is untracked or unwatched, a probe is already active,
+    /// or the existing lease has expired.
+    fn send_introduction_request(&mut self, route: DiscoveryRoute) {
         let Some(endpoint) = self.local_endpoint.binding() else {
-            trace!(
-                self.log(),
-                "route establishment recorded route {:?} while local endpoint was not bound", route
-            );
             return;
         };
-        let DiscoveryRoute::Udp(target) = route;
-
+        let now = self.ctx.system().now();
+        let Some(state) = self.route_state.get_mut(&route) else {
+            return;
+        };
+        if !state.should_watch()
+            || state.pending_probe().is_some()
+            || state
+                .verification
+                .verified_route()
+                .is_some_and(|verified| verified.expiry.at <= now)
+        {
+            return;
+        }
+        state.probe_on_binding = false;
+        if state.interest.manual.should_watch() && state.verification.verified_route().is_some() {
+            state.manual_renewal_attempts.count_attempt();
+        }
+        let manual_timer = state.manual_probe_timer.take();
         let nonce = Uuid::new_v4();
+        state.verification.start_probe(nonce);
+        self.cancel_optional_timer(manual_timer);
+
+        let DiscoveryRoute::Udp(target) = route;
         trace!(self.log(), "Attempting peer introduction request";
             "destination" => %target, "nonce" => %nonce, "discovery_instance" => %self.config.instance_id);
         let frame = DiscoveryEndpointFrameView::IntroductionRequest {
             request_nonce: nonce,
         }
         .encode_proto();
-        if !self
-            .submit_endpoint_frame(endpoint, target, Arc::new(frame), "introduction request")
-            .await
-        {
+        let submit = self.submit_endpoint_frame(endpoint, target, Arc::new(frame));
+        self.spawn_local(move |mut async_self| async move {
+            let result = submit.await;
+            let sent = endpoint_discovery_submit_succeeded(
+                result,
+                async_self.log(),
+                "route establishment",
+                target,
+                "introduction request",
+            );
+            async_self.finish_probe_submission(route, nonce, sent);
+            Handled::OK
+        });
+    }
+
+    /// Apply a transport outcome only while the matching probe is still being submitted.
+    fn finish_probe_submission(&mut self, route: DiscoveryRoute, nonce: Uuid, sent: bool) {
+        let still_submitting = self.pending_probe(route).is_some_and(|probe| {
+            probe.nonce == nonce && matches!(probe.state, ProbeState::Submitting)
+        });
+        if !still_submitting {
             return;
         }
 
-        let timeout = self.timing.probe_timeout;
-        let timer = self.schedule_once(timeout, move |component, timeout| {
-            component.handle_probe_timeout(route, nonce, &timeout)
-        });
-        let timer_to_cancel = self
-            .route_state
-            .get_mut(&route)
-            .expect("probe route was checked before scheduling")
-            .verification
-            .mark_probing(PendingProbe { nonce, timer });
-        if let Some(timer) = timer_to_cancel {
-            self.cancel_timer(timer);
+        let now = self.ctx.system().now();
+        if self.expire_verified_route_if_due(route, now) {
+            return;
         }
+        if !sent {
+            self.finish_failed_probe(route);
+            return;
+        }
+
+        let delay = self.timing.probe_timeout;
+        let at = now + delay;
+        let handle = self.schedule_once(delay.ceil_to_millis(), move |component, timer| {
+            let current = component
+                .pending_probe(route)
+                .and_then(PendingProbe::timeout)
+                .is_some_and(|timeout| timeout.handle == timer);
+            let now = component.ctx.system().now();
+            if current && !component.expire_verified_route_if_due(route, now) {
+                component.finish_failed_probe(route);
+            }
+            Handled::OK
+        });
+        let timeout = RouteTimer { handle, at };
+        self.route_state
+            .get_mut(&route)
+            .expect("the matching probe is still tracked")
+            .verification
+            .record_probe_sent(timeout);
     }
 
-    /// Submit one route-establishment endpoint frame through route transport.
-    ///
-    /// Returns `true` only after route transport reports the send as accepted. Returns `false`
-    /// when no send was confirmed, so callers must not update probe state that assumes an
-    /// outbound introduction request exists.
-    async fn submit_endpoint_frame(
-        &mut self,
+    /// Return the active probe for the route, or `None` if the route has no active probe.
+    pub(super) fn pending_probe(&self, route: DiscoveryRoute) -> Option<&PendingProbe> {
+        self.route_state
+            .get(&route)
+            .and_then(WatchedRouteState::pending_probe)
+    }
+
+    /// Dispatch one route-establishment endpoint frame and return its send observer.
+    fn submit_endpoint_frame(
+        &self,
         endpoint: LocalUdpEndpointBinding,
         target: SocketAddr,
         payload: Arc<dyn FlotsyncSerializable>,
-        label: &'static str,
-    ) -> bool {
-        submit_endpoint_discovery_frame(
-            &self.route_transport,
-            self.log(),
-            "route establishment",
-            endpoint,
-            target,
-            payload,
-            label,
-        )
-        .await
+    ) -> KFuture<RouteTransportSubmitResult<TransportRouteKey>> {
+        submit_endpoint_discovery_frame(&self.route_transport, endpoint, target, payload)
     }
 
-    /// Expire one active introduction probe if the nonce and timer still match.
-    fn handle_probe_timeout(
+    /// Complete a failed attempt and schedule any outstanding manual retry or rediscovery.
+    fn finish_failed_probe(&mut self, route: DiscoveryRoute) {
+        let timer = self
+            .route_state
+            .get_mut(&route)
+            .expect("only a tracked route can have a failed probe")
+            .verification
+            .fail_probe();
+        self.cancel_optional_timer(timer);
+        self.schedule_manual_probe(route);
+    }
+
+    /// Schedule the next eligible manual renewal, retry, or rediscovery.
+    ///
+    /// Each route owns at most one manual timer. Active probes serve both interest sources, so
+    /// this timer waits for the current attempt to finish before scheduling another.
+    fn schedule_manual_probe(&mut self, route: DiscoveryRoute) {
+        let Some(state) = self.route_state.get(&route) else {
+            return;
+        };
+        if self.local_endpoint.binding().is_none()
+            || !state.interest.manual.should_watch()
+            || state.manual_probe_timer.is_some()
+            || state.pending_probe().is_some()
+        {
+            return;
+        }
+        let now = self.ctx.system().now();
+        let Some(at) = self.next_manual_probe_at(state, now) else {
+            return;
+        };
+
+        if at <= now {
+            self.send_introduction_request(route);
+        } else {
+            let delay = at.duration_since(now).ceil_to_millis();
+            let timer = self.schedule_once(delay, move |component, timer| {
+                component.start_scheduled_manual_probe(route, &timer);
+                Handled::OK
+            });
+            self.route_state
+                .get_mut(&route)
+                .expect("manual watch was checked before scheduling")
+                .manual_probe_timer = Some(timer);
+        }
+    }
+
+    /// Return when the next manual probe is due, or `None` if no attempt fits this lease.
+    ///
+    /// The caller must confirm that a manual watch and endpoint are active and there is no probe
+    /// already scheduled or waiting for a response.
+    fn next_manual_probe_at(&self, state: &WatchedRouteState, now: Instant) -> Option<Instant> {
+        if let Some(verified) = state.verification.verified_route() {
+            let attempt_at = match state.manual_renewal_attempts {
+                ManualRenewalAttempts::Unstarted => verified.renewal_at,
+                ManualRenewalAttempts::One => now + MANUAL_RENEWAL_RETRY_DELAY,
+                ManualRenewalAttempts::TwoOrMore => return None,
+            };
+            let attempt_at = now.max(attempt_at);
+            option_when!(attempt_at < verified.expiry.at, attempt_at)
+        } else {
+            Some(now + self.timing.reachable_lease)
+        }
+    }
+
+    /// Start a manual probe if expiry did not discard its scheduled callback.
+    fn start_scheduled_manual_probe(
         &mut self,
         route: DiscoveryRoute,
-        nonce: Uuid,
         actual_timer: &ScheduledTimer,
-    ) -> HandlerResult {
+    ) {
+        self.expire_due_route_work(route);
         if let Some(state) = self.route_state.get_mut(&route)
-            && state
-                .verification
-                .expire_probe_if_matches(nonce, actual_timer)
+            && state.manual_probe_timer.as_ref() == Some(actual_timer)
         {
-            trace!(self.log(), "Peer introduction probe timed out"; "route" => ?route, "nonce" => %nonce);
-            self.mark_route_stale(route);
+            state.manual_probe_timer = None;
+            self.send_introduction_request(route);
         }
-        Handled::OK
     }
 
     /// Try to interpret one shared-endpoint payload as a discovery frame.
@@ -720,8 +794,16 @@ impl RouteEstablishmentComponent {
             introduction: &introduction,
         }
         .encode_proto();
-        self.submit_endpoint_frame(endpoint, source, Arc::new(frame), "introduction response")
+        let result = self
+            .submit_endpoint_frame(endpoint, source, Arc::new(frame))
             .await;
+        endpoint_discovery_submit_succeeded(
+            result,
+            self.log(),
+            "route establishment",
+            source,
+            "introduction response",
+        );
         Handled::OK
     }
 
@@ -731,18 +813,11 @@ impl RouteEstablishmentComponent {
         source: SocketAddr,
         introduction: discovery_proto::Introduction,
     ) {
+        self.expire_due_route_work(DiscoveryRoute::Udp(source));
         let Some(prepared) = self.collect_verifiable_claims_for_active_probe(source, introduction)
         else {
             return;
         };
-        if prepared.claims.is_empty() {
-            trace!(
-                self.log(),
-                "ignored introduction from {} because it contained no verifiable claims", source
-            );
-            self.mark_route_stale(prepared.route);
-            return;
-        }
         let memberships = self.group_memberships.snapshot();
         let mut authenticated_members = TrieSet::new();
         let mut accepted_members = TrieSet::new();
@@ -766,19 +841,41 @@ impl RouteEstablishmentComponent {
                 }
             }
         }
-        if !authenticated_members.is_empty() {
-            self.replace_identified_members(prepared.route, authenticated_members);
-        }
-        if accepted_members.is_empty() {
-            // TODO(flotsync-urm1): Rate-limit rejected introduction logs before raising their level.
-            trace!(
-                self.log(),
-                "ignored introduction from {} because no verified claim was publishable", source
-            );
-            self.mark_route_stale(prepared.route);
+        // The lease deadline and probe timeout still apply when async key or policy checks
+        // prevent the component from processing timer callbacks.
+        self.expire_due_route_work(prepared.route);
+        let Some(state) = self.route_state.get(&prepared.route) else {
+            return;
+        };
+        if state
+            .pending_probe()
+            .is_none_or(|probe| probe.nonce != prepared.nonce)
+        {
             return;
         }
-        self.mark_route_reachable(prepared.route, accepted_members);
+        if authenticated_members.is_empty() {
+            trace!(
+                self.log(),
+                "ignored introduction from {} because it contained no authenticated claims", source
+            );
+            if state.verification.verified_route().is_none() {
+                self.finish_failed_probe(prepared.route);
+            }
+        } else {
+            self.replace_identified_members(prepared.route, authenticated_members);
+            // TODO(flotsync-urm1): Rate-limit rejected introduction logs before raising their level.
+            if accepted_members.is_empty() {
+                trace!(
+                    self.log(),
+                    "withdrew verification for {} because no authenticated claim was publishable",
+                    source
+                );
+                self.mark_route_stale(prepared.route);
+                self.schedule_manual_probe(prepared.route);
+            } else {
+                self.mark_route_reachable(prepared.route, accepted_members);
+            }
+        }
     }
 
     /// Authenticate one prepared claim and classify whether its member is publishable.
@@ -974,7 +1071,11 @@ impl RouteEstablishmentComponent {
                 }
             })
             .collect();
-        Some(super::state::PartiallyVerifiedIntroduction { route, claims })
+        Some(super::state::PartiallyVerifiedIntroduction {
+            route,
+            nonce: introduction_nonce,
+            claims,
+        })
     }
 
     /// Request one direct key-material fetch.
@@ -997,22 +1098,45 @@ impl RouteEstablishmentComponent {
         route: DiscoveryRoute,
         accepted_members: TrieSet,
     ) {
-        if !self.route_state.contains_key(&route) {
+        let Some(state) = self.route_state.get(&route) else {
             return;
-        }
-        let timer = self.schedule_once(self.timing.reachable_lease, move |component, timeout| {
-            component.handle_reachable_lease_expired(route, &timeout)
+        };
+        let published_members_changed = state.reachable_members() != Some(&accepted_members);
+        let now = self.ctx.system().now();
+        let expires_at = now + self.timing.reachable_lease;
+        let renewal_at = expires_at
+            .checked_sub(self.timing.renewal_window)
+            .expect("the validated renewal window is shorter than the lease");
+        let delay = self.timing.reachable_lease.ceil_to_millis();
+        let handle = self.schedule_once(delay, move |component, timer| {
+            if component
+                .route_state
+                .get(&route)
+                .and_then(|state| state.verification.verified_route())
+                .is_some_and(|verified| verified.expiry.handle == timer)
+            {
+                component.expire_verified_route(route);
+            }
+            Handled::OK
         });
-        let timer_to_cancel = self
+        let expiry = RouteTimer {
+            handle,
+            at: expires_at,
+        };
+        let previous_timers = self
             .route_state
             .get_mut(&route)
             .expect("reachable route was checked before scheduling")
-            .verification
-            .mark_reachable(timer, accepted_members);
-        if let Some(timer) = timer_to_cancel {
-            self.cancel_timer(timer);
+            .replace_verification(RouteVerificationState::Reachable(VerifiedRoute {
+                expiry,
+                renewal_at,
+                published_members: accepted_members,
+            }));
+        self.cancel_route_timers(previous_timers);
+        self.schedule_manual_probe(route);
+        if published_members_changed {
+            self.rebuild_published_member_routes();
         }
-        self.rebuild_published_member_routes();
     }
 
     /// Replace identified members if `route` remains tracked; otherwise this is a no-op.
@@ -1022,53 +1146,90 @@ impl RouteEstablishmentComponent {
         }
     }
 
-    /// Expire one reachable lease if it still owns the active timer, then schedule a refresh probe.
-    fn handle_reachable_lease_expired(
-        &mut self,
-        route: DiscoveryRoute,
-        actual_timer: &ScheduledTimer,
-    ) -> HandlerResult {
-        let Some(route_state) = self.route_state.get_mut(&route) else {
-            return Handled::OK;
-        };
-        if !route_state
-            .verification
-            .expire_reachable_lease_if_matches(actual_timer)
+    /// Enforce current lease and probe deadlines independently of callback delivery.
+    fn expire_due_route_work(&mut self, route: DiscoveryRoute) {
+        let now = self.ctx.system().now();
+        if !self.expire_verified_route_if_due(route, now)
+            && let Some(probe) = self.pending_probe(route)
+            && probe.timeout().is_some_and(|timeout| timeout.at <= now)
         {
-            return Handled::OK;
+            trace!(self.log(), "Peer introduction probe timed out"; "route" => ?route, "nonce" => %probe.nonce);
+            self.finish_failed_probe(route);
         }
-        trace!(self.log(), "Peer route lease expired and will be probed again"; "route" => ?route);
-        self.rebuild_published_member_routes();
-        Handled::block_on(self, async move |mut async_self| {
-            async_self.send_introduction_request(route).await;
-            Handled::OK
-        })
     }
 
-    /// Withdraw one route and cancel any probe or reachable-lease timer attached to it.
-    pub(super) fn mark_route_stale(&mut self, route: DiscoveryRoute) {
-        let timer_to_cancel = self
+    /// Withdraw verification at the hard deadline even if its expiry callback is delayed.
+    ///
+    /// Returns `true` if a verified route expired and outstanding work was discarded.
+    fn expire_verified_route_if_due(&mut self, route: DiscoveryRoute, now: Instant) -> bool {
+        let is_due = self
             .route_state
-            .get_mut(&route)
-            .and_then(|state| state.verification.mark_stale());
-        if let Some(timer) = timer_to_cancel {
-            self.cancel_timer(timer);
+            .get(&route)
+            .and_then(|state| state.verification.verified_route())
+            .is_some_and(|verified| verified.expiry.at <= now);
+        if is_due {
+            self.expire_verified_route(route);
         }
-        self.rebuild_published_member_routes();
+        is_due
+    }
+
+    /// Withdraw the expired route and schedule rediscovery for any manual watch.
+    fn expire_verified_route(&mut self, route: DiscoveryRoute) {
+        trace!(self.log(), "Peer route lease expired"; "route" => ?route);
+        self.mark_route_stale(route);
+        self.schedule_manual_probe(route);
+    }
+
+    /// Withdraw one route and cancel its scheduled work.
+    pub(super) fn mark_route_stale(&mut self, route: DiscoveryRoute) {
+        if let Some(state) = self.route_state.get_mut(&route) {
+            state.probe_on_binding = false;
+            let timers = state.replace_verification(RouteVerificationState::Stale);
+            self.cancel_route_timers(timers);
+            self.rebuild_published_member_routes();
+        }
     }
 
     /// Withdraw all verified routes because the local endpoint changed.
     fn invalidate_route_verification_for_endpoint_change(&mut self) {
+        let now = self.ctx.system().now();
         let mut timers_to_cancel = Vec::with_capacity(self.route_state.len());
         for route_state in self.route_state.values_mut() {
-            if let Some(timer) = route_state.verification.mark_stale() {
-                timers_to_cancel.push(timer);
-            }
+            // Reverify an advertised route that loses its local socket while it is still live.
+            // An earlier expiry or probe failure requires a fresh advertisement to start again.
+            let was_live = if let Some(verified) = route_state.verification.verified_route() {
+                now < verified.expiry.at
+            } else {
+                route_state
+                    .pending_probe()
+                    .is_some_and(|probe| probe.timeout().is_none_or(|timeout| now < timeout.at))
+            };
+            route_state.probe_on_binding |= route_state.interest.peer_announced && was_live;
+            timers_to_cancel.push(route_state.replace_verification(RouteVerificationState::Stale));
         }
-        for timer in timers_to_cancel {
-            self.cancel_timer(timer);
+        for timers in timers_to_cancel {
+            self.cancel_route_timers(timers);
         }
         self.rebuild_published_member_routes();
+    }
+
+    /// Cancel timers collected when replacing route state.
+    fn cancel_route_timers(&mut self, timers: RouteTimers) {
+        let RouteTimers {
+            probe_timeout,
+            lease_expiry,
+            manual_probe,
+        } = timers;
+        self.cancel_optional_timer(probe_timeout);
+        self.cancel_optional_timer(lease_expiry);
+        self.cancel_optional_timer(manual_probe);
+    }
+
+    /// Cancel a scheduled callback if the route previously owned one.
+    fn cancel_optional_timer(&mut self, timer: Option<ScheduledTimer>) {
+        if let Some(timer) = timer {
+            self.cancel_timer(timer);
+        }
     }
 
     /// Recompute the member-to-routes snapshot and publish only members whose route set changed.
@@ -1155,7 +1316,7 @@ impl RouteEstablishmentComponent {
 
 impl ComponentLifecycle for RouteEstablishmentComponent {
     fn on_start(&mut self) -> HandlerResult {
-        self.timing = self.load_timing_from_config().unrecoverable_err()?;
+        self.timing = RouteEstablishmentTiming::load(self.ctx.config()).unrecoverable_err()?;
         info!(self.log(), "Route establishment started";
             "discovery_instance" => %self.config.instance_id, "local_member" => %self.local_member);
         Handled::OK
@@ -1192,10 +1353,9 @@ impl Require<RouteEndpointLifecyclePort> for RouteEstablishmentComponent {
 
 impl Require<PeerAnnouncementObservationPort> for RouteEstablishmentComponent {
     fn handle(&mut self, indication: PeerAnnouncementObserved) -> HandlerResult {
-        Handled::block_on(self, async move |mut async_self| {
-            async_self.handle_peer_announcement_async(indication).await;
-            Handled::OK
-        })
+        let probes = self.record_peer_announcement(indication);
+        self.send_introduction_requests(probes);
+        Handled::OK
     }
 }
 
@@ -1229,17 +1389,15 @@ impl Actor for RouteEstablishmentComponent {
                 Handled::OK
             }
             RouteEstablishmentMessage::ReplaceManualRouteWatches(watches) => {
-                Handled::block_on(self, async move |mut async_self| {
-                    let (promise, watches) = watches.take();
-                    let result = async_self.replace_manual_route_watches_async(watches).await;
-                    if promise.fulfil(result).is_err() {
-                        debug!(
-                            async_self.log(),
-                            "manual route watch replacement promise was dropped before reply"
-                        );
-                    }
-                    Handled::OK
-                })
+                let (promise, watches) = watches.take();
+                let result = self.replace_manual_route_watches(watches);
+                if promise.fulfil(result).is_err() {
+                    debug!(
+                        self.log(),
+                        "manual route watch replacement promise was dropped before reply"
+                    );
+                }
+                Handled::OK
             }
             #[cfg(test)]
             RouteEstablishmentMessage::ExpireRouteForTest { route } => {
@@ -1265,12 +1423,13 @@ fn configured_route_members(filter: &ManualMemberFilter) -> Option<ConfiguredRou
 }
 
 /// Return the public diagnostic phase corresponding to one internal verification state.
-fn route_diagnostic_phase(state: &super::state::RouteVerificationState) -> RouteDiagnosticPhase {
+fn route_diagnostic_phase(state: &RouteVerificationState) -> RouteDiagnosticPhase {
     match state {
-        super::state::RouteVerificationState::Known => RouteDiagnosticPhase::Known,
-        super::state::RouteVerificationState::Probing { .. } => RouteDiagnosticPhase::Probing,
-        super::state::RouteVerificationState::Reachable { .. } => RouteDiagnosticPhase::Reachable,
-        super::state::RouteVerificationState::Stale => RouteDiagnosticPhase::Stale,
+        RouteVerificationState::Known => RouteDiagnosticPhase::Known,
+        RouteVerificationState::Probing(_) => RouteDiagnosticPhase::Probing,
+        RouteVerificationState::Reachable(_) => RouteDiagnosticPhase::Reachable,
+        RouteVerificationState::Renewing { .. } => RouteDiagnosticPhase::Renewing,
+        RouteVerificationState::Stale => RouteDiagnosticPhase::Stale,
     }
 }
 
@@ -1362,7 +1521,7 @@ struct VerifiedIntroductionClaim {
     member: MemberIdentity,
     /// Exact public key bundle fingerprint that verified the signed claim payload.
     key_fingerprint: flotsync_security::KeyFingerprint,
-    /// Decoded signed group context retained for local consistency validation.
+    /// Records the signed group context for local consistency validation.
     group_ids: HashSet<GroupId>,
 }
 
@@ -1372,25 +1531,4 @@ struct AuthenticatedClaimOutcome {
     authenticated_member: MemberIdentity,
     /// Same member when group context and local policy also permit route publication.
     publishable_member: Option<MemberIdentity>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RouteEstablishmentTiming {
-    /// Maximum wait for a signed introduction response.
-    probe_timeout: Duration,
-    /// Time for which a verified route remains published before refresh.
-    reachable_lease: Duration,
-}
-
-impl Default for RouteEstablishmentTiming {
-    fn default() -> Self {
-        Self {
-            probe_timeout: config_keys::ROUTE_ESTABLISHMENT_PROBE_TIMEOUT
-                .default()
-                .expect("route establishment probe timeout has a default"),
-            reachable_lease: config_keys::ROUTE_ESTABLISHMENT_REACHABLE_LEASE
-                .default()
-                .expect("route establishment reachable lease has a default"),
-        }
-    }
 }
