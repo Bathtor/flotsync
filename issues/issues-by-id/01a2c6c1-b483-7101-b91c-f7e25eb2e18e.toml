@@ -1,0 +1,147 @@
+id = "01a2c6c1-b483-7101-b91c-f7e25eb2e18e"
+ref = "flotsync-uui"
+title = "Recover UDP peer introductions after No route to host and LAN reconnection"
+body = """
+Reported during MaintainRS Preview two-device LAN acceptance on macOS (maintain-rs-m5t.18). Disconnect and reconnect with the apps running. The peers fail to reconnect until one app restarts. Restart recovery was reported separately and is outside this export.
+
+30 December 2026 UTC, maintainrs-diagnostics.txt, excerpts with component metadata omitted
+L65215 11:11:40.810104 route establishment submitted introduction request through route transport via Udp(UdpRouteKey { remote_addr: 192.168.178.70:53539, scope: Unicast, local_bind: Some(0.0.0.0:63821) })
+L65216 11:11:40.811 ERRO UDP socket socket#1 recv failed: No route to host (os error 65)
+L65306 11:11:45.722934 introduction request transport submit failed ... Other(i"udp io error")
+L65899 11:12:17.712141 WARN local endpoint 0.0.0.0:63821 has no selected discovery endpoints
+L66412 11:12:52.712354 INFO local endpoint 0.0.0.0:63821 selected discovery endpoints {192.168.178.59:63821}
+11:13:50.674376 TRCE Decoded peer announcement ... routes: [Udp(192.168.178.70:53539)]
+L67437 11:13:50.674533 TRCE route establishment introduction request transport submit failed ... Other(i"udp io error")
+
+The first failure predates the logged endpoint loss. Ten introduction submissions still failed in the minute after endpoint reselection despite incoming peer announcements. The receive error is from flotsync_io::driver::udp. The later send failures omit the OS cause. Investigate both and avoid assuming the same cause. No successful introduction is visible in this session.
+
+Expected outcome: once LAN connectivity returns, peers establish a route and exchange pending changes without restarting either runtime. Verify transient unreachability and interface loss/rejoin. Check sleep/wake as a related risk, not yet reproduced.
+
+Current investigation, 30 December 2026. macOS repeatedly returned EHOSTUNREACH on sendto from the Mac replication socket while another process could reach the same Windows peer. Two failures coincided with Local Network block notifications followed by an existing allow preference. Restarting Windows did not recover the connection. Restarting the Mac app did. Interface loss was unnecessary. The cause of the persistent rejection remains unknown.
+
+The temporary CLI and packaged probes did not reproduce the persistent rejection, including with outgoing broadcasts, bidirectional introductions and a shared linker signing identifier. The experiments are recorded in the comments. Remove the disposable probes and keep the trace for rejected UDP sends with socket, address, transmission and OS error details.
+
+Pause further probe experiments. On recurrence, capture the failing Mac process and socket, UDP send errors and macOS policy events before restarting. Choose recovery behaviour based on those findings. Verify transient unreachability, interface loss and rejoin, and offline edit convergence without restarting either runtime. Check sleep/wake separately."""
+status = "closed"
+status_reason = "can't reproduce"
+type = "bug"
+priority = 1
+assignee = "codex"
+created_at = "2026-12-30T11:41:53.155938Z"
+updated_at = "2026-12-30T13:15:56.354994Z"
+closed_at = "2026-12-30T13:15:56.354994Z"
+
+[[comments]]
+id = "01a2c6cc-c9b1-7892-9fa2-c567fe1f6951"
+author = "codex"
+body = """
+Investigation at 37d1616 on macOS, 30 December 2026. Partial reproduction only.
+
+U1. The Mac rolling flotsync.log.1 adds the end of the session and the restart outside the exported diagnostics. Socket #0 (52156) handled announcements. Socket #1 (63821) handled replication. The first remote announcement at 11:11:40.808604 UTC led to a locally accepted send followed by recv error 65 at 11:11:40.811. There was no verified route before the observed loss of selected LAN addresses. Every one of 21 remote announcements triggered an introduction. Of the 20 failed submissions, seven preceded empty selection, one arrived before reselection and twelve followed reselection, including two after the export. Socket #0 also had 15 acknowledged announcement sends after reselection. This rules out a stopped probe loop in this session.
+
+U2. Only the Mac was restarted. The last failed submission was at 11:14:00.687085. The Mac bound port 51810 at 11:14:09.901202, answered a peer request at 11:14:09.946597, verified its own probe at 11:14:10.732536 and started summary requests. The remote discovery instance and 192.168.178.70:53539 stayed unchanged. The restart changed process, socket, local port and which end introduced itself first. This does not isolate a cause.
+
+U3. flotsync_io/src/driver/udp.rs handle_readable ends the current read pass on error 65 and leaves the unconnected socket open. handle_send maps a send_to error via SendFailureReason::from and also reports IoError for a logged short send. No short send appears in the log. UDPour fails the individual submission. flotsync_routes/src/manager/mod.rs classify_transport_send_failure collapses IoError to the reported string. Endpoint selection changes discovery advertisements without replacing the wildcard socket. The later send errno is unknown.
+
+U4. Nine targeted existing tests passed. LLDB experiments on runtime::tests::delivery::route_renewal_repairs_update_missed_while_reachable used the existing two-runtime harness and loopback peer traffic. Simulating one recvfrom error 65 at the end of a read pass or with a datagram queued still allowed catch-up. Failing one introduction send reached the generic udp io error classification. With only the listener wait extended from 5 to 60 seconds, initial send failure recovered on the 45-second manual watch retry. A separate renewal run injected send errno 65 and recovered on the five-second retry using the same descriptor and destination. The unmodified observer deadline expires too soon for these injected cases. No kernel-level outage, persistent failure, real interface transition or sleep/wake was reproduced.
+
+U5. Proposed next step for agreement. Trace socket, local and target addresses, transmission ID, error kind and raw OS error at the driver before conversion. Test repeated rejection then success on successive peer announcements with unchanged binding, separately from populated, empty and restored interface snapshots. Compare an already verified route with first contact. On macOS correlate a recurrence with host network policy and compare the affected socket with a fresh one to the same peer under the same policy before deciding on socket replacement. Keep offline edit convergence and sleep/wake as separate acceptance checks."""
+created_at = "2026-12-30T11:53:59.473072Z"
+
+[[comments]]
+id = "01a2c6d7-9883-7be1-bae3-913b923e0c64"
+author = "codex"
+body = """
+P1–P4 diagnostic example ready for manual testing. Run cargo run -p flotsync_routes --example udp_probe with the other device announcing. Ctrl-C stops the example. Output goes to stderr. The probe polls selected LAN addresses once per second and matches response nonces for 30 seconds. It keeps the original IPv4 wildcard delivery socket. No rebind or change to recovery policy.
+
+Smoke check on macOS with two test runtimes announcing over loopback produced matched introduction responses from both. In a separate debugger run the live LAN peer also announced. One deliberately injected send error 65 logged the socket, local address, target, transmission ID, OS error, kind and errno. Subsequent announcements from the same LAN peer produced matching responses on the same socket. This was an injected error, not a spontaneous reproduction. All nine UDP driver and eight UDP manager tests passed. Real interface loss, rejoin and sleep/wake remain untested. Keep the issue open for diagnosis and recovery."""
+created_at = "2026-12-30T12:05:47.779841Z"
+
+[[comments]]
+id = "01a2c6e5-a698-7541-b348-1b377fb695c3"
+author = "codex"
+body = """
+Reproduced on macOS 27.2.1, MaintainRS Preview 0.7.0, 30 December 2026. All times UTC unless specified.
+
+R1. Two separate runs in the new maintainrs-diagnostics.txt. In the 12:13:30 run the Mac bound 62887 and received a peer introduction request first. Verification succeeded. Endpoint selection went empty at 12:14:15 and returned at 12:14:30. Two sends failed during the outage. Without a restart the Mac answered the peer at 12:14:40, submitted catch-up updates and verified a fresh introduction at 12:14:43 (lines 126511–126766).
+
+R2. In the 12:16:17 run the Mac bound 57734 before the new remote instance announced 192.168.178.70:51894. The Mac initiated the introduction at 12:16:39.827938, then logged recv error 65 at .828578 (lines 129912–129920). All subsequent probes failed for at least four minutes, with no logged loss of selected LAN addresses. No interface interruption was required to reproduce this sequence.
+
+R3. Live comparison at 12:18:44.755. The diagnostic CLI on the same Mac, port 49778, received a matching reply from the same peer in 3 ms while MaintainRS failed to submit its request. The Mac app on port 57734 answered the local probe, received introduction requests from .70:51894 and failed to submit responses to that peer. The socket was still usable locally. The CLI differs in process identity and local port. This does not establish that rebinding inside MaintainRS would recover.
+
+R4. lsof mapped PID 80213 FD 27 to announcements and FD 28 to delivery. The user-supplied fs_usage trace output.log (lines 3, 209, 415) confirms all three sendto calls on FD 28 returned EHOSTUNREACH (65) at 13:20:14.868785, 13:20:19.782655 and 13:20:24.903490 CET. Each matches an introduction submission failure. Broadcast sends on FD 27 succeeded. The general route to .70 was up on en0.
+
+R5. At 13:16:39.828 CET com.apple.networkextension logged a local network blocked notification for PID 80213. It identified maintain_rs by PID and com.lkroll.maintainrs.preview by executable UUID. At .833 nehelper reported access allowed by preference. The installed binary is ad hoc linker-signed with identifier maintain_rs and no team ID. The bundle ID is com.lkroll.maintainrs.preview. macOS Local Network policy is a strong lead for the first failure. The reason subsequent sends keep failing is unconfirmed. No corresponding notification was located for the older 11:11:40 UTC incident. See Apple TN3179 on local network privacy and app identity. The next discriminating experiment is to keep the Mac app and socket running and change only the remote port by restarting the peer. No code or system settings changed during this investigation."""
+created_at = "2026-12-30T12:21:08.888387Z"
+
+[[comments]]
+id = "01a2c6e9-5b29-7b50-8029-46623124c310"
+author = "codex"
+body = "R6. Windows-only restart on 30 December, times UTC. Mac PID 80883 started at 12:23:12 and kept socket #1 on 0.0.0.0:63702. Windows initially advertised .70:60594. At 12:23:38.851742 the first introduction submission succeeded locally, then recv failed with error 65 at .852390. At .852 macOS logged a Local Network block for the Mac process, followed at .857 by allowed by preference. Five subsequent submissions failed. After the Windows restart both the remote instance UUID and port changed. The Mac used .70:65481 immediately, with local submission at 12:24:12.437731 and recv error 65 at .438628, followed by nine failed submissions by 12:24:57. No second matching macOS Local Network block notification was found in the queried window. There was no interface loss or peer verification in either interval. A fresh remote endpoint repeats the initial error sequence on the same Mac socket. This rules out continuing to use a stale Windows port and weakens the hypothesis of a failure confined to the original UDP tuple. Mac process, socket and app policy remain to be distinguished."
+created_at = "2026-12-30T12:25:11.721405Z"
+
+[[comments]]
+id = "01a2c6ea-c70c-7b13-81b4-da8e2816c91e"
+author = "codex"
+body = "R7. Mac-only restart restored communication with the same Windows instance and endpoint (192.168.178.70:65481) on 30 December, times UTC. The last failed request from port 63702 was at 12:25:47.465. The new Mac process bound 61269 at 12:25:52.526, received a Windows introduction request 48 ms later and answered it. At 12:25:57.508 the Mac verified its own probe and marked the peer reachable. The runtime submitted one catch-up update and received matching peer summaries for both groups. Verification and summary exchange succeeded again at 12:26:32. The macOS Local Network log search found the block for the previous process and no matching notification for the new process during initial contact. As in earlier successful runs, the first unicast introduction was inbound on the Mac. Restart also changed the process and local socket, so the role of first packet direction remains unproven."
+created_at = "2026-12-30T12:26:44.876019Z"
+
+[[comments]]
+id = "01a2c6ef-6797-7181-b129-bab5e62790cc"
+author = "codex"
+body = "R8. The installed MaintainRS Preview 0.7.0 executable UUID matches the macOS Local Network block notifications. Its linker ad hoc signature reports Identifier=maintain_rs, TeamIdentifier=not set and Info.plist=not bound. The bundle declares com.lkroll.maintainrs.preview. codesign --verify reports “code has no resources but signature indicates they must be present”. This explains the two available identifiers but does not establish why subsequent sendto calls failed. Apple TN3179 describes limitations of ad hoc identity and different behaviour for Terminal tools. Proposed diagnostic for socket recovery: keep the failing socket open and try the same Windows peer from a second ephemeral socket in that same Mac app process. Compare matched introduction replies and retry the original socket. A positive result would support controlled endpoint replacement. No implementation agreed."
+created_at = "2026-12-30T12:31:48.119834Z"
+
+[[comments]]
+id = "01a2c6f6-e6c7-74f0-b6ed-a624a586889b"
+author = "codex"
+body = "R9. Implemented the agreed packaging and lifecycle commands in scripts/udp-probe.nu. The default package preserves the existing linker-signed debug example byte for byte, with an unsealed outer bundle. The optional --signed variant passed strict verification with the bundle identifier as the signing identifier. The default was packaged last. Verified the plist, idle stop and missing-log handling. No probe launch or permission change. Live start, log following, stopping the running process and the Mac-first experiment remain untested. No Rust changes for this step."
+created_at = "2026-12-30T12:39:59.431245Z"
+
+[[comments]]
+id = "01a2c6fd-0e58-76d2-952c-e5c5f4d3e5da"
+author = "codex"
+body = "R10. Both app probe launches ran via LaunchServices. On 30 Dec (local CET) the first run at 13:44:05, PID 82947, port 55531, received all seven matching responses from .70:63539. No matching Local Network block observed. The explicitly ad hoc signed run at 13:45:23, PID 83050, port 63062 (executable inode matches the signed bundle), had a Local Network block at 13:45:32.619, initial submission to .70:58581 accepted at .622914 and recv error 65 at .625250. macOS prompted because the preference was unset, then logged approval at 13:45:34.225. The next request on the original socket at 13:45:35.523 got a matching response in 9.6 ms. No send rejection observed. This reproduces the initial symptom only. In both persistent MaintainRS failures the preference already allowed access. Next useful comparison is a fresh launch with existing permission."
+created_at = "2026-12-30T12:46:42.776801Z"
+
+[[comments]]
+id = "01a2c6ff-285d-7e92-9e0f-5d489e8ab41d"
+author = "codex"
+body = "R11. On 30 Dec at 13:47 CET the two launches after the prompt had 4/4 and 7/7 matched responses, no error 65, no matching macOS Local Network block. Port 55603 worked across a Windows instance and port change from 63594 to 59849. The signing comparison reuses Mach-O UUID C94B8459-B031-3B2E-9D0D-FC6CCBFC114D across the standalone CLI and both packages. macOS logged that UUID in the bundle cache after Allow. These results cannot isolate signing. Installed MaintainRS and Preview have distinct bundle IDs and UUIDs but share the linker identifier maintain_rs. That difference is a possible variable, not an established cause."
+created_at = "2026-12-30T12:49:00.509283Z"
+
+[[comments]]
+id = "01a2c703-22e5-7c20-b535-4da80dc437e1"
+author = "codex"
+body = "R12. Prepared two coexisting linker-signed macOS probes with nu scripts/udp-probe.nu package-pair. Verified both have signing identifier udp_probe_pair. Probe A is com.lkroll.flotsync.udp-probe-a, UUID A59635E1-28A8-34E0-A0C4-9EFD67128EB1. Probe B is com.lkroll.flotsync.udp-probe-b, UUID A202D563-8CDB-372F-B1DC-A15BABBFC16A. The udp_probe_pair.rs symlink uses the original source. A one-byte linker section distinguishes the two images. The original CLI checksum and UUID are unchanged. Use start, logs or stop with --variant a or --variant b. Both launch the already packaged images when started. No probe launch or permission change during setup."
+created_at = "2026-12-30T12:53:21.253718Z"
+
+[[comments]]
+id = "01a2c707-50b6-7da3-84cb-00babb612f74"
+author = "codex"
+body = "R13. Across three A and two B launches on 30 December at 13:54–13:57 CET, A matched 10/10 introduction replies and B matched 7/7 by nonce and endpoint. No logged UDP send failures or recv error 65. Two slog overflow reports, but each request and response is logged separately via stderr. The only macOS Local Network block observed was when A first prompted, PID 84950 at 13:54:43.061. Approval at 13:54:44.350 was followed by a response to that original request at 13:54:45.983. Later launches including B showed no matching block. Sharing a linker identifier did not reproduce the fault. The failed MaintainRS run at 13:23 had broadcast its own announcements on a separate socket before its first unicast. The current CLI only listens for announcements."
+created_at = "2026-12-30T12:57:55.126615Z"
+
+[[comments]]
+id = "01a2c70f-a01f-7ae2-a973-ddab57998da3"
+author = "codex"
+body = "R14. Added outgoing advertisements via PeerAnnouncementComponent and a shared discovery listener. The probe announces selected LAN addresses, ignores itself, requests introductions from advertised peers and replies from the advertised delivery socket with its instance UUID and the request nonce, without membership claims. Fixed filtered announcement logging after the first smoke run. Two local CLI processes in the final check submitted four broadcasts with four local send acknowledgements and exchanged four introductions matched by peer address, instance and nonce, two each way, no self probes. 25 focused tests passed. Rebuilt pair UUIDs A 47DE670F-CE35-3CF1-BD8B-96A44A19C0DD and B BA61A977-9638-3B0B-8876-F4226CEC769E. No GUI launches or Windows test in this step. Persistent macOS failure remains under investigation."
+created_at = "2026-12-30T13:06:59.743416Z"
+
+[[comments]]
+id = "01a2c713-263d-7163-be20-916f8d7bd7ec"
+author = "codex"
+body = "R15. Bidirectional probe tests against Windows on 30 December, local CET. At 14:08:15 A (PID 87563, .59:51530) logged six broadcast send acknowledgements before its first outbound unicast request to .70:58691 after 25.2 s, matching the order in the failed 13:23 MaintainRS session. It got a matching reply in 8.3 ms. At 14:09:24 B (PID 87753, .59:56863) logged five broadcasts before its first request to .70:62090 and got a reply in 12.7 ms. Across both runs 17 broadcast sends were acknowledged locally, all eight outgoing introductions had replies matching endpoint, instance and nonce, and all six incoming requests had matching replies submitted successfully. Neither run logged error 65 or a matching macOS Local Network block. Outbound-first traffic after repeated announcements and shared linker identity did not suffice to trigger persistent failure. Pause further probe variations. On a recurrence keep the failed Mac process running and compare its UDP errors and macOS policy events with a concurrent working probe before restart. Cause and recovery remain open."
+created_at = "2026-12-30T13:10:50.685851Z"
+
+[[comments]]
+id = "01a2c717-d02f-79f0-a78f-f614ce8f936e"
+author = "codex"
+body = "Closing because the persistent failure observed in MaintainRS could not be reproduced independently with the diagnostic probes. Signing improvements are underway in MaintainRS. Their effect on this failure is unknown."
+created_at = "2026-12-30T13:15:56.33518Z"
+
+[[comments]]
+id = "01a2c717-d042-7410-8556-4eae6c132e80"
+author = "lkroll"
+body = "can't reproduce"
+created_at = "2026-12-30T13:15:56.354994Z"

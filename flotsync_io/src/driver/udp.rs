@@ -22,7 +22,7 @@ use crate::{
 use bytes::Buf;
 use flotsync_utils::option_when;
 use mio::{Interest, Registry, net::UdpSocket as MioUdpSocket};
-use slog::{debug, error, warn};
+use slog::{debug, error, trace, warn};
 use socket2::{Protocol, SockAddr, SockRef, Socket, Type};
 use std::{
     io,
@@ -418,6 +418,20 @@ impl UdpRuntimeState {
                 .expect("open UDP socket missing handle");
             send_udp_payload(socket, payload, send_target, udp_send_scratch)
         };
+        if let Err(error) = &send_result {
+            trace!(
+                self.logger,
+                # "udp_send_rejected",
+                "UDP send rejected";
+                "socket_id" => %socket_id,
+                "bound_local_addr" => ?entry.local_addr,
+                "target" => ?target.or(entry.remote_addr),
+                "transmission_id" => %transmission_id,
+                "os_error" => %error,
+                "error_kind" => ?error.kind(),
+                "raw_errno" => ?error.raw_os_error(),
+            );
+        }
         match send_result {
             Ok(bytes_sent) if bytes_sent == payload_len => {
                 event_sink.publish(super::DriverEvent::Udp(UdpEvent::SendAck {
