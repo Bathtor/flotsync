@@ -841,10 +841,9 @@ impl RuntimeLogicTopology {
         #[cfg(test)] test_support: &RuntimeHostTestSupport,
     ) -> Result<(), RuntimeHostError> {
         cfg_select! {
-            test => test_support.connect_group_broadcast_runtime(
-                delivery,
-                &self.runtime_component,
-            )?,
+            test => {
+                test_support.connect_group_broadcast_runtime(delivery, &self.runtime_component)?
+            }
             _ => connect_components::<GroupBroadcastPort, _, _>(
                 delivery.group_broadcast_provider(),
                 &self.runtime_component,

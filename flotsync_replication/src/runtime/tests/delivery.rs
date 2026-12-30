@@ -167,6 +167,68 @@ fn route_reestablishment_repairs_update_missed_while_disconnected() {
 }
 
 #[test]
+fn route_renewal_repairs_update_missed_while_reachable() {
+    let _runtime_endpoint_leases =
+        reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
+    // Bob starts renewal after one second while the existing route is still valid.
+    let (alice, bob) = load_title_runtime_pair_with_trust(Some(
+        r"
+        [flotsync.discovery.route-establishment]
+        reachable-lease = '45s'
+        renewal-window = '44s'
+        ",
+    ));
+    let group_id = GroupId(Uuid::from_u128(50_271));
+    let members =
+        GroupMembers::from_ordered_members([alice.local_member.clone(), bob.local_member.clone()])
+            .expect("group members should build");
+    alice
+        .runtime
+        .install_group_for_test(group_id, members.clone())
+        .expect("Alice's group should install");
+    bob.runtime
+        .install_group_for_test(group_id, members)
+        .expect("Bob's group should install");
+
+    let (row_id, first, second) =
+        consecutive_title_update_messages(group_id, docs_dataset_id(), 50_272);
+    let first_versions = first.read_versions.with_update_applied(first.update_id);
+    let second_versions = second.read_versions.with_update_applied(second.update_id);
+    seed_title_update(&alice.runtime, &alice.local_member, first);
+
+    alice.runtime.publish_direct_peer_route_for_test(
+        bob.local_member.clone(),
+        bob.runtime.advertised_loopback_udp_addr_for_test(),
+    );
+    bob.runtime
+        .replace_route_establishment_watches_for_test(vec![
+            flotsync_routes::route_establishment::WatchedRoute {
+                route: flotsync_discovery::protocol::DiscoveryRoute::Udp(
+                    alice.runtime.advertised_loopback_udp_addr_for_test(),
+                ),
+                expected_member: Some(alice.local_member.clone()),
+            },
+        ]);
+    bob.listener.wait_for_data_change_count(1);
+    assert_eq!(
+        group_read_token(&bob.runtime, group_id).version(),
+        &first_versions
+    );
+    assert!(
+        bob.runtime
+            .knows_direct_peer_route_for_test(&alice.local_member)
+    );
+
+    seed_title_update(&alice.runtime, &alice.local_member, second);
+
+    assert_consecutive_title_changes(&bob.listener, &row_id);
+    assert_eq!(
+        group_read_token(&bob.runtime, group_id).version(),
+        &second_versions
+    );
+}
+
+#[test]
 fn delayed_pre_disconnect_summary_is_followed_by_catch_up_after_reconnect() {
     let _runtime_endpoint_leases =
         reserve_sockets(&[ReservedSocketKind::UdpSocket, ReservedSocketKind::UdpSocket]);
@@ -692,16 +754,21 @@ fn seed_first_title_update(
         },
         VersionVector::initial(NonZeroUsize::new(2).unwrap()),
     );
+    seed_title_update(runtime, first_member, update);
+    row_id
+}
+
+/// Stores a title update for catch-up without broadcasting it to peers.
+fn seed_title_update(runtime: &ReplicationRuntime, member: &MemberIdentity, update: UpdateMessage) {
     runtime
         .apply_update_batch_for_test(
-            first_member.clone(),
+            member.clone(),
             UpdateBatchMessage {
-                group_id,
+                group_id: update.group_id,
                 updates: vec![update],
             },
         )
-        .expect("initial update should persist without a live broadcast");
-    row_id
+        .expect("title update should persist without a live broadcast");
 }
 
 #[test]

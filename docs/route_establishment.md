@@ -431,8 +431,17 @@ permitted by current route interest.
 
 A fresh introduction probe is outstanding while the previous lease is valid.
 The verified members remain reachable. Successful verification replaces the
-member set and starts a new lease. Unchanged route sets produce no discovery
-update, so renewal by itself does not trigger replication synchronisation.
+member set and starts a new lease. Discovery publishes a replacement route
+set only when the routes change.
+
+Each successful renewal gives replication an opportunity to recover missed
+updates. For each member published on the route both before and after renewal,
+replication requests a summary for each shared group that accepts inbound
+replication. A renewal can reuse an outstanding request for the same peer
+and group. If delivery has been acknowledged and the request remains
+unanswered, a renewal can start a replacement only after the request ID
+reservation expires. A failed probe or a passive announcement alone
+triggers no such request.
 
 ### 7.6 `Stale`
 

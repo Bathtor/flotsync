@@ -127,14 +127,14 @@ enum InternalSummaryState {
     Submitting,
     /// A matching peer summary is expected before the scheduled response timeout.
     AwaitingResponse(ScheduledTimer),
-    /// The response timed out or delivery reported a pending duplicate. A group opening or a
-    /// direct reconnect can enquire using the existing message ID.
+    /// The response timed out or delivery reported a pending duplicate. A group opening, direct
+    /// reconnect or lease renewal can enquire using the existing message ID.
     Retryable,
     /// Delivery reported a pending duplicate and a deferred refresh requires another enquiry.
     /// The timer paces enquiries even if direct routes flap before it fires.
     EnquiryScheduled(ScheduledTimer),
-    /// Delivery reported a verified acknowledgement. Group opening may start a fresh operation
-    /// once the reported reservation deadline passes. A reconnect may start one immediately.
+    /// Delivery reported a verified acknowledgement. Group opening and lease renewal may start
+    /// a fresh operation once the reservation deadline passes. A reconnect may start one immediately.
     Acknowledged { reserved_until: Instant },
 }
 
@@ -216,11 +216,11 @@ impl SummaryInboundFailure {
 
 /// Kompact component that owns summary request/response protocol state.
 ///
-/// Besides application requests, the component observes direct-route transitions
-/// and group openings and starts summary-based synchronisation. It tracks
-/// one current internal operation per group and peer. Reconnects coalesce into one subsequent
-/// refresh. A response timeout leaves the existing ID indexed so reconnects can enquire about
-/// delivery. A matching response or a delivery acknowledgement permits a fresh operation.
+/// Direct-route availability, lease renewals and group openings trigger summary-based
+/// synchronisation. The component tracks one current internal operation per group and peer.
+/// Reconnects coalesce into one subsequent refresh. A response timeout leaves the existing ID
+/// indexed so later triggers can enquire about delivery. A matching response or a delivery
+/// acknowledgement permits a fresh operation.
 #[derive(ComponentDefinition)]
 pub(super) struct SummaryRequestManagerComponent {
     ctx: ComponentContext<Self>,
@@ -290,7 +290,10 @@ impl SummaryRequestManagerComponent {
             });
     }
 
-    /// Submit or retry an internal summary when a group opens.
+    /// Submit or retry an internal summary upon group opening or lease renewal.
+    ///
+    /// Enquires using the existing ID if the operation is retryable. If delivery was acknowledged,
+    /// replaces the operation only after its ID reservation expires.
     fn submit_internal_summary_request(
         &mut self,
         target: &InternalSummaryTarget,
@@ -588,10 +591,19 @@ impl SummaryRequestManagerComponent {
         Handled::OK
     }
 
-    /// Reconcile groups that share `peer` and accept inbound replication.
+    /// Request a fresh summary for each eligible shared group when direct routes become available.
     fn synchronise_with_available_peer(
         &mut self,
         peer: &MemberIdentity,
+    ) -> Result<(), HandlerError> {
+        self.synchronise_shared_groups(peer, Self::refresh_internal_summary_on_availability)
+    }
+
+    /// Apply the submission policy to each group that shares `peer` and accepts inbound replication.
+    fn synchronise_shared_groups(
+        &mut self,
+        peer: &MemberIdentity,
+        submit: fn(&mut Self, &InternalSummaryTarget) -> Result<(), HandlerError>,
     ) -> Result<(), HandlerError> {
         let snapshot = self.group_state.runtime_snapshot();
         let mut eligible_groups = snapshot
@@ -606,15 +618,16 @@ impl SummaryRequestManagerComponent {
             trace!(self.log(), "Reachable peer has no shared group ready to synchronise"; "peer" => %peer);
         }
         for group_id in eligible_groups {
-            self.refresh_internal_summary_on_availability(&InternalSummaryTarget {
+            let target = InternalSummaryTarget {
                 group_id,
                 peer: peer.clone(),
-            })?;
+            };
+            submit(self, &target)?;
         }
         Ok(())
     }
 
-    /// Track direct-route availability and synchronise on unavailable-to-available transitions.
+    /// Track direct-route availability and synchronise when a peer becomes available or renews.
     fn handle_route_update(
         &mut self,
         update: DiscoveryRouteUpdate<TransportRouteKey>,
@@ -626,6 +639,11 @@ impl SummaryRequestManagerComponent {
                 } else if self.available_direct_peers.insert(peer.clone()) {
                     self.synchronise_with_available_peer(&peer)?;
                 } // else: The peer stayed available, so there is no transition to synchronise.
+            }
+            DiscoveryRouteUpdate::PeerRouteRenewed { peer } => {
+                if peer != self.local_member && self.available_direct_peers.contains(&peer) {
+                    self.synchronise_shared_groups(&peer, Self::submit_internal_summary_request)?;
+                } // else: Only directly available remote peers qualify for synchronisation.
             }
             DiscoveryRouteUpdate::PeerRoutes { .. } | DiscoveryRouteUpdate::RelayRoutes { .. } => {
                 // Local-peer snapshots and relay routes do not establish direct remote work.
@@ -980,6 +998,15 @@ mod tests {
         }
     }
 
+    /// Builds a test group snapshot from complete group records.
+    fn group_snapshot(
+        local_member: &MemberIdentity,
+        records: impl IntoIterator<Item = ReplicationGroupRecord>,
+    ) -> RuntimeGroupStateSnapshot {
+        RuntimeGroupStateSnapshot::from_records(local_member, ApplicationSchemas::EMPTY, records)
+            .expect("test group state should build")
+    }
+
     fn test_route(port: u16) -> SendRouteCandidate<TransportRouteKey> {
         SendRouteCandidate {
             coverage_key: TransportRouteKey::Udp(UdpRouteKey {
@@ -1027,19 +1054,22 @@ mod tests {
             group_memberships: &dyn GroupMemberships,
             request_timeout: Duration,
         ) -> Self {
-            let system = build_delivery_test_system();
             let records = group_memberships
                 .groups()
                 .map(|(group_id, members)| group_record(group_id, members, &local_member));
+            let snapshot = group_snapshot(&local_member, records);
+            Self::with_group_snapshot(local_member, snapshot, request_timeout)
+        }
+
+        /// Builds a manager with the supplied group snapshot and response deadline.
+        fn with_group_snapshot(
+            local_member: MemberIdentity,
+            snapshot: RuntimeGroupStateSnapshot,
+            request_timeout: Duration,
+        ) -> Self {
+            let system = build_delivery_test_system();
             let group_state = Arc::new(SharedGroupState::new(ApplicationSchemas::EMPTY));
-            group_state.replace(
-                RuntimeGroupStateSnapshot::from_records(
-                    &local_member,
-                    ApplicationSchemas::EMPTY,
-                    records,
-                )
-                .expect("test group state should build"),
-            );
+            group_state.replace(snapshot);
             let manager_state = group_state.clone();
             let manager = system.create(move || {
                 SummaryRequestManagerComponent::new(local_member, manager_state, request_timeout)
@@ -1066,6 +1096,17 @@ mod tests {
 
         fn publish_route_update(&self, update: DiscoveryRouteUpdate<TransportRouteKey>) {
             self.system.trigger_i(update, &self.route_discovery);
+        }
+
+        /// Processes a renewal indication before the test advances to the next manager event.
+        fn renew_peer_route(&self, peer: &MemberIdentity) {
+            self.manager.on_definition(|component| {
+                let _handled = component
+                    .handle_route_update(DiscoveryRouteUpdate::PeerRouteRenewed {
+                        peer: peer.clone(),
+                    })
+                    .expect("process peer route renewal");
+            });
         }
 
         /// Changes direct availability and waits for the summary manager to observe the change.
@@ -1237,6 +1278,23 @@ mod tests {
             });
         }
 
+        /// Sets the existing acknowledgement reservation to expire at the current time.
+        fn expire_summary_reservation(&self, target: &InternalSummaryTarget) {
+            self.manager.on_definition(|component| {
+                let mut request = component
+                    .internal_summaries
+                    .get1_mut(target)
+                    .expect("track acknowledged summary");
+                assert!(matches!(
+                    request.state,
+                    InternalSummaryState::Acknowledged { .. }
+                ));
+                request.state = InternalSummaryState::Acknowledged {
+                    reserved_until: component.ctx.system().now(),
+                };
+            });
+        }
+
         fn expect_no_summary_request(&self) {
             self.reliable_delivery
                 .actor_ref()
@@ -1371,6 +1429,65 @@ mod tests {
     }
 
     #[test]
+    fn renewal_requests_summaries_only_for_eligible_shared_groups_with_an_available_peer() {
+        let alice = member("alice");
+        let bob = member("bob");
+        let shared_groups = [GroupId(Uuid::from_u128(20)), GroupId(Uuid::from_u128(21))];
+        let shared_members = group_members([alice.clone(), bob.clone()]);
+        let unshared_members = group_members([alice.clone(), member("carol")]);
+        let unshared = group_record(GroupId(Uuid::from_u128(22)), &unshared_members, &alice);
+        let mut distributing = group_record(GroupId(Uuid::from_u128(23)), &shared_members, &alice);
+        distributing.lifecycle = ReplicationGroupLifecycle::Distributing;
+        let records = shared_groups
+            .map(|group_id| group_record(group_id, &shared_members, &alice))
+            .into_iter()
+            .chain([unshared, distributing]);
+        let snapshot = group_snapshot(&alice, records);
+        let harness = SummaryRequestManagerHarness::with_group_snapshot(
+            alice,
+            snapshot,
+            Duration::from_mins(2),
+        );
+
+        let port = 10_024;
+        harness.change_peer_route(&bob, Some(port));
+        let initial_requests = shared_groups.map(|_| harness.receive_summary_request());
+        for request in &initial_requests {
+            harness.deliver_summary(request.group_id, bob.clone(), request.correlation_id);
+        }
+
+        harness.manager.on_definition(|component| {
+            let _handled = component
+                .handle_route_update(DiscoveryRouteUpdate::PeerRoutes {
+                    peer: bob.clone(),
+                    routes: vec![test_route(port)],
+                })
+                .expect("process unchanged route update");
+            assert!(component.internal_summaries.is_empty());
+        });
+        harness.publish_route_update(DiscoveryRouteUpdate::PeerRouteRenewed { peer: bob.clone() });
+
+        let renewed_groups = shared_groups.map(|_| {
+            let request = harness.receive_summary_request();
+            assert_eq!(request.recipient, bob);
+            assert_eq!(request.message_id, MessageId(request.correlation_id));
+            assert!(
+                initial_requests
+                    .iter()
+                    .all(|initial| { initial.correlation_id != request.correlation_id })
+            );
+            harness.deliver_summary(request.group_id, bob.clone(), request.correlation_id);
+            request.group_id
+        });
+        assert_eq!(HashSet::from(renewed_groups), HashSet::from(shared_groups));
+
+        harness.change_peer_route(&bob, None);
+        harness.renew_peer_route(&bob);
+        harness.expect_no_summary_request();
+        harness.shutdown();
+    }
+
+    #[test]
     fn peer_route_flaps_coalesce_into_one_refresh_after_response() {
         let alice = member("alice");
         let bob = member("bob");
@@ -1412,14 +1529,9 @@ mod tests {
         let publish_lifecycle = |lifecycle| {
             let mut record = group_record(group_id, &members, &alice);
             record.lifecycle = lifecycle;
-            harness.group_state.replace(
-                RuntimeGroupStateSnapshot::from_records(
-                    &alice,
-                    ApplicationSchemas::EMPTY,
-                    [record],
-                )
-                .expect("test group state should build"),
-            );
+            harness
+                .group_state
+                .replace(group_snapshot(&alice, [record]));
         };
         publish_lifecycle(ReplicationGroupLifecycle::Distributing);
         harness.publish_route_update(DiscoveryRouteUpdate::PeerRoutes {
@@ -1502,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_internal_summary_enquires_only_after_reconnect() {
+    fn reconnect_enquires_about_timed_out_summary_with_the_same_id() {
         let alice = member("alice");
         let bob = member("bob");
         let group_id = GroupId(Uuid::from_u128(6));
@@ -1596,6 +1708,59 @@ mod tests {
         assert_eq!(first.group_id, target.group_id);
         assert_eq!(first.recipient, target.peer);
         (harness, target, first)
+    }
+
+    #[test]
+    fn renewals_during_an_in_flight_summary_do_not_queue_a_refresh() {
+        let (harness, target, first) = start_summary_without_feedback();
+
+        harness.renew_peer_route(&target.peer);
+        harness.report_summary_submission(&first, ReliableDeliverySubmitOutcome::Admitted);
+        harness.renew_peer_route(&target.peer);
+        harness.expect_internal_summary_indexed(
+            target.group_id,
+            target.peer.clone(),
+            first.correlation_id,
+        );
+        harness.deliver_summary(target.group_id, target.peer, first.correlation_id);
+
+        harness.expect_no_summary_request();
+        harness.shutdown();
+    }
+
+    #[test]
+    fn renewal_enquires_with_the_same_id_and_waits_for_the_acknowledgement_reservation() {
+        let (harness, target, first) = start_summary_without_feedback();
+        harness.report_summary_submission(&first, ReliableDeliverySubmitOutcome::Admitted);
+        let _response_timer = harness.fire_internal_summary_timer(first.correlation_id);
+
+        harness.renew_peer_route(&target.peer);
+        let enquiry = harness.receive_summary_request();
+        assert_eq!(enquiry, first);
+        harness.renew_peer_route(&target.peer);
+        harness.report_summary_submission(
+            &enquiry,
+            ReliableDeliverySubmitOutcome::Duplicate(ReliableDeliveryDuplicateStatus::Pending),
+        );
+        harness.wait_for_internal_summary_retryable(target.group_id, target.peer.clone());
+        harness.renew_peer_route(&target.peer);
+        assert_eq!(harness.receive_summary_request(), first);
+
+        harness.report_summary_submission(
+            &first,
+            ReliableDeliverySubmitOutcome::Duplicate(
+                ReliableDeliveryDuplicateStatus::Acknowledged {
+                    reserved_until: Instant::now() + Duration::from_mins(2),
+                },
+            ),
+        );
+        harness.renew_peer_route(&target.peer);
+        harness.expect_no_summary_request();
+
+        harness.expire_summary_reservation(&target);
+        harness.renew_peer_route(&target.peer);
+        let _fresh = harness.receive_fresh_summary_request(&first);
+        harness.shutdown();
     }
 
     #[test]
@@ -1880,16 +2045,8 @@ mod tests {
                 .expect("suppress trigger before expiry");
         });
         harness.expect_no_summary_request();
+        harness.expire_summary_reservation(&target);
         harness.manager.on_definition(|component| {
-            // Set the observed deadline to the current time without waiting on the clock.
-            let mut request = component
-                .internal_summaries
-                .get1_mut(&target)
-                .expect("track acknowledged summary");
-            request.state = InternalSummaryState::Acknowledged {
-                reserved_until: component.ctx.system().now(),
-            };
-            drop(request);
             component
                 .submit_internal_summary_request(&target)
                 .expect("start new operation after expiry");

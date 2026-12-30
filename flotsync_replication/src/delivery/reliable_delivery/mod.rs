@@ -762,6 +762,10 @@ impl ReliableDeliveryComponent {
                 // TODO(flotsync-fx5): Consume relay-route discovery updates once
                 // the reliable-delivery relay path is implemented.
             }
+            TransportDiscoveryRouteUpdate::PeerRouteRenewed { .. } => {
+                // A lease extension leaves delivery and retry scheduling as they were.
+                return Handled::OK;
+            }
         }
         let attempts = self.select_ready_outbound_attempts();
         if attempts.is_empty() {

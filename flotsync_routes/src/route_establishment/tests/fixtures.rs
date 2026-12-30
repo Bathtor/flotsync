@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{RouteTransportNackReason, test_support::GatedRouteTransportSubmit};
+use flotsync_utils::kompact_testing::ObservedIndication;
 use std::{collections::HashMap, sync::Mutex};
 
 /// Fixed membership snapshot used by route-establishment tests.
@@ -461,6 +462,9 @@ pub(super) fn assert_peer_route_update(
         DiscoveryRouteUpdate::RelayRoutes { relay, routes } => {
             panic!("expected peer route update, got relay {relay:?} with routes {routes:?}");
         }
+        DiscoveryRouteUpdate::PeerRouteRenewed { peer } => {
+            panic!("expected peer route set, got a renewal for {peer}");
+        }
     }
 }
 
@@ -888,14 +892,7 @@ impl RouteEstablishmentHarness {
         expected_routes: &[SocketAddr],
         expected_local_bind: Option<SocketAddr>,
     ) {
-        let observed = self
-            .update_probe
-            .actor_ref()
-            .observe_indication_from(self.update_cursor.get(), |_| true)
-            .wait_timeout(Duration::from_secs(1))
-            .expect("route update should be observed")
-            .expect("route update probe should stay live");
-        self.update_cursor.set(observed.index() + 1);
+        let observed = self.next_route_update();
         assert_peer_route_update(
             observed.indication(),
             expected_peer,
@@ -904,8 +901,8 @@ impl RouteEstablishmentHarness {
         );
     }
 
+    /// Checks that no further route update arrives while route-establishment time stays frozen.
     pub(super) fn expect_no_route_update(&self, reason: &'static str) {
-        // Check the event log while leaving route-establishment time frozen.
         assert_never(
             Duration::from_millis(100),
             || {
@@ -915,6 +912,39 @@ impl RouteEstablishmentHarness {
             },
             reason,
         );
+    }
+
+    /// Consumes the next renewal indication and checks the published member it names.
+    pub(super) fn expect_peer_route_renewal(&self, expected_peer: &MemberIdentity) {
+        self.expect_peer_route_renewals(&[expected_peer]);
+    }
+
+    /// Consumes consecutive renewal indications for the named peers in any order.
+    pub(super) fn expect_peer_route_renewals(&self, expected_peers: &[&MemberIdentity]) {
+        let mut remaining: HashSet<_> = expected_peers.iter().copied().collect();
+        while !remaining.is_empty() {
+            let observed = self.next_route_update();
+            let DiscoveryRouteUpdate::PeerRouteRenewed { peer } = observed.indication() else {
+                panic!(
+                    "expected peer route renewal, got {:?}",
+                    observed.indication()
+                );
+            };
+            assert!(remaining.remove(peer), "unexpected renewal for {peer}");
+        }
+    }
+
+    /// Advances the shared cursor to the next discovery indication in publication order.
+    fn next_route_update(&self) -> ObservedIndication<TestRouteDiscoveryPort> {
+        let observed = self
+            .update_probe
+            .actor_ref()
+            .observe_indication_from(self.update_cursor.get(), |_| true)
+            .wait_timeout(Duration::from_secs(1))
+            .expect("route update should be observed")
+            .expect("route update probe should stay live");
+        self.update_cursor.set(observed.index() + 1);
+        observed
     }
 
     pub(super) fn expect_fetch_key_material_request(

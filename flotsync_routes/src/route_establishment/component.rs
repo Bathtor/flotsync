@@ -27,6 +27,7 @@ use super::{
 };
 use crate::{
     DatagramRouteScope,
+    DiscoveryRouteUpdate,
     RouteDiscoveryPort,
     RouteEndpointBinding,
     RouteEndpointLifecycle,
@@ -134,7 +135,7 @@ enum VerifiedIntroductionClaimError {
 pub struct RouteEstablishmentComponent {
     /// Kompact component context.
     ctx: ComponentContext<Self>,
-    /// Route source port where verified peer routes are published.
+    /// Publishes verified peer route sets and lease extensions.
     discovery_port: ProvidedPort<RouteDiscoveryPort<TransportRouteKey>>,
     /// Key-material fetch request path for direct key-material discovery.
     key_material_discovery_port: RequiredPort<KeyMaterialDiscoveryPort>,
@@ -1093,6 +1094,9 @@ impl RouteEstablishmentComponent {
     }
 
     /// Publish one route for the verified members until the reachable lease expires.
+    ///
+    /// After publishing any route set replacements, a successful renewal publishes a lease
+    /// renewal indication for each peer that remained reachable on the same route.
     pub(super) fn mark_route_reachable(
         &mut self,
         route: DiscoveryRoute,
@@ -1123,11 +1127,20 @@ impl RouteEstablishmentComponent {
             handle,
             at: expires_at,
         };
-        let previous_timers = self
+        let state = self
             .route_state
             .get_mut(&route)
-            .expect("reachable route was checked before scheduling")
-            .replace_verification(RouteVerificationState::Reachable(VerifiedRoute {
+            .expect("reachable route was checked before scheduling");
+        let previous_members = match &mut state.verification {
+            RouteVerificationState::Renewing { verified, .. }
+                if now < verified.expiry.at && verified.expiry.at < expires_at =>
+            {
+                Some(std::mem::take(&mut verified.published_members))
+            }
+            _ => None,
+        };
+        let previous_timers =
+            state.replace_verification(RouteVerificationState::Reachable(VerifiedRoute {
                 expiry,
                 renewal_at,
                 published_members: accepted_members,
@@ -1136,6 +1149,34 @@ impl RouteEstablishmentComponent {
         self.schedule_manual_probe(route);
         if published_members_changed {
             self.rebuild_published_member_routes();
+        }
+        if let Some(previous_members) = previous_members {
+            self.publish_peer_route_renewals(route, &previous_members, published_members_changed);
+        }
+    }
+
+    /// Publish an indication for each peer that remained reachable on the renewed route.
+    fn publish_peer_route_renewals(
+        &mut self,
+        route: DiscoveryRoute,
+        previous_members: &TrieSet,
+        published_members_changed: bool,
+    ) {
+        // Equal member sets already establish that each previous peer stayed reachable.
+        let current_members = option_when!(
+            published_members_changed,
+            self.route_state[&route]
+                .reachable_members()
+                .expect("the renewed route has a published member set")
+        );
+        let mut previous = previous_members.keys();
+        while let Some(peer) = previous.next() {
+            if current_members.is_none_or(|members| members.contains(&peer)) {
+                self.discovery_port
+                    .trigger(DiscoveryRouteUpdate::PeerRouteRenewed {
+                        peer: MemberIdentity::from(peer.to_owned()),
+                    });
+            }
         }
     }
 
@@ -1307,7 +1348,7 @@ impl RouteEstablishmentComponent {
             })
             .collect();
         self.discovery_port
-            .trigger(crate::DiscoveryRouteUpdate::PeerRoutes {
+            .trigger(DiscoveryRouteUpdate::PeerRoutes {
                 peer: member,
                 routes,
             });

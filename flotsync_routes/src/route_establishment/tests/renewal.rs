@@ -28,10 +28,12 @@ fn advertised_renewal_uses_one_probe_and_keeps_the_route_published() {
     let bob = member(["bob"]);
     let harness = RouteEstablishmentHarness::new(alice.clone(), shared_memberships(&alice, &bob));
     establish_advertised_route(&harness, &bob);
+    harness.expect_no_route_update("initial verification should only publish the route");
 
     harness.advance_time(Duration::from_secs(32));
     announce_route(&harness);
     harness.expect_no_transport_submit("an early advertisement should leave the lease alone");
+    harness.expect_no_route_update("an unchanged advertisement should leave the lease alone");
 
     harness.advance_time(Duration::from_secs(1));
     harness.expect_no_transport_submit("advertised routes should wait for an announcement");
@@ -45,9 +47,10 @@ fn advertised_renewal_uses_one_probe_and_keeps_the_route_published() {
     harness.expect_no_transport_submit("an active renewal probe should cover duplicate interest");
     reply(&harness, &bob, nonce);
     expect_phase(&harness, RouteDiagnosticPhase::Reachable);
+    harness.expect_peer_route_renewal(&bob);
 
     harness.advance_time(Duration::from_secs(12));
-    harness.expect_no_route_update("the old lease deadline should leave the renewed route up");
+    harness.expect_no_route_update("the old deadline should neither withdraw nor renew the route");
     harness.expect_no_transport_submit("the old lease deadline should not start a probe");
     harness.shutdown();
 }
@@ -109,6 +112,7 @@ fn adding_a_watch_in_the_renewal_window_probes_without_waiting_for_transport() {
 
     reply(&harness, &bob, nonce);
     expect_phase(&harness, RouteDiagnosticPhase::Reachable);
+    harness.expect_peer_route_renewal(&bob);
     harness.complete_transport_submit(send, Err(RouteTransportNackReason::Backpressure));
     harness.advance_time(Duration::from_secs(12));
     expect_phase(&harness, RouteDiagnosticPhase::Reachable);
@@ -178,6 +182,7 @@ fn advertised_renewal_timeout_allows_another_advertisement_before_hard_expiry() 
     announce_route(&harness);
     reply(&harness, &bob, expect_probe(&harness));
     harness.expect_peer_route_update(&bob, &[REMOTE_ROUTE], Some(LOCAL_ENDPOINT));
+    harness.expect_no_route_update("verification after expiry should only publish the route");
     harness.shutdown();
 }
 
@@ -263,6 +268,7 @@ fn rejected_renewal_send_preserves_the_lease_and_retries_from_send_failure() {
     assert_ne!(retry_nonce, rejected_nonce);
     reply(&harness, &bob, retry_nonce);
     expect_phase(&harness, RouteDiagnosticPhase::Reachable);
+    harness.expect_peer_route_renewal(&bob);
 
     harness.advance_time(Duration::from_secs(7));
     harness.expect_no_route_update("a verified retry should renew without withdrawing the route");
@@ -292,6 +298,7 @@ fn adding_and_removing_a_manual_watch_reconciles_renewal_on_an_advertised_route(
     harness.receive_transport(REMOTE_ROUTE, payload);
     let reachable = expect_phase(&harness, RouteDiagnosticPhase::Reachable);
     assert_eq!(reachable.reachable_members, vec![bob.clone()]);
+    harness.expect_peer_route_renewal(&bob);
     harness.expect_no_route_update("the manual member filter should still govern renewal");
 
     harness.clear_manual_route_watches();
@@ -302,6 +309,7 @@ fn adding_and_removing_a_manual_watch_reconciles_renewal_on_an_advertised_route(
     let payload = claim(&bob).encode_with_claims(nonce, [claim(&carol)]);
     harness.receive_transport(REMOTE_ROUTE, payload);
     harness.expect_peer_route_update(&carol, &[REMOTE_ROUTE], Some(LOCAL_ENDPOINT));
+    harness.expect_peer_route_renewal(&bob);
     harness
         .expect_no_route_update("removing the watch should preserve the already published member");
     harness.shutdown();
@@ -322,6 +330,7 @@ fn narrowing_a_watch_during_renewal_updates_the_published_members_immediately() 
     let payload = claim(&bob).encode_with_claims(first_nonce, [claim(&carol)]);
     harness.receive_transport(REMOTE_ROUTE, payload);
     harness.expect_peer_route_update(&carol, &[REMOTE_ROUTE], Some(LOCAL_ENDPOINT));
+    harness.expect_peer_route_renewal(&bob);
 
     harness.advance_time(Duration::from_secs(33));
     announce_route(&harness);
@@ -338,36 +347,66 @@ fn narrowing_a_watch_during_renewal_updates_the_published_members_immediately() 
     let payload = claim(&bob).encode_with_claims(second_nonce, [claim(&carol)]);
     harness.receive_transport(REMOTE_ROUTE, payload);
     let reachable = expect_phase(&harness, RouteDiagnosticPhase::Reachable);
-    assert_eq!(reachable.reachable_members, vec![bob]);
+    assert_eq!(reachable.reachable_members, vec![bob.clone()]);
+    harness.expect_peer_route_renewal(&bob);
     harness.expect_no_route_update("the new filter should still govern the accepted response");
     harness.shutdown();
 }
 
 #[test]
-fn renewed_member_set_publishes_only_real_changes() {
+fn renewal_indicates_members_published_before_and_after_in_route_update_order() {
     let alice = member(["alice"]);
     let bob = member(["bob"]);
     let carol = member(["carol"]);
-    let memberships = single_group_memberships([alice.clone(), bob.clone(), carol.clone()]);
+    let dave = member(["dave"]);
+    let memberships =
+        single_group_memberships([alice.clone(), bob.clone(), carol.clone(), dave.clone()]);
     let harness = RouteEstablishmentHarness::new(alice, memberships);
     establish_advertised_route(&harness, &bob);
 
-    harness.advance_time(Duration::from_secs(33));
-    announce_route(&harness);
-    let nonce = expect_probe(&harness);
-    let payload = claim(&bob).encode_with_claims(nonce, [claim(&carol)]);
-    harness.receive_transport(REMOTE_ROUTE, payload);
-    harness.expect_peer_route_update(&carol, &[REMOTE_ROUTE], Some(LOCAL_ENDPOINT));
-    harness.expect_no_route_update("adding a member should not republish the existing member");
+    let renew = |member: &MemberIdentity, other_members: &[&MemberIdentity]| {
+        harness.advance_time(Duration::from_secs(33));
+        announce_route(&harness);
+        let nonce = expect_probe(&harness);
+        let other_claims = other_members.iter().copied().map(claim);
+        let payload = claim(member).encode_with_claims(nonce, other_claims);
+        harness.receive_transport(REMOTE_ROUTE, payload);
+    };
 
-    harness.advance_time(Duration::from_secs(33));
-    announce_route(&harness);
-    reply(&harness, &carol, expect_probe(&harness));
+    renew(&bob, &[&carol]);
+    harness.expect_peer_route_update(&carol, &[REMOTE_ROUTE], Some(LOCAL_ENDPOINT));
+    harness.expect_peer_route_renewal(&bob);
+    harness.expect_no_route_update("only Bob had a route lease when Carol joined");
+
+    renew(&bob, &[&carol]);
+    harness.expect_peer_route_renewals(&[&bob, &carol]);
+    harness.expect_no_route_update("unchanged members should each have one renewal indication");
+
+    renew(&bob, &[&carol, &dave]);
+    harness.expect_peer_route_update(&dave, &[REMOTE_ROUTE], Some(LOCAL_ENDPOINT));
+    harness.expect_peer_route_renewals(&[&bob, &carol]);
+    harness.expect_no_route_update("adding Dave should renew each continuing member once");
+
+    renew(&carol, &[&dave]);
     harness.expect_peer_route_update(&bob, &[], None);
-    harness.expect_no_route_update("dropping a member should not republish the remaining member");
+    harness.expect_peer_route_renewals(&[&carol, &dave]);
+    harness.expect_no_route_update("withdrawing Bob should renew each continuing member once");
     let reachable = expect_phase(&harness, RouteDiagnosticPhase::Reachable);
-    assert_eq!(reachable.identified_members, vec![carol.clone()]);
-    assert_eq!(reachable.reachable_members, vec![carol]);
+    let published_members = HashSet::from([carol, dave]);
+    assert_eq!(
+        reachable
+            .identified_members
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        published_members,
+    );
+    assert_eq!(
+        reachable
+            .reachable_members
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        published_members,
+    );
     harness.shutdown();
 }
 
@@ -414,6 +453,7 @@ fn removing_the_last_watch_during_renewal_cancels_the_probe_and_future_retries()
     harness.expect_no_route_update("a reply cannot restore a route without interest");
     harness.advance_time(Duration::from_secs(90));
     harness.expect_no_transport_submit("removed watches should never retry or rediscover");
+    harness.expect_no_route_update("a removed watch should produce no subsequent route updates");
     harness.shutdown();
 }
 
@@ -446,6 +486,7 @@ fn malformed_and_unauthenticated_renewal_responses_leave_the_probe_current() {
     expect_phase(&harness, RouteDiagnosticPhase::Renewing);
     reply(&harness, &bob, nonce);
     expect_phase(&harness, RouteDiagnosticPhase::Reachable);
+    harness.expect_peer_route_renewal(&bob);
 
     harness.advance_time(Duration::from_secs(12));
     harness.expect_no_route_update("only the verified response should change the lease deadline");

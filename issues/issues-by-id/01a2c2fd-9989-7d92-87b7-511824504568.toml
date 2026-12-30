@@ -1,13 +1,26 @@
 id = "01a2c2fd-9989-7d92-87b7-511824504568"
 ref = "flotsync-por"
 title = "Evaluate periodic replication reconciliation on continuously reachable routes"
-body = "Once routine UDP lease renewal no longer produces artificial reconnects, a lost best-effort update or an outage entirely between successful probes may go unnoticed. Determine whether and how to reconcile independently of route changes. Consider freshness, configurable cadence and jitter, coalescing with group opening and actual reconnects, silent invitees, cost across many groups, and the same-ID feedback policy in flotsync-m41.2. Test missed updates on stable routes and ensure healthy route renewals alone cause no summary traffic. See flotsync-jpb."
-status = "open"
+body = "Recover missed best-effort updates and outages between successful UDP probes on stable routes after flotsync-jpb. POR-4b supersedes the earlier requirement for silent renewal. On every successful verified lease extension, notify the summary manager separately for each member published on that route both before and after renewal. POR-R1 uses DiscoveryRouteUpdate::PeerRouteRenewed { peer } on RouteDiscoveryPort alongside unchanged replacement snapshots. Remove the separate port and its wiring. Broadcast and reliable delivery ignore renewals before any route or outbound work. Check shared event ordering in tests and verify one indication per continuing peer with multiple peers on both unchanged and changed routes. POR-R2 keeps individual indications and skips intersection checks when the published membership is unchanged. POR-R3 describes peers remaining reachable on the same route across renewal and clarifies snapshot ordering. No wire changes or periodic timers. For each eligible shared group use the group-opening submission policy, including same-ID enquiries for retryable operations, pending coalescing, acknowledgement reservations and silent invitees per flotsync-m41.2. Do not mark a reconnect refresh. Preserve group opening and actual reconnect semantics. Test genuine renewals, mixed membership changes, no spurious signals, stable-route reconciliation including missed updates, coalescing and reservation handling. Update protocol docs. Defer minimum cadence, jitter and multiple-route throttling to P3 flotsync-v9p."
+status = "closed"
+status_reason = "completed"
 type = "task"
 priority = 2
+assignee = "Codex"
 created_at = "2026-12-29T18:08:49.545601Z"
-updated_at = "2026-12-29T18:09:01.8562Z"
+updated_at = "2026-12-30T08:38:45.824876Z"
+closed_at = "2026-12-30T08:38:45.824876Z"
 
 [[links]]
 target = "01a2c1c1-80ec-7783-8f7c-ee8ae069c1fd"
 label = "discovered from"
+
+[[links]]
+target = "01a2c5f8-512d-7ed2-af97-9521016205c9"
+label = "follow-up"
+
+[[comments]]
+id = "01a2c61a-0d40-78a2-928c-1f397e9b0c25"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-30T08:38:45.824876Z"
