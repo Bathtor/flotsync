@@ -104,9 +104,15 @@ def candidate-on-main [revision: string, main: string]: nothing -> record {
     $info
 }
 
-# Resolve the release's version directly from its committed manifest.
+# Older releases declare the version in the crate. Read both manifests from
+# the requested revision because main may already have a newer version.
 def release-version [revision: string]: nothing -> string {
-    git-output [show $"($revision):flotsync_replication/Cargo.toml"] | from toml | get package.version
+    let version = (git-output [show $"($revision):flotsync_replication/Cargo.toml"] | from toml | get package.version)
+    if $version == {workspace: true} {
+        git-output [show $"($revision):Cargo.toml"] | from toml | get workspace.package.version
+    } else {
+        $version
+    }
 }
 
 # Select the committed release source or the candidate that the caller will verify.

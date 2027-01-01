@@ -1,6 +1,6 @@
 [package]
 name = "flotsync_discovery"
-version = "0.0.4"
+version.workspace = true
 edition = "2024"
 rust-version.workspace = true
 description = "Peer announcements and discovery services for FlotSync"

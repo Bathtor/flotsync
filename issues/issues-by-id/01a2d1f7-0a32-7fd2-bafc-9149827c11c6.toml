@@ -1,0 +1,18 @@
+id = "01a2d1f7-0a32-7fd2-bafc-9149827c11c6"
+ref = "flotsync-4ru"
+title = "Inherit published crate versions from the workspace"
+body = "Set workspace.package.version to 0.0.4 and inherit it in the ten published libraries. Leave the four release exclusions unchanged. Resolve inherited and explicit versions in committed release manifests. Test both layouts and verify Cargo metadata."
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "Codex"
+created_at = "2027-01-01T15:55:57.874615Z"
+updated_at = "2027-01-01T15:57:04.235094Z"
+closed_at = "2027-01-01T15:57:04.235094Z"
+
+[[comments]]
+id = "01a2d1f8-0d6b-7c50-abd8-c00734d9cdfe"
+author = "lkroll"
+body = "completed"
+created_at = "2027-01-01T15:57:04.235094Z"

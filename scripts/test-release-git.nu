@@ -14,10 +14,17 @@ def fixture-git [args: list<string>]: nothing -> string {
     $result.stdout | str trim
 }
 
-def write-version [version: string] {
+def write-crate-version [version: oneof<string, record>] {
     { package: {name: flotsync_replication, version: $version} }
         | to toml
         | save --force flotsync_replication/Cargo.toml
+}
+
+def write-workspace-version [version: string] {
+    { workspace: {package: {version: $version}} }
+        | to toml
+        | save --force Cargo.toml
+    fixture-git [add Cargo.toml] | ignore
 }
 
 def make-candidate [context: record, generated: string = 'pub const GENERATED: bool = true;']: nothing -> string {
@@ -84,14 +91,13 @@ def exercise-reuse [remote: path, verified: string] {
 def inspect-untagged [context: record, previous: string, version: string, lookup: closure] {
     assert equal (fixture-git [rev-parse HEAD]) $previous
     assert equal $context.revision $previous
-    let package_version = (open flotsync_replication/Cargo.toml).package.version
+    let package_version = (open Cargo.toml).workspace.package.version
     assert equal $package_version $version
     require-unpublished {flotsync_replication: $package_version} {lookup: $lookup}
 }
 
 def exercise-replacement [remote: path, previous: string] {
-    write-version '1.2.0'
-    fixture-git [add flotsync_replication/Cargo.toml] | ignore
+    write-workspace-version '1.2.0'
     fixture-git [commit -m 'Bump the next version'] | ignore
     fixture-git [push origin main] | ignore
     let main = (fixture-git [rev-parse HEAD])
@@ -128,8 +134,7 @@ def exercise-replacement [remote: path, previous: string] {
     check-clean-fixture $worktrees $main
 
     fixture-git [update-ref -d $rehearsal_ref] | ignore
-    write-version '1.3.0'
-    fixture-git [add flotsync_replication/Cargo.toml] | ignore
+    write-workspace-version '1.3.0'
     fixture-git [commit -m 'Bump a second replacement version'] | ignore
     fixture-git [push origin main] | ignore
     let rebuilt = (with-release-worktree prepare {|context|
@@ -152,18 +157,18 @@ def exercise-lifecycle [temp: path] {
     fixture-git [config user.name 'FlotSync Release Test'] | ignore
     fixture-git [config user.email 'release-test@example.invalid'] | ignore
     mkdir flotsync_replication
-    write-version '1.0.0'
+    write-crate-version '1.0.0'
     fixture-git [add --all] | ignore
     fixture-git [commit -m 'First main source'] | ignore
     let main1 = (fixture-git [rev-parse HEAD])
     let worktrees = (fixture-git [worktree list --porcelain])
 
-    write-version '1.0.1'
+    write-crate-version '1.0.1'
     expect-error 'require a clean checkout' {||
         with-release-worktree dry-run {|| error make 'Dry run reached its action.' }
     }
     assert equal (open flotsync_replication/Cargo.toml).package.version '1.0.1'
-    write-version '1.0.0'
+    write-crate-version '1.0.0'
     check-clean-fixture $worktrees $main1
 
     # Rehearsal works before an origin exists, even without configured Git identity.
@@ -206,7 +211,8 @@ def exercise-lifecycle [temp: path] {
 
     # Advance main independently, then prove the incomplete release blocks a
     # new preparation and still remains the source of the publish retry.
-    write-version '1.1.0'
+    write-workspace-version '1.1.0'
+    write-crate-version {workspace: true}
     fixture-git [add flotsync_replication/Cargo.toml] | ignore
     fixture-git [commit -m 'Second main source'] | ignore
     let main2 = (fixture-git [rev-parse HEAD])
